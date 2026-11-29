@@ -2270,7 +2270,6 @@ interface Session6 {
     requesterAvatarIconUri?: any,
     responderUsername: string,
     responderAvatarIconUri?: any,
-
     requests: Request6[],
     // append these properties to use this as return type
     workspaceId?: string,
@@ -2335,6 +2334,7 @@ interface Request6 {
     responseId: string,
     response: (
         | {
+            kind: undefined,
             value: string,
             supportThemeIcons: false,
             supportHtml: false,
@@ -2603,6 +2603,13 @@ async function read6() {
         } else { matchCount += 1; }
         // console.log(`${header}: time ${createTime.format('YYYY-MM-DD HH:mm:ssZ')} ${updateTime.format('YYYY-MM-DD HH:mm:ssZ')}`);
 
+        // RESULT: 2 sessions in one workspace are created in the same second, while the 2 sessions are both empty, so ok
+        if (workspaces.some(w => w.sessions.some(s => s.id != sessionFiles.id
+            && dayjs(s.content.creationDate).format('YYYYMMDD-HHmmss') == createTime.format('YYYYMMDD-HHmmss')))
+        ) {
+            console.log(`${header}: duplicate create time`, createTime.format('YYYYMMDD-HHmmss'));
+        }
+
         // by the way: 202505:13, 202506:41, 202507:16, 202508:28, 202509:1 <- this 202509 is the exact data not in backup1 but in backup2
         // const month = createTime.format('YYYYMM');
         // if (month in monthlyDistribution) { monthlyDistribution[month] += 1; } else { monthlyDistribution[month] = 1; }
@@ -2858,11 +2865,32 @@ async function read6() {
                 // additionally, message.text is constructed from parts that
                 // agent part become @something and subcommand part become /somecommand and text become text
                 // lazy to validate that, use message.text is super enough for this migration work
-                // RESULT: none
+                // RESULT: all contains
                 if (part.kind == 'text' && !request.message.text.includes(part.text)) {
                     console.log(`${header} part ${partIndex} request.message.parts.text not in request.message.text`);
                 }
             }
+
+            let messageTextFromParts = '';
+            for (const part of request.message.parts) {
+                if (part.kind == 'agent') {
+                    if (part.agent.id == 'github.copilot.vscode') { messageTextFromParts += '@vscode'; }
+                    else if (part.agent.id == 'github.copilot.workspace') { messageTextFromParts += '@workspace'; }
+                    else if (part.agent.id == 'github.copilot.editsAgent') { messageTextFromParts += '@agent'; }
+                    // this is the @GitHubCopilot Enable: \"Enable Claude Sonnet 4 for all clients\"
+                    else if (part.agent.id == 'github.copilot.default') { messageTextFromParts += '@GitHubCopilot'; }
+                } else if (part.kind == 'slash') {
+                    messageTextFromParts += '/help';
+                } else if (part.kind == 'subcommand') {
+                    messageTextFromParts += '/explain';
+                } else {
+                    messageTextFromParts += part.text;
+                }
+            }
+            // RESULT: easily all success
+            if (messageTextFromParts != request.message.text) {
+                console.log(`${header} message text is not same as message text from parts`);
+            } else { matchCount += 1; }
             
             // RESULT: none
             if (!request.response) {
@@ -2873,7 +2901,6 @@ async function read6() {
                 console.log(`${header}: response is not array or is empty`);
             }
             // block.kind is very format-related and ui-related (click to goto somewhere, etc.)
-            // TODO if request.result is better, use that
             for (const [block, blockIndex] of request.response.map((b, i) => [b, i] as const)) {
                 if ('kind' in block && !['inlineReference', 'thinking', 'progressMessage', 'confirmation',
                     'warning', 'command', 'codeblockUri', 'progressTaskSerialized', 'undoStop',
@@ -3033,6 +3060,8 @@ async function read6() {
                     // console.log(header, block);
             
                 // RESULT: some, why is there a markdown vulnerability block in response?
+                // by the way, type is defined at https://github.com/microsoft/vscode/blob/36fa4728a92956d7cbc822c6616007acce66d6ec/src/vs/workbench/contrib/chat/common/chatService/chatService.ts#L422
+                // see this block interrupting result.metadata.codeBlocks, so do not collect this block
                 } else if (block.kind == 'markdownVuln') {
                     // console.log(header, block);
 
@@ -3052,12 +3081,23 @@ async function read6() {
                     if (!JSON.stringify(sessionFiles.state).includes(block.id)) {
                         console.log(`${header}/block#${blockIndex}: kind=undostop id not found in state.json`);
                     }
+                    // RESULT: all found, what does this mean?
+                    if (!(sessionFiles.state as typeof state).linearHistory.some(h => h.stops.some(s => s.stopId == block.id))) {
+                        console.log(`${header}/block#${blockIndex}: kind=undostop id not found in state.json`);
+                    } else { matchCount += 1; }
 
                 // RESULT: 3 blocks
-                // TODO use .title and .message if you want to collect this block
                 // why block.kind==confirmation is not related to request.confirmation?
                 } else if (block.kind == 'confirmation') {
                     // console.log(block);
+                    // RESULT: all are last block
+                    if (blockIndex != request.response.length - 1) {
+                        console.log(`${header}/block#${blockIndex}: kind=confirmation is not last block`);
+                    } else { matchCount += 1; }
+                    // RESULT: it is answered in next request
+                    if (!session.requests[requestIndex + 1].confirmation) {
+                        console.log(`${header}/block#${blockIndex}: kind=confirmation missing request.confirmation`);
+                    }
 
                 // RESULT: 1 occurance, the @workspace Enable: "Enable GPT-5-Codex (Preview) for all clients" session
                 // TODO use .content.value if you are collecting this block
@@ -3075,6 +3115,10 @@ async function read6() {
                     // RESULT: none
                     if (typeof block.toolName != 'string' || !block.toolName) {
                         console.log(`${header}/block#${blockIndex}: kind=prepareToolInvocation toolName is not string or is empty`);
+                    }
+                    // RESULT: one mismatch, next block is confirmation: do you want to continue?
+                    if ((request.response[blockIndex + 1] as any).kind != 'toolInvocationSerialized') {
+                        console.log(`${header}/block#${blockIndex}: kind=prepareToolInvocation not followed by a toolinvocationserialized`);
                     }
 
                 } else if (block.kind == 'toolInvocationSerialized') {
@@ -3105,6 +3149,10 @@ async function read6() {
                     } else {
                         console.log(`${header}/block#${blockIndex}: kind=toolInvocationSerialized unexpected structure`, actualProperties);
                     }
+
+                    // RESULT: all simple display message
+                    // console.log(block.invocationMessage.value || block.invocationMessage);
+                    // console.log(block.presentation || block.pastTenseMessage.value);
                     
                     // RESULT: ok, toolid is tool name
                     if (typeof block.toolId != 'string' || !block.toolId) {
@@ -3122,7 +3170,12 @@ async function read6() {
                     if (!block.isConfirmed) {
                         console.log(`${header}/block#${blockIndex}: kind=toolInvocationSerialized is not confirmed`);
                     } else { matchCount += 1; }
-                    // TODO validate against data in request.result
+                    
+                    // RESULT: no match?
+                    // BOTH toolInvocationSerialized.toolCallId and toolCallRounds[].id guids don't appear in other place?
+                    if (!request.result.metadata.toolCallRounds.some(r => r.id == block.toolCallId)) {
+                        console.log(`${header}/block#${blockIndex}: kind=toolInvocationSerialized id not found in toolcallrounds`);
+                    } else { matchCount += 1; }
 
                 } else if (block.kind == 'textEditGroup') {
                     // console.log(header, block);
@@ -3252,10 +3305,17 @@ async function read6() {
             if (metadata.command && metadata.command != 'explain') {
                 console.log(`${header} request.result.metadata.command is other than explain`);
             } else { matchCount += 1; }
+
             // RESULT: none, 2 messages has true
             if (typeof metadata.maxToolCallsExceeded != 'undefined' && !metadata.maxToolCallsExceeded) {
                 console.log(`${header} request.result.metadata.maxtoolscallsexceed but not maxtoolcallsexceed`);
             } else { matchCount += 1; }
+            // RESULT: this flag happens with at least toolcallrounds.length 26, that's really many tool calls
+            if (metadata.maxToolCallsExceeded) {
+                // console.log(`${header} max tool calls exceed`, metadata.toolCallRounds?.length, metadata.toolCallResults?.length);
+            } else if (!metadata.maxToolCallsExceeded && metadata.toolCallRounds?.length >= 26) {
+                console.log(`${header} max tool calls not exceed but length`, metadata.toolCallRounds?.length, metadata.toolCallResults?.length);
+            }
 
             if (!metadata.codeBlocks || metadata.codeBlocks.length == 0) {
                 // RESULT: many
@@ -3263,7 +3323,7 @@ async function read6() {
             } else {
                 // console.log(`${header} code blocks is not empty`);
                 // but how is this referenced in response message?
-                for (const block of metadata.codeBlocks) {
+                for (const [block, blockIndex] of metadata.codeBlocks.map((b, i) => [b, i] as const)) {
                     // RESULT: no unexpected structure
                     const actualProperties = Object.keys(block).filter(k => k != 'resource').sort((a, b) => a.localeCompare(b));
                     const expectProperties = [
@@ -3287,6 +3347,14 @@ async function read6() {
                     // RESULT: all have path if have .resource
                     if (block.resource && (typeof block.resource.path != 'string' || !block.resource.path)) {
                         console.log(`${header} codeblock.resource.path is not string or is empty`, block);
+                    } else { matchCount += 1; }
+
+                    // RESULT: found 80, not found 2
+                    // what do you mean by response block's text value is incomplete?
+                    // not related to length as matched results can have longer block.code.length
+                    // they are cut inside and inserted a markdownvuln block, if you concat the 2 text blocks together then can find
+                    if (!request.response.some(r => 'value' in r && r.value.includes(block.code))) {
+                        // console.log(`${header} metadata.codeBlocks[${blockIndex}].code not found in response blocks`);
                     } else { matchCount += 1; }
                 }
             }
@@ -3316,6 +3384,18 @@ async function read6() {
                 if (metadata.renderedUserMessage[1].cacheType != 'ephemeral') {
                     console.log(`${header} renderedUserMessage[1].cacheType is not ephemeral`);
                 } else { matchCount += 1; }
+
+                // RESULT: difference is (See <attachments> above for file contents...) at end of <userRequest>
+                // if (!metadata.renderedUserMessage[0].text.endsWith(`<userRequest>\n${request.message.text}\n</userRequest>\n`)) {
+                //     console.log(`${header}: request.result.metadata.renderedUserMessage[0].text not ends with request.message.text`);
+                // }
+                // RESULT: none
+                if (!metadata.renderedUserMessage[0].text.includes(request.message.text)) {
+                    console.log(`${header}: request.result.metadata.renderedUserMessage[0].text not contain request.message.text`);
+                }
+            } else {
+                // RESULT: not related to date
+                // console.log(`${header} no renderedusermessage`, createTime.format('YYYYMMDD'));
             }
             // RESULT: as expected, can I use this as user message or system message?
             if (metadata.renderedGlobalContext) {
@@ -3338,12 +3418,22 @@ async function read6() {
                     console.log(`${header} renderedGlobalContext[1].cacheType is not ephemeral`);
                 } else { matchCount += 1; }
             }
+            // RESULT: none, at max 1
+            if (session.requests.filter(r => r.result.metadata?.renderedGlobalContext).length > 1) {
+                console.log(`${header} multiple requests have renderedglobalcontext`);
+            } else { matchCount += 1; }
+            // RESULT: all first request
+            // find index may be -1 for not found if you forget
+            const globalContextRequestIndex = session.requests.findIndex(r => r.result.metadata?.renderedGlobalContext);
+            if (globalContextRequestIndex >= 0 && globalContextRequestIndex != 0) {
+                console.log(`${header} request with renderedglobalcontext is not first request`);
+            } else { matchCount += 1; }
 
             // RESULT: many, irrelavent
             if (!!metadata.toolCallRounds != !!metadata.toolCallResults) {
                 // console.log(`${header} toolCallRounds and toolCallResults don't appear at the same time`);
             }
-            for (const round of metadata.toolCallRounds ?? []) {
+            for (const [round, roundIndex] of (metadata.toolCallRounds ?? []).map((r, i) => [r, i] as const)) {
                 // RESULT: no unexpected structure
                 const actualProperties = Object.keys(round)
                     .filter(k => k != 'statefulMarker' && k != 'thinking').sort((a, b) => a.localeCompare(b));
@@ -3417,7 +3507,7 @@ async function read6() {
                     // console.log(`${header} tool call round tool calls is empty?`);
                 } else {
                     // finally something looks like tool call in api
-                    for (const toolCall of round.toolCalls) {
+                    for (const [toolCall, toolCallIndex] of round.toolCalls.map((c, i) => [c, i] as const)) {
                         // RESULT: no unexpected structure
                         const actualProperties = Object.keys(toolCall).sort((a, b) => a.localeCompare(b));
                         if (actualProperties.length != 3 || actualProperties[0] != 'arguments'
@@ -3433,6 +3523,12 @@ async function read6() {
                         if (!toolCall.id || !toolCall.name || !toolCall.arguments) {
                             console.log(`${header} request.result.metadata.toolcallrounds.toolscalls some property is empty?`);
                         } else { matchCount += 1; }
+
+                        // RESULT: 2 mismatch, the 2 exceeded tool calls
+                        if (!(toolCall.id in metadata.toolCallResults) && toolCallIndex != round.toolCalls.length - 1) {
+                            console.log(`${header} metadata.toolCallRounds[${roundIndex}].toolCalls[${
+                                toolCallIndex}].id not in metadata.toolcallresults and is not last toolcall`, toolCall.id);
+                        }
                     }
                 }
             }
@@ -3442,6 +3538,11 @@ async function read6() {
                     // tens of thousands of lines ast, and seems for generic text?
                     // WHY DO YOU PUT THIS AMOUNT OF AST NODES ON MY DISK?
                     
+                    // RESULT: all found
+                    if (!metadata.toolCallRounds.some(r => r.toolCalls.some(c => c.id == resultId))) {
+                        console.log(`${header} metadata.toolcallresults id not found in metadata.toolcallrounds[].id`);
+                    } else { matchCount += 1; }
+
                     // try recursive join text together?
                     let text = '';
                     let nodeCount = 0;
@@ -3472,29 +3573,61 @@ async function read6() {
             console.log(`${header} state unexpected properties, ${actualProperties}, ${expectProperties}`);
         } else { matchCount += 1; }
 
+        interface StateEntry {
+            resource: string,
+            languageId: string,
+            originalHash: string,
+            currentHash: string,
+            state: number,
+            snapshotUri: string,
+            telemetryInfo: any,
+        }
+        function validateStateEntry(header: string, entry: StateEntry) {
+            const actualProperties = Object.keys(entry)
+                .filter(k => k != 'pendingSnapshot').sort((a, b) => a.localeCompare(b));
+            const expectProperties = [
+                'resource', 'languageId', 'originalHash', 'currentHash', 'state', 'snapshotUri', 'telemetryInfo',
+            ].sort((a, b) => a.localeCompare(b));
+            if (actualProperties.length != expectProperties.length || expectProperties.some((e, i) => actualProperties[i] != e)) {
+                console.log(`${header}: unexpected properties, ${actualProperties}, ${expectProperties}`);
+            } else { matchCount += 1; }
+
+            if (typeof entry.resource != 'string' || !entry.resource) {
+                console.log(`${header}: resource is not string or is empty`);
+            } else { matchCount += 1; }
+            if (typeof entry.languageId != 'string' || !entry.languageId) {
+                console.log(`${header}: languageId is not string or is empty`);
+            } else { matchCount += 1; }
+            if (typeof entry.originalHash != 'string' || !entry.originalHash) {
+                console.log(`${header}: originalHash is not string or is empty`);
+            } else { matchCount += 1; }
+            if (typeof entry.currentHash != 'string' || !entry.currentHash) {
+                console.log(`${header}: currentHash is not string or is empty`);
+            } else { matchCount += 1; }
+            if (typeof entry.state != 'number') {
+                console.log(`${header}: state is not number`);
+            } else { matchCount += 1; }
+            if (typeof entry.snapshotUri != 'string' || !entry.snapshotUri) {
+                console.log(`${header}: snapshotUri is not string or is empty`);
+            } else { matchCount += 1; }
+        }
+
         const state = sessionFiles.state as {
             version: 2,
             sessionId: string,
             linearHistory: {
                 requestId: string,
                 stops: {
-                    entries: {
-                        resource: string,
-                        language: string,
-                        originalHash: string,
-                        currentHash: string,
-                        state: number,
-                        snapshotUri: string,
-                        telemetryInfo: any,
-                    }[],
+                    entries: StateEntry[],
                     stopId?: string,
                 }[],
-                postEdit: any,
+                postEdit?: StateEntry[],
             }[],
-            linearHistoryIndex: any,
-            initialFileContents: any,
-            pendingSnapshot?: any,
-            recentSnapshot: { entries: any[] },
+            linearHistoryIndex: number,
+            // [path, hash]
+            initialFileContents: [string, string][],
+            pendingSnapshot?: { entries: StateEntry[] },
+            recentSnapshot: { entries: StateEntry[] },
         };
         // RESULT: all 2
         if (state.version != 2) {
@@ -3513,29 +3646,29 @@ async function read6() {
         if (state.linearHistory.length == 0) {
             // console.log(`${header}: state.linearHistory is empty`);
         }
-        for (const entry of state.linearHistory) {
-            const properties = Object.keys(entry).filter(k => k != 'postEdit').sort((a, b) => a.localeCompare(b));
+        for (const historyEntry of state.linearHistory) {
+            const properties = Object.keys(historyEntry).filter(k => k != 'postEdit').sort((a, b) => a.localeCompare(b));
             if (properties.length != 2 || properties[0] != 'requestId' || properties[1] != 'stops') {
                 console.log(`${header} state.linearHistory unexpected properties, ${properties}`);
             }
             // RESULT: all non empty
-            if (typeof entry.requestId != 'string' || !entry.requestId) {
+            if (typeof historyEntry.requestId != 'string' || !historyEntry.requestId) {
                 console.log(`${header} state.linearHistory requestid is not string or is empty`);
             }
             // RESULT: 6 not match, and the not match requestid is not found in any other place in the workspacestorage folder?
-            if (!session.requests.some(r => r.requestId == entry.requestId)) {
+            if (!session.requests.some(r => r.requestId == historyEntry.requestId)) {
                 // console.log(`${header} state.linearHistory requestid not found in session?`, entry, session.requests.map(r => r.requestId));
             } else { matchCount += 1; }
 
             // RESULT: all array
-            if (!Array.isArray(entry.stops)) {
+            if (!Array.isArray(historyEntry.stops)) {
                 console.log(`${header} state.linearHistory stops is not array`);
             }
             // RESULT: 3 is empty, TODO is this special case in previous validations?
-            if (entry.stops.length == 0) {
+            if (historyEntry.stops.length == 0) {
                 // console.log(`${header} state.linearHistory stops is empty`);
             }
-            for (const stop of entry.stops) {
+            for (const stop of historyEntry.stops) {
                 // RESULT: no unexpected structure
                 const properties = Object.keys(stop).filter(k => k != 'stopId').sort((a, b) => a.localeCompare(b));
                 if (properties.length != 1 || properties[0] != 'entries') {
@@ -3546,13 +3679,13 @@ async function read6() {
                         // RESULT: all string
                         console.log(`${header} state.linearHistory entry.stop entry.stopId not string`);
                     } else {
-                        const request = session.requests.find(r => r.requestId == entry.requestId);
+                        const request = session.requests.find(r => r.requestId == historyEntry.requestId);
                         // RESULT: none
                         if (stop.stopId && !request) {
                             console.log(`${header} state.linearHistory entry.stops entry.stopId is not empty but requestId not found?`);
                         }
                         // RESULT: none
-                        if (!request.response.some(r => 'kind' in r && r.kind == 'undoStop' && r.id == stop.stopId)) {
+                        if (!request.response.some((r: any) => r.kind == 'undoStop' && r.id == stop.stopId)) {
                             console.log(`${header} state.linearHistory entry.stops entry.stopId not found in request response block?`);
                         }
                     }
@@ -3561,12 +3694,89 @@ async function read6() {
                 if (!!stop.stopId != !!stop.entries.length) {
                     // console.log(`${header} state.linearHistory entry.stops entry.stopId and .entries not same nullness`);
                 }
-                for (const entry of stop.entries) {
-                    // console.log(entry);
+                for (const stopEntry of stop.entries) {
+                    // RESULT: no unexpected structure, all field is non empty
+                    validateStateEntry(`${header} state.linearyHistory[].stops[].entries[]`, stopEntry);
+                }
+            }
+            if (historyEntry.postEdit) {
+                // RESULT: all is array
+                if (!Array.isArray(historyEntry.postEdit)) {
+                    console.log(`${header} state.linearHistory[].postEdit is not array`);
+                } else { matchCount += 1; }
+                // RESULT: all non empty
+                if (!historyEntry.postEdit.length) {
+                    console.log(`${header} state.linearHistory[].postEdit is empty`);
+                } else { matchCount += 1; }
+                for (const postEditEntry of historyEntry.postEdit) {
+                    // RESULT: no unexpected structure, all field is non empty
+                    validateStateEntry(`${header} state.linearyHistory[].postEdit`, postEditEntry);
                 }
             }
         }
-        console.log(state.linearHistoryIndex);
+        // RESULT: all number
+        if (typeof state.linearHistoryIndex != 'number') {
+            console.log(`${header} state.linearHistoryIndex is not number`);
+        } else { matchCount += 1; }
+        // RESULT: most values are same as length? but 5 mismatch, some less, some more, what does this mean?
+        if (state.linearHistoryIndex != state.linearHistory.length) {
+            // console.log(`${header} state.linearHistoryIndex is not same as length`, state.linearHistoryIndex, state.linearHistory.length);
+        } else { matchCount += 1; }
+
+        if (state.pendingSnapshot) {
+            const properties = Object.keys(state.pendingSnapshot);
+            // RESULT: no unexpected structure
+            if (properties.length != 1 || properties[0] != 'entries') {
+                console.log(`${header} state.pendingSnapshot unexpected properties`, properties);
+            } else { matchCount += 1; }
+            // RESULT: all is array
+            if (!Array.isArray(state.pendingSnapshot.entries)) {
+                console.log(`${header} state.pendingSnapshot.entries is not array`);
+            } else { matchCount += 1; }
+            // RESULT: no data
+            if (state.pendingSnapshot.entries.length) {
+                console.log(state.pendingSnapshot);
+            }
+            for (const entry of state.pendingSnapshot.entries) {
+                validateStateEntry(`${header} state.pendingsnapshot.entries`, entry);
+            }
+        }
+        if (state.recentSnapshot) {
+            const properties = Object.keys(state.recentSnapshot);
+            // RESULT: no unexpected structure
+            if (properties.length != 1 || properties[0] != 'entries') {
+                console.log(`${header} state.recentSnapshot unexpected properties`, properties);
+            } else { matchCount += 1; }
+            // RESULT: all is array
+            if (!Array.isArray(state.recentSnapshot.entries)) {
+                console.log(`${header} state.recentSnapshot.entries is not array`);
+            } else { matchCount += 1; }
+            for (const entry of state.recentSnapshot.entries) {
+                // RESULT: no unexpected structure, all field is non empty
+                validateStateEntry(`${header} state.recentSnapshot.entries`, entry);
+            }
+        }
+
+        // plan for write
+        // 1. request.slashCommand is same as request.message.parts[].command, this means request.slashCommand is not needed
+        // 2. TODO request.confirmation
+        // 3. request.agent is same as request.message.parts[].agent, this means request.agent is not needed
+        // 4. request.agent.id is same as request.result.metadata.agentId, this means request.result.metadata.agentId is not needed
+        // 5. request.message.text is same as constructed from request.message.parts, so request.message.parts is not needed
+        // 6. request.result.metadata.renderedUserMessage[0].text includes <context>, <editorContext>, etc.
+        //    should be used instead of request.message.text if available
+        // 7. renderedglobalcontext only appears at max once, and must be at first request, so can be system message
+        // 8. metadata.toolcallrounds's tool call id is same as metadata.toolresults tool call id, they combine to be tool calls
+        // 9.1. collect response text blocks
+        // 9.2. ignore markdownvuln because all values are false positive
+        // 9.3. confirmation is the last block, and it's answer is in next request
+        // 9.4. ignore preparetoolinvocation because have matching toolinvocationserialized as next block
+        // 9.5. toolinvocationserialized is display message, should not appear in response text
+        //      toolinvocationserialized.id cannot match neither metadata.toolcallrounds.id nor metadata.toolcallrounds.toolcalls.id
+        //      as metadata.toolcallrounds contains the formal id,name,arguments list, response.toolinvocationserialized cannot be included
+        // 9.6. include confirmation in result metadata
+        // 9.7. progressMessage and warning are system message like invocationmessage, don't collect
+        // 9.8.
 
         // TODO prepare for write:
         // which are major texts, which are tool call rounds, which additional information to collect?
