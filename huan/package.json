@@ -1,0 +1,15 @@
+{
+  "name": "work",
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {},
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "dayjs": "^1.11.23",
+    "diff": "^9.0.0",
+    "fast-xml-parser": "^5.12.1",
+    "mysql2": "^3.24.6",
+    "typescript": "^7.0.2",
+    "yaml": "^2.9.1"
+  }
+}
