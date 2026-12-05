@@ -146,3 +146,26 @@ Result knowledge, currently,
   tsconfig.json, that's a real vscode bug
 - no need to use .code-workspace now because you manage the file structure in devcontainer setting mounts and manage
   workspace level setting in devcontainer configuration
+
+## Run vscode in Browser!
+
+to avoid potential vscode ui vulnerabilities that acquire windows side priviledge and read all wsl and wsl containers
+
+not https://vscode.dev, it is a primitive web experience that nearly don't have a server part but run some extensions
+in works in browser javascript environment and is suitable for temporary edits for github projects or azure projects,
+while code-server is running full vscode functionality at server side and access it in browser, vscode itself cli have
+the capibility to run as a server, vscode remote wsl will install a code server in wsl, vscode dev container install
+a server in the container, but the code cli in wsl's serve-web command don't work? you seems need some additional build
+configurations to make this work more smoothly, TODO clarify this section
+
+to start a community built code server, you may first find https://hub.docker.com/r/linuxserver/code-server/ which is
+a https://linuxserver.io/ project, the website is not that ai but kind of commercial, you open its dockerfile at
+https://github.com/linuxserver/docker-code-server/blob/master/Dockerfile and see it's downloading coder/code-server,
+or https://github.com/coder/code-server, docs https://coder.com/docs/code-server, coder provides prebuilt image at
+https://hub.docker.com/r/codercom/code-server, but considering the download time and manual installation is simple
+according to https://coder.com/docs/code-server/install, I'd like use standalone release to setup base image on my
+own, additionally, the patch files of coder/code-server is very limited so the attack surface should be limited, also
+searching for this topic yields really many dev container results, indicates the topic is not not that popular and
+paid attention, TODO openvsx reputation
+
+oh, download the release package and extract is enough to start code-server and open web page and write files
