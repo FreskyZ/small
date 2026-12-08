@@ -136,11 +136,11 @@ impl JsonSchema {
 
 static DEF_READ_FILE: ToolDefinition = ToolDefinition {
     name: "read-file",
-    description: "Read the contents of a file. Can specify a line range to read using start-line and end-line parameter, default to read 400 lines of content start from first line.",
+    description: "Read the contents of a file. Can specify a line range to read using start-line and end-line parameter, default to read 1000 lines of content start from first line.",
     input_schema: JsonSchema::object(&[
         ("path", JsonSchema::string("The path of the file to read.")),
         ("start-line", JsonSchema::number("Beginning line to read, start from 1, inclusive, default to 1")),
-        ("end-line", JsonSchema::number("Ending line to read, start from 1, exclusive, default to 400 lines of content after start-line.")),
+        ("end-line", JsonSchema::number("Ending line to read, start from 1, inclusive, default to 1000 lines of content after start-line.")),
     ], &["path"]),
 };
 #[derive(Deserialize)]
@@ -152,15 +152,29 @@ pub struct ReadFileInput {
     end_line: Option<usize>,
 }
 pub fn handle_read_file(workspace: &str, input: ReadFileInput) -> Result<String> {
-    let content = fs::read_to_string(Path::new(workspace).join(input.path))?;
+    let content = match fs::read_to_string(Path::new(workspace).join(&input.path)) {
+        Ok(content) => content,
+        Err(e) => return Ok(format!("Error: {}", e)),
+    };
+    let total_lines = content.lines().count();
     // these start from 1
-    match (input.start_line, input.end_line) {
-        (None, None) => Ok(content.lines().take(399).collect::<Vec<_>>().join("\n")),
+    let (skip, take, description) = match (input.start_line, input.end_line) {
+        (None, None) => (None, Some(1000), "Lines 1 to 1000".to_string()),
         // TODO validate this subtractions
-        (None, Some(end_line)) => Ok(content.lines().take(end_line - 1).collect::<Vec<_>>().join("\n")),
-        (Some(start_line), None) => Ok(content.lines().skip(start_line - 1).collect::<Vec<_>>().join("\n")),
-        (Some(start_line), Some(end_line)) => Ok(content.lines().skip(start_line - 1).take(end_line - start_line).collect::<Vec<_>>().join("\n")),
-    }
+        (None, Some(end_line)) => (None, Some(end_line), format!("Lines 1 to {}", end_line)),
+        (Some(start_line), _) if start_line < 1 => return Ok("Error: start-line out of range".to_string()),
+        (Some(start_line), None) => (Some(start_line - 1), None, format!("Lines {} to end", start_line)),
+        (Some(start_line), Some(end_line)) if start_line > end_line => return Ok("Error: start-line should not be larger than end-line".to_string()),
+        (Some(start_line), Some(end_line)) => (Some(start_line - 1), Some(end_line - start_line + 1), format!("Lines {} to {}", start_line, end_line)),
+    };
+    let content = match (skip, take) {
+        (None, None) => unreachable!(),
+        (Some(skip), None) => content.lines().skip(skip).collect::<Vec<_>>().join("\n"),
+        (None, Some(take)) => content.lines().take(take).collect::<Vec<_>>().join("\n"),
+        (Some(skip), Some(take)) => content.lines().skip(skip).take(take).collect::<Vec<_>>().join("\n"),
+    };
+
+    Ok(format!("File: `{}`. {} ({} lines total):\n{}", input.path, description, total_lines, content))
 }
 
 static DEF_EDIT_FILE: ToolDefinition = ToolDefinition {
@@ -310,13 +324,10 @@ pub fn handle_get_current_time(_input: GetCurrentTimeInput) {}
 
 // TODO try whitelist shell commands instead of dedicated ls/git/rg/python etc. commands
 static DEF_RUN_COMMAND: ToolDefinition = ToolDefinition {
-    name: "run-command",
-    description: concat!("Run command synchronously. The command may be audited by user or other mechanism. ",
-        "Output may be error, timeout or truncated if it is too long. Avoid dangerous commands and instruct user to determine and execute manually."),
+    name: "bash",
+    description: "Run bash command synchronously.",
     input_schema: JsonSchema::object(&[
         ("command", JsonSchema::string("The command to run.")),
-        ("workingDirectory", JsonSchema::string("Command working directory, default to current workspace.")),
-        ("shell", JsonSchema::bool("Set true to use shell features like pipe, environment variables and home directory.")),
         ("description", JsonSchema::string("Provide a description to use when the agent prompt user for approval or later to diagnostic unexpected errors.")),
     ], &["command", "description"]),
 };

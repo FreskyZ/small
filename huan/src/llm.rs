@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 use std::fs;
 use std::fmt;
+use std::io::Read as _;
+use anyhow::Context as _;
 use anyhow::{Result, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{Timelike as _, Utc};
 use futures_util::StreamExt;
 use serde::{Serialize, Serializer, Deserialize, Deserializer};
@@ -10,17 +13,46 @@ use serde::de::{Error as DeserializeError, Visitor as DeserializeVisitor};
 use serde::ser::{SerializeMap as _, SerializeSeq as _};
 use crate::sse::{EventStreamParser, ServerSentEvent};
 use crate::handler::ALL_TOOLS;
-use crate::session::{Role, Thinking, RequestConfig};
+use crate::session::{File, Role, Thinking, RequestConfig};
 use crate::session::{ContentBlock, Message, Session, ResponseMetadata};
 
 // specific api provider's request type, response type and sse handling, not include sse itself
 
-// serialize same data structure to use in llm api
-struct ContentBlockSerializeHelper<'a>(&'a ContentBlock);
+// you still need this for nested object
+struct ImageContentBlockSerializeHelper<'a> {
+    file: &'a File,
+    content: &'a Option<Vec<u8>>,
+}
+impl<'a> Serialize for ImageContentBlockSerializeHelper<'a> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(remote) = &self.file.remote {
+            map.serialize_entry("type", "file")?;
+            map.serialize_entry("file_id", &remote.remote_id)?;
+        } else if let Some(url) = &self.file.url {
+            map.serialize_entry("type", "url")?;
+            map.serialize_entry("url", url)?;
+        } else {
+            map.serialize_entry("type", "base64")?;
+            map.serialize_entry("media_type", &self.file.media_type)?;
+            let Some(content) = self.content else { unreachable!("no content?") };
+            // base64.encode does not fail
+            map.serialize_entry("data", &STANDARD.encode(&content))?;
+        }
+        map.end()
+    }
+}
+
+// serialize same data structure with different property name and structure to use in llm api
+struct ContentBlockSerializeHelper<'a>{
+    block: &'a ContentBlock,
+    files: &'a [(&'a File, Option<Vec<u8>>)],
+}
+
 impl<'a> Serialize for ContentBlockSerializeHelper<'a> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
         let mut map = serializer.serialize_map(None)?;
-        match self.0 {
+        match self.block {
             ContentBlock::Text{ name, value, .. } => {
                 map.serialize_entry("type", "text")?;
                 if let Some(name) = name {
@@ -29,6 +61,12 @@ impl<'a> Serialize for ContentBlockSerializeHelper<'a> {
                     map.serialize_entry("text", value)?;
                 }
             },
+            ContentBlock::Image{ name } => {
+                map.serialize_entry("type", "image")?;
+                let Some((file, content)) = self.files.iter()
+                    .find(|f| &f.0.name == name) else { unreachable!("file not found?") };
+                map.serialize_entry("source", &ImageContentBlockSerializeHelper{ file, content: &content })?;
+            }
             ContentBlock::Thinking{ value, signature } => {
                 map.serialize_entry("type", "thinking")?;
                 map.serialize_entry("thinking", value)?;
@@ -50,13 +88,16 @@ impl<'a> Serialize for ContentBlockSerializeHelper<'a> {
     }
 }
 // serialize same data structure to use in llm api
-pub struct ContentSerializeHelper<'a>(pub &'a [ContentBlock]);
+struct ContentSerializeHelper<'a>{
+    blocks: &'a [ContentBlock],
+    files: &'a [(&'a File, Option<Vec<u8>>)],
+}
 impl<'a> Serialize for ContentSerializeHelper<'a> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
-        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-        for element in self.0 {
-            if !matches!(element, ContentBlock::Text{ active: false, .. }) {
-                seq.serialize_element(&ContentBlockSerializeHelper(element))?;
+        let mut seq = serializer.serialize_seq(Some(self.blocks.len()))?;
+        for block in self.blocks {
+            if !matches!(block, ContentBlock::Text{ active: false, .. }) {
+                seq.serialize_element(&ContentBlockSerializeHelper{ block, files: self.files })?;
             }
         }
         seq.end()
@@ -64,12 +105,15 @@ impl<'a> Serialize for ContentSerializeHelper<'a> {
 }
 
 // serialize same data structure to use in llm api
-pub struct MessageSerializeHelper<'a>(pub &'a Message);
+struct MessageSerializeHelper<'a>{
+    message: &'a Message,
+    files: &'a [(&'a File, Option<Vec<u8>>)],
+}
 impl<'a> Serialize for MessageSerializeHelper<'a> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
         let mut map = serializer.serialize_map(Some(2))?;
-        map.serialize_entry("role", &self.0.role)?;
-        map.serialize_entry("content", &ContentSerializeHelper(&self.0.content))?;
+        map.serialize_entry("role", &self.message.role)?;
+        map.serialize_entry("content", &ContentSerializeHelper{ blocks: &self.message.content, files: self.files })?;
         map.end()
     }
 }
@@ -88,6 +132,9 @@ impl<'k, 'v, K, V> Serialize for MinorSerializeHelper<'k, 'v, K, V>
 struct RequestBody<'a> {
     config: &'a RequestConfig,
     thread: Vec<&'a Message>,
+    // &File is &Session lifetime, &referenced_files is pub fn run's lifetime,
+    // but it's ok to unify them to pub fn run's lifetime
+    files: &'a [(&'a File, Option<Vec<u8>>)],
 }
 impl<'a> Serialize for RequestBody<'a> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
@@ -97,9 +144,10 @@ impl<'a> Serialize for RequestBody<'a> {
         // .map(|m| Helper(m)) you cannot change to .map(Helper), which is very confusing, so reject
         #[allow(clippy::explicit_auto_deref)]
         map.serialize_entry("messages", &self.thread.iter()
-            .filter(|m| !m.role.is_system()).map(|m| MessageSerializeHelper(*m)).collect::<Vec<_>>())?;
+            .filter(|m| !m.role.is_system())
+            .map(|m| MessageSerializeHelper{ message: *m, files: self.files }).collect::<Vec<_>>())?;
         if let Some(system_message) = &self.thread.iter().find(|m| m.role.is_system()) {
-            map.serialize_entry("system", &ContentSerializeHelper(&system_message.content))?;
+            map.serialize_entry("system", &ContentSerializeHelper{ blocks: &system_message.content, files: self.files })?;
         }
         if let Some(max_tokens) = self.config.max_tokens {
             map.serialize_entry("max_tokens", &max_tokens)?;
@@ -724,6 +772,65 @@ pub async fn run(parameters: RequestParameters<'_>) -> Result<Message> {
     // already validated parent role relationship, request message id is user,
     // message without parent id is user and no loop in parent relationship, no need to validate more
 
+    // file names should not duplicate in thread?
+    // read files inside serialize impl is very bad,
+    // read them here is also compatible with future change to promise.all them
+    let mut has_file_service = false;
+    let mut referenced_files = Vec::<(&File, Option<Vec<u8>>)>::new();
+    for &message in &thread {
+        for (block_index, block) in message.content.iter().enumerate() {
+            if let ContentBlock::Image{ name } = block {
+                if referenced_files.iter().any(|f| &f.0.name == name) {
+                    bail!("message[{}]: duplicate image file name {} in thread?", message.id, name);
+                } else if let Some(file) = parameters.session.files.iter().find(|f| &f.name == name) {
+                    if file.remote.is_some() {
+                        has_file_service = true;
+                    }
+                    let file_ext = std::path::Path::new(&file.name)
+                        .extension().map(|v| v.to_str()).flatten().unwrap_or("");
+                    if !matches!(file_ext, "jpg" | "png" | "gif" | "webp") {
+                        bail!(concat!("message[{}].content[{}]: unsupported image ext {}, ",
+                            "currently only support jpg, png, gif, webp"), message.id, block_index, file_ext);
+                    }
+                    // already validated file.media_type
+
+                    let mut file_path = parameters.session.file_path.clone();
+                    let Some(session_file_stem) = parameters.session.file_path.file_stem().map(|v| v.to_str()).flatten() else {
+                        bail!("message[{}].content[{}]: you don't have a normal file stem for session file path?", message.id, block_index);
+                    };
+                    // pop: the file path successfully reads a session, no pop must pop something
+                    file_path.pop();
+                    file_path.push(format!("{}-{}.{}", session_file_stem, file.local_id, file_ext));
+                    // if no url and remote id, need read full file,
+                    let content = if file.url.is_none() && file.remote.is_none() {
+                        fs::read(&file_path).with_context(|| format!("failed to read {}", file_path.display()))?
+                    // if have some, need read header and length for validation
+                    } else {
+                        let mut file = fs::File::open(&file_path).with_context(|| format!("failed to read {}", file_path.display()))?;
+                        let mut content = vec![0; 128];
+                        let bytes_read = file.read(&mut content)?;
+                        if bytes_read < 128 { content.truncate(bytes_read); }
+                        content
+                    };
+                    let Some(inferred_type) = infer::get(&content) else {
+                        bail!("message[{}].content[{}]: cannot infer file type from content? the file may be corrupted", message.id, block_index);
+                    };
+                    let inferred_media_type = inferred_type.mime_type();
+                    if !matches!(inferred_media_type, "image/jpeg" | "image/png" | "image/gif" | "image/webp") {
+                        bail!("message[{}].content[{}]: unsupported inferred media type {}", message.id, block_index, inferred_media_type);
+                    }
+                    if inferred_media_type != file.media_type {
+                        bail!("message[{}].content[{}]: inferred media type not same as declared media type? {}, {}",
+                            message.id, block_index, inferred_media_type, file.media_type);
+                    }
+                    referenced_files.push((file, if file.url.is_none() && file.remote.is_none() { Some(content) } else { None }))
+                } else {
+                    bail!("message[{}].content[{}]: file name {} not found?", message.id, block_index, name);
+                }
+            }
+        }
+    }
+
     // validate tool names
     let unknown_tool_names = parameters.config.tool_names.iter()
         .map(|n| n.as_str())
@@ -732,7 +839,7 @@ pub async fn run(parameters: RequestParameters<'_>) -> Result<Message> {
         bail!("unknown tool names {}", unknown_tool_names.join(","));
     }
 
-    let request_body = RequestBody { config: &parameters.config, thread };
+    let request_body = RequestBody { config: &parameters.config, thread, files: &referenced_files };
     fs::write("request.json", &serde_json::to_string_pretty(&request_body)?)?;
     
     let base_url = parameters.config.base_url.as_deref().unwrap_or("https://api.deepseek.com/anthropic");
@@ -746,7 +853,11 @@ pub async fn run(parameters: RequestParameters<'_>) -> Result<Message> {
     let client = reqwest::Client::builder().build()?;
     let request = client
         .post(url.clone())
-        .header("content-type", "application/json")
+        .header("content-type", "application/json");
+    let request = if has_file_service {
+        request.header("anthropic-beta", "files-api-2025-04-14")
+    } else { request };
+    let request = request
         .bearer_auth(parameters.api_key)
         .json(&request_body).build()?;
     // unwrap: provided nanosecond is valid

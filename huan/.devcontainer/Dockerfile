@@ -23,4 +23,5 @@ EORUN
 ENTRYPOINT ["/code/bin/code-server", "/huan.code-workspace"]
 
 # docker build --target code-server --tag my/huan-code .devcontainer
-# docker run --rm --name huan-code1 --network host -h HUAN-CODE -v small-repo:/work -v huan-data:/data -v cargo-download-cache:/rust-install/cargo/registry my/huan-code
+# # not --rm, so can stop and continue
+# docker run -d --name huan-code1 --network host -h HUAN-CODE -v small-repo:/work -v huan-data:/data -v cargo-download-cache:/rust-install/cargo/registry my/huan-code

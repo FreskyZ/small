@@ -1,4 +1,5 @@
 use std::fmt;
+use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 
 // in memory session structure
@@ -40,6 +41,10 @@ pub enum ContentBlock {
     Thinking {
         value: String,
         signature: String,
+    },
+    Image {
+        // name from session.files
+        name: String,
     },
     ToolUse{ 
         id: String,
@@ -133,9 +138,36 @@ pub struct Message {
     pub response_metadata: Option<ResponseMetadata>,
 }
 
+// they call this feature files api which cannot provide a unique part to name this type
+// so call this remote file
+#[derive(Debug)]
+#[allow(dead_code)] // TODO use in files api invocation
+pub struct RemoteFile {
+    // llm provider's files api id
+    pub remote_id: String,
+    pub purpose: String,
+    // as all files are saved local, require all remote files to have expire time
+    pub expire_time: DateTime<Utc>,
+}
+#[derive(Debug)]
+pub struct File {
+    // local file is stored beside session file in name {session-id}-{file-local-id}.{ext}
+    pub local_id: String,
+    // local only, conversation api and files api all don't require a name
+    // message content reference file by this name, use id is not clear for read
+    pub name: String,
+    // record a media type for validate and use in conversation api
+    pub media_type: String,
+    // record this if file comes from an url
+    pub url: Option<String>,
+    pub remote: Option<RemoteFile>,
+}
+
 #[derive(Debug)]
 pub struct Session {
+    pub file_path: PathBuf,
     pub name: String,
+    pub files: Vec<File>,
     // this is a flattened array of message tree structure, items reference parent node by id and parent id
     pub messages: Vec<Message>,
 }
@@ -167,6 +199,8 @@ impl fmt::Display for ContentBlock {
                 write!(f, "   text:\n   {}", LongText(value)),
             ContentBlock::Thinking{ value, .. } =>
                 write!(f, "   think:\n   {}", LongText(value)),
+            ContentBlock::Image{ name } =>
+                write!(f, "   image: {}", name),
             ContentBlock::ToolUse{ id, name, input } =>
                 write!(f, "   tool-use: {}:\n   {}({})", id, name, input),
             ContentBlock::ToolResult{ id, value, .. } =>
@@ -190,6 +224,12 @@ impl fmt::Display for RequestConfig {
 impl fmt::Display for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "name: {}", self.name)?;
+        for file in &self.files {
+            write!(f, "\nfile-{}:", file.local_id)?;
+            write!(f, "\n   name: {}, {}", file.name, file.media_type)?;
+            if let Some(url) = &file.url { write!(f, "\n   url: {}", url)?; }
+            if let Some(remote) = &file.remote { write!(f, "\n   file-id: {}", remote.remote_id)?; }
+        }
         for message in &self.messages {
             write!(f, "\n{} {}", message.role.display(), message.id)?;
             if let Some(parent_id) = message.parent_id { write!(f, ">{}", parent_id)?; }
