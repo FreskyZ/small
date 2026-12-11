@@ -16,7 +16,7 @@ set -ex
 /code/setup.sh && rm /code/setup.sh
 /code/bin/code-server --install-extension /code/offline-extensions/rust-lang.rust-analyzer-0.4.3143@linux-x64.vsix
 cat <<'EOCAT' > /huan.code-workspace
-{"folders":[{"path": "/work/huan"},{"path": "/data"}],"settings":{}}
+{"folders":[{"path": "/work/huan"},{"path": "/data"}],"settings":{"explorer.sortOrderLexicographicOptions": "unicode"}}
 EOCAT
 EORUN
 
