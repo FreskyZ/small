@@ -92,24 +92,24 @@ impl<'de> DeserializeVisitor<'de> for ContentBlockDeserializeVisitor {
                 "kind" => {
                     kind = match (map.next_value::<&str>()?, self.0) {
                         ("text", _) => Some("text"),
-                        ("image", Role::User) => Some("image"),
+                        ("file", Role::User) => Some("file"),
                         ("think", Role::Assistant) => Some("think"),
                         ("tool-use", Role::Assistant) => Some("tool-use"),
                         ("tool-result", Role::User) => Some("tool-result"),
                         (other, _) => return Err(DeserializeError::unknown_variant(other, match self.0 {
                             Role::System => &["text"], // system
-                            Role::User => &["text", "tool-result"],
+                            Role::User => &["text", "file", "tool-result"],
                             Role::Assistant => &["text", "think", "tool-use"],
                         })),
                     };
                 },
                 other if kind.is_none() => return Err(DeserializeError::unknown_field(other, &["kind before other fields"])),
                 "name" if matches!((kind, self.0),
-                    | (Some("image" | "tool-use"), _)
+                    | (Some("file" | "tool-use"), _)
                     | (Some("text"), Role::System | Role::User) // not allow name in assistant content block kind=text
                 ) => name = Some(map.next_value()?),
-                // this next_value::<&str> is unacceptable?
-                "value" if matches!(kind, Some("text" | "image" | "think" | "tool-result")) => value = Some(map.next_value::<String>()?),
+                // this next_value::<&str> is unacceptable? TODO this is because escape, you need cowstrdeserializer too
+                "value" if matches!(kind, Some("text" | "think" | "tool-result")) => value = Some(map.next_value::<String>()?),
                 "active" if matches!(kind, Some("text")) => active = Some(map.next_value()?),
                 // whitespace records is inline json
                 "whitespace" if matches!(kind, Some("text" | "think" | "tool-result")) =>
@@ -135,7 +135,7 @@ impl<'de> DeserializeVisitor<'de> for ContentBlockDeserializeVisitor {
                 other => return Err(DeserializeError::unknown_field(other, match kind {
                     None => unreachable!(),
                     Some("text") => &["name", "value", "whitespace"],
-                    Some("image") => &["base64", "media-type", "url", "file-id"],
+                    Some("file") => &["name"],
                     Some("think") => &["value", "signature", "whitespace"],
                     Some("tool-use") => &["id", "name", "input"],
                     Some("tool-result") => &["id", "value", "whitespace", "metadata"],
@@ -152,10 +152,10 @@ impl<'de> DeserializeVisitor<'de> for ContentBlockDeserializeVisitor {
             let Some(input) = tool_use_input else { return Err(DeserializeError::missing_field("input")) };
             return Ok(ContentBlock::ToolUse{ id, name, input });
 
-        // image don't use value, process first, too
-        } else if kind == "image" {
+        // file don't use value, process first, too
+        } else if kind == "file" {
             let Some(name) = name else { return Err(DeserializeError::missing_field("name")) };
-            return Ok(ContentBlock::Image{ name });
+            return Ok(ContentBlock::File{ name });
         }
 
         // check value before whitespace don't have trailing whitespaces
@@ -270,8 +270,8 @@ impl<'a> Serialize for ContentBlockSerializeHelper<'a> {
                     map.serialize_entry("active", &false)?;
                 }
             },
-            ContentBlock::Image{ name } => {
-                map.serialize_entry("kind", "image")?;
+            ContentBlock::File{ name } => {
+                map.serialize_entry("kind", "file")?;
                 map.serialize_entry("name", name)?;
             },
             ContentBlock::Thinking{ value, signature } => {
@@ -559,7 +559,6 @@ impl<'de> DeserializeVisitor<'de> for FileDeserializeVisitor {
     fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error> where A: MapAccess<'de> {
         let mut local_id = None;
         let mut name = None;
-        let mut media_type = None;
         let mut url = None;
         let mut remote_id = None;
         let mut purpose = None;
@@ -568,41 +567,35 @@ impl<'de> DeserializeVisitor<'de> for FileDeserializeVisitor {
             match key {
                 "id" => local_id = Some(map.next_value()?),
                 "name" => name = Some(map.next_value()?),
-                "media-type" => media_type = Some(map.next_value()?),
                 "url" => url = Some(map.next_value::<&str>()?),
                 "file-service-id" => remote_id = Some(map.next_value()?),
                 "file-service-purpose" => purpose = Some(map.next_value()?),
                 "file-service-expire-time" => expire_time = Some(map.next_value()?),
+                "metadata" => { map.next_value::<IgnoredAny>()?; },
                 other => return Err(DeserializeError::unknown_field(other,
                     &["id", "name", "media-type", "url", "file-service-id", "file-service-purpose", "file-service-expire-time"])),
             }
         }
         let Some(local_id) = local_id else { return Err(DeserializeError::missing_field("id")); };
         let Some(name) = name else { return Err(DeserializeError::missing_field("name")); };
-        let Some(media_type) = media_type else { return Err(DeserializeError::missing_field("media-type")); };
-        if !matches!(media_type, "image/jpeg" | "image/png" | "image/gif" | "image/webp") {
-            return Err(DeserializeError::invalid_value(Unexpected::Str(media_type), &"jpg, png, gif, webp"));
-        }
         if let Some(url) = &url && let Err(error) = reqwest::Url::parse(url) {
             return Err(DeserializeError::invalid_value(Unexpected::Str(&format!("{:?}", error)), &"valid url"));
         }
         let remote = if let Some(remote_id) = remote_id {
-            let Some(purpose) = purpose else { return Err(DeserializeError::missing_field("file-service-purpose")); };
-            if !matches!(purpose, "user_data" | "text_recognition" | "rich_layout_recognition") {
+            if let Some(purpose) = purpose && !matches!(purpose, "user_data" | "text_recognition" | "rich_layout_recognition") {
                 return Err(DeserializeError::invalid_value(Unexpected::Str(purpose), &"user_data, text_recognition, rich_layout_recognition"));
             }
-            let Some(expire_time) = expire_time else { return Err(DeserializeError::missing_field("file-service-expire-time")); };
-            if expire_time > Utc::now() {
+            if let Some(expire_time) = expire_time && expire_time > Utc::now() {
                 return Err(DeserializeError::custom("file-service-id expired, for now I decide this to be an error"));
             }
-            Some(RemoteFile{ remote_id, purpose: purpose.to_string(), expire_time })
+            Some(RemoteFile{ remote_id, purpose: purpose.map(|p| p.to_string()), expire_time })
         } else {
             if purpose.is_some() { return Err(DeserializeError::custom("cannot provide file-service properties without file-service-id")); }
             if expire_time.is_some() { return Err(DeserializeError::custom("cannot provide file-service properties without file-service-id")); }
             None
         };
 
-        Ok(File { local_id, name, media_type: media_type.to_string(), url: url.map(|v| v.to_string()), remote })
+        Ok(File { local_id, name, url: url.map(|v| v.to_string()), remote, metadata: Vec::new() })
     }
 }
 impl<'de> Deserialize<'de> for File {
@@ -734,18 +727,18 @@ pub fn from_str(file_name: &str, original_value: &str) -> Result<(Session, Optio
         }
     }
 
-    // 5. image block reference file name
+    // 5. file block reference file name
     // here should not validate use of base64/url/file-id against thread length,
     // because it's complex and may not be suitable to evaluate every thread here
     for message in &session.messages {
         // not allow duplicate file name in single message
         let mut file_names = HashSet::new();
-        for block in &message.content {
-            if let ContentBlock::Image{ name } = block {
+        for (block_index, block) in message.content.iter().enumerate() {
+            if let ContentBlock::File{ name } = block {
                 if !session.files.iter().any(|f| &f.name == name) {
-                    raise!("message[{}]: image file name {} not found", message.id, name);
+                    raise!("message[{}].content[{}]: file name {} not found", message.id, block_index, name);
                 } else if !file_names.insert(name) {
-                    raise!("message[{}]: duplicate file name {}", message.id, name);
+                    raise!("message[{}].content[{}]: duplicate file name {}", message.id, block_index, name);
                 }
             }
         }
@@ -964,19 +957,19 @@ fn test_read() {
         "  - kind: text",
         "    name: additional-manual-description",
         "    value: additional manual description",
-        "  - kind: image",
+        "  - kind: file",
         "    name: test.jpg",
         "files:",
         "- id: xxxx",
         "  name: test.jpg",
-        "  media-type: image/jpeg",
+        "  metadata:",
+        "    media-type: image/jpeg",
     ].join("\n")).expect("deserialization failed");
 
     assert_eq!(session.name, "session name");
     assert_eq!(session.files.len(), 1);
     assert_eq!(session.files[0].local_id, "xxxx");
     assert_eq!(session.files[0].name, "test.jpg");
-    assert_eq!(session.files[0].media_type, "image/jpeg");
     assert!(session.files[0].url.is_none());
     assert!(session.files[0].remote.is_none());
     assert_eq!(session.messages.len(), 1);
@@ -986,8 +979,8 @@ fn test_read() {
     assert_eq!(session.messages[0].content.len(), 2);
     assert_matches!(&session.messages[0].content[0], ContentBlock::Text{ value, name, active }
         if name.as_deref() == Some("additional-manual-description") && value == "additional manual description" && *active);
-    let ContentBlock::Image{ name } = &session.messages[0].content[1] else {
-        panic!("messages[0].content[1] is not image");
+    let ContentBlock::File{ name } = &session.messages[0].content[1] else {
+        panic!("messages[0].content[1] is not file");
     };
     assert_eq!(name, "test.jpg");
     assert!(request_config.is_none());
@@ -999,8 +992,8 @@ fn test_read_errors() {
     let Err(error) = from_str("filename", "name: name\nuser 1>2:\n  content:\n    something1\nassistant 2>1:\n  content:\n    something2") else { panic!("unexpectedly pass") };
     assert!(error.to_string().contains("loop in parent relationship"), "{}", error);
 
-    let Err(error) = from_str("filename", "name: name\nuser 1>2:\n  content:\n  - kind: image\n    name: not-exist.jpg") else { panic!("unexpectedly pass") };
-    assert!(error.to_string().contains("image file name not-exist.jpg not found"), "{}", error);
+    let Err(error) = from_str("filename", "name: name\nuser 1>2:\n  content:\n  - kind: file\n    name: not-exist.jpg") else { panic!("unexpectedly pass") };
+    assert!(error.to_string().contains("file name not-exist.jpg not found"), "{}", error);
 }
 
 #[test]

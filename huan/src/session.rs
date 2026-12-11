@@ -42,7 +42,7 @@ pub enum ContentBlock {
         value: String,
         signature: String,
     },
-    Image {
+    File {
         // name from session.files
         name: String,
     },
@@ -145,9 +145,9 @@ pub struct Message {
 pub struct RemoteFile {
     // llm provider's files api id
     pub remote_id: String,
-    pub purpose: String,
+    pub purpose: Option<String>,
     // as all files are saved local, require all remote files to have expire time
-    pub expire_time: DateTime<Utc>,
+    pub expire_time: Option<DateTime<Utc>>,
 }
 #[derive(Debug)]
 pub struct File {
@@ -156,11 +156,14 @@ pub struct File {
     // local only, conversation api and files api all don't require a name
     // message content reference file by this name, use id is not clear for read
     pub name: String,
-    // record a media type for validate and use in conversation api
-    pub media_type: String,
     // record this if file comes from an url
     pub url: Option<String>,
     pub remote: Option<RemoteFile>,
+    #[allow(dead_code)]
+    pub metadata: Vec<(String, serde_json::Value)>,
+    // files api need media-type for inline image datauri or inline text content,
+    // but as file content is always validated so no need to require this property
+    // pub media_type: String,
 }
 
 #[derive(Debug)]
@@ -199,8 +202,8 @@ impl fmt::Display for ContentBlock {
                 write!(f, "   text:\n   {}", LongText(value)),
             ContentBlock::Thinking{ value, .. } =>
                 write!(f, "   think:\n   {}", LongText(value)),
-            ContentBlock::Image{ name } =>
-                write!(f, "   image: {}", name),
+            ContentBlock::File{ name } =>
+                write!(f, "   file: {}", name),
             ContentBlock::ToolUse{ id, name, input } =>
                 write!(f, "   tool-use: {}:\n   {}({})", id, name, input),
             ContentBlock::ToolResult{ id, value, .. } =>
@@ -226,7 +229,7 @@ impl fmt::Display for Session {
         write!(f, "name: {}", self.name)?;
         for file in &self.files {
             write!(f, "\nfile-{}:", file.local_id)?;
-            write!(f, "\n   name: {}, {}", file.name, file.media_type)?;
+            write!(f, "\n   name: {}", file.name)?;
             if let Some(url) = &file.url { write!(f, "\n   url: {}", url)?; }
             if let Some(remote) = &file.remote { write!(f, "\n   file-id: {}", remote.remote_id)?; }
         }
