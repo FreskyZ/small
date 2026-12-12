@@ -36,13 +36,13 @@ interface TrueSession {
     metadata: Record<string, any>,
     files: TrueFile[],
 }
-async function readtrue(): Promise<TrueSession[]> {
+async function readtrue(baseDirectory: string): Promise<TrueSession[]> {
 
-    const sessions: TrueSession[] = (await Promise.all((await fs.readdir('/data/huan-data')).map(async (filename): Promise<TrueSession> => {
+    const sessions: TrueSession[] = (await Promise.all((await fs.readdir(baseDirectory)).map(async (filename): Promise<TrueSession> => {
         if (!filename.endsWith('.yml')) { return; }
         let session: any;
         try {
-            session = yaml.parse(await fs.readFile(`/data/huan-data/${filename}`, 'utf-8'));
+            session = yaml.parse(await fs.readFile(path.join(baseDirectory, filename), 'utf-8'));
         } catch (error: any) {
             console.log(filename, error);
         }
@@ -86,87 +86,7 @@ async function readtrue(): Promise<TrueSession[]> {
     }
     return sessions;
 }
-const truesessions = await readtrue();
-
-async function fix5() {
-    interface Session5 {
-        id: string,
-        mapping: Record<string, Message5AndId>,
-    }
-    interface Message5AndId {
-        id: string,
-        parent: string,
-        children: string[],
-        message: Message5,
-    }
-    interface Message5 {
-        model: string,
-    }
-    const sessions = JSON.parse(await fs.readFile('/data/deepseek-export-20261105.json', 'utf-8')) as Session5[];
-
-    let matchCount = 0;
-    for (const [session, sessionIndex] of sessions.map((s, i) => [s, i] as const)) {
-
-        const actualPropertyNames = Object.keys(session).sort((a, b) => a.localeCompare(b));
-        const expectedPropertyNames = ['id', 'title', 'inserted_at', 'updated_at', 'mapping'].sort((a, b) => a.localeCompare(b));
-        if (actualPropertyNames.length != expectedPropertyNames.length || actualPropertyNames.some((n, i) => expectedPropertyNames[i] != n)) {
-            console.log(`session ${session.id} property name mismatch ${actualPropertyNames}`);
-        }
-
-        const truesession = truesessions.find(s => s.metadata?.source?.startsWith('deepseek-chatapp-migration-') && s.metadata['source-id'] == session.id);
-        if (!truesession) {
-            console.log(`${session.id}: true session not found?`);
-        }
-        const originalContent = await fs.readFile(`/data/huan-data/${truesession.filename}.yml`, 'utf-8');
-        const document = yaml.parseDocument(originalContent);
-
-        for (const [messageId, messageAndId] of Object.entries(session.mapping)) {
-            const actualPropertyNames = Object.keys(messageAndId).sort((a, b) => a.localeCompare(b));
-            const expectedPropertyNames = ['id', 'parent', 'children', 'message'].sort((a, b) => a.localeCompare(b));
-            if (actualPropertyNames.length != expectedPropertyNames.length || actualPropertyNames.some((n, i) => expectedPropertyNames[i] != n)) {
-                console.log(`session ${session.id} message ${messageId} property name mismatch ${actualPropertyNames}`);
-            }
-
-            if (messageId == 'root') {
-                continue;
-            }
-            const message = messageAndId.message;
-            const truemessage = truesession ? truesession.messages.find(m => m.id == +messageId) : null;
-            if (truesession && !truemessage) {
-                console.log(`session ${truesession.filename} message ${messageId} not found in existing data`);
-            }
-
-            // this is still using -chat and -reasoner? but not -flash and -pro?
-            if (!['deepseek-chat', 'deepseek-reasoner'].includes(message.model)) {
-                console.log(`session ${session.id} message ${messageId} model ${message.model}`);
-            } else { matchCount += 1; }
-
-            const messageKey = `${truemessage.role} ${messageId}${truemessage.parentId ? `>${truemessage.parentId}` : ''}`;
-            const metadataKey = truemessage.role == 'user' ? 'metadata' : 'response';
-            document.setIn([messageKey, metadataKey, 'model'], message.model);
-        }
-        const updatedContent = document.toString({ indentSeq: false, lineWidth: 0, flowCollectionPadding: false });
-        const changes = diffLines(originalContent, updatedContent).filter(c => c.added || c.removed);
-        // console.log(changes);
-        // RESULT: ok
-        if (changes.some(c => c.removed)) {
-            console.log(`${truesession.filename}: some change is removed?`);
-        } else { matchCount += 1; }
-        // RESULT: ok
-        for (const change of changes) {
-            if (change.value.trim() != `model: deepseek-chat` && change.value.trim() != 'model: deepseek-reasoner') {
-                console.log(`${truesession.filename}: unexpected change?`, change);
-            } else { matchCount += 1; }
-        }
-
-        // console.log(`write /data/huan-data-stage/${truesession.filename}.yml`);
-        // await fs.writeFile(`/data/huan-data-stage/${truesession.filename}.yml`, updatedContent);
-        // await fs.writeFile(`/data/huan-data/${truesession.filename}.yml`, updatedContent);
-    }
-    console.log(matchCount);
-    return sessions;
-}
-// await fix5();
+const truesessions = await readtrue('/data/huan-data');
 
 // although session3, session4, session6, sessionalt1-3 are all gone, keep the naming convention to make it unique
 interface Session7 {
@@ -190,37 +110,36 @@ interface Message7 {
     inserted_at: string,
     fragments: Fragment7[],
 }
+interface File7 {
+    id: string,
+    file_name: string,
+    file_size: number,
+    token_usage: number,
+    inserted_at: string, // iso8601
+    export_path: string,
+    is_image: boolean,
+    width: number,
+    height: number,
+}
+interface Result7 {
+    url: string,
+    title: string,
+    snippet: string,
+    published_at: string, // iso8601
+    site_icon: string,
+    site_name: string,
+}
 type Fragment7 =
     | { type: 'REQUEST', content: string }
     | { type: 'THINK', content: string }
     | { type: 'RESPONSE', content: string }
     // special RESPONSE for timeout or content_filter
     | { type: 'TEMPLATE_RESPONSE', content: string }
-    | {
-        type: 'FILE',
-        files: {
-            id: string,
-            file_name: string,
-            file_size: number,
-            token_usage: number,
-            inserted_at: string, // iso8601
-            export_path: string,
-            is_image: boolean,
-            width: number,
-            height: number,
-        }[],
-    }
+    | { type: 'FILE', files: File7[] }
     | {
         type: 'TOOL_SEARCH',
         queries: string[],
-        results: {
-            url: string,
-            title: string,
-            snippet: string,
-            published_at: string, // iso8601
-            site_icon: string,
-            site_name: string,
-        }[],
+        results: Result7[],
         status: 'FINISHED' | 'FAILED',
     }
     // no data
@@ -233,7 +152,11 @@ type Fragment7 =
 // stage#2: remove manifest, session_index, and edit histories
 //          validate message level properties, text content blocks and files, fill in missing file level properties
 // stage#3: validate search results, fill in missing search tool values
-// TODO for stable version, after validate itself properties, message id exist regard as same, message id list same regard as session same
+// stage#4: clear edits in read function, complete write function and complete workflow
+// workflow:
+// 1. run pass read, then run pass write
+// 2. disable write and change truesession to use -stage and run pass read
+// 3. move -stage files into main data directory and reset truesession directory and run pass read
 
 async function read7(): Promise<Session7[]> {
     const baseDirectory = '/data';
@@ -251,6 +174,7 @@ async function read7(): Promise<Session7[]> {
         allSessions.push(session);
         const filenameWithoutExtension = filename.substring(0, 36);
         
+        sessionCount += 1;
         // RESULT: ok
         if (!session.id) {
             console.log(`${filename}: missing session id`);
@@ -266,7 +190,6 @@ async function read7(): Promise<Session7[]> {
             console.log(`${session.id} property name mismatch ${actualProperties}`);
         } else { matchCount += 1; }
 
-        sessionCount += 1;
         const truesession = truesessions.find(s => s.metadata?.source?.startsWith('deepseek-chatapp-migration-') && s.metadata['source-id'] == session.id);
         if (!truesession) {
             // newSessionCount += 1;
@@ -280,7 +203,7 @@ async function read7(): Promise<Session7[]> {
         } else { matchCount += 1; }
         // RESULT: ok, don't forget trim
         if (truesession && session.title && session.title.trim() != truesession.name) {
-            console.log(`${header}: title mismatch (2)`);
+            console.log(`${header}: title mismatch`);
         } else { matchCount += 1; }
 
         // RESULT: none
@@ -290,13 +213,13 @@ async function read7(): Promise<Session7[]> {
 
         // RESULT: ok
         if (truesession && !dayjs(session.inserted_at).isSame(dayjs(truesession.metadata['source-create-time']), 'second')) {
-            console.log(`${header} time mismatch (2)`);
+            console.log(`${header} create time mismatch`);
         } else { matchCount += 1; }
         // RESULT: ok
         if (truesession && session.inserted_at != session.updated_at
             && !dayjs(session.updated_at).isSame(dayjs(truesession.metadata['source-update-time']), 'second')
         ) {
-            console.log(`${header} time mismatch (3)`);
+            console.log(`${header} update time mismatch`);
         } else { matchCount += 1; }
 
         // only source 4 have this field, UPDATE: fixed for source 5 sessions
@@ -312,23 +235,15 @@ async function read7(): Promise<Session7[]> {
 
         // RESULT: ok, no message count change for existing sessions
         if (truesession && session.messages.length != truesession.messages.length) {
-            console.log(`${header} session count mismatch (2)`);
+            console.log(`${header}: message count mismatch`);
         } else { matchCount += 1; }
 
-        let document: ReturnType<typeof yaml.parseDocument>;
-        let documentOriginalContent: string;
-        if (truesession) {
-            documentOriginalContent = await fs.readFile(`/data/huan-data/${truesession.filename}.yml`, 'utf-8');
-            document = yaml.parseDocument(documentOriginalContent);
-        }
-        let hasDocumentChange = false;
-
         for (const message of session.messages) {
+            messageCount += 1;
             // RESULT: ok
             if (!message.id) {
                 console.log(`${header} missing message id`)
             } else { matchCount += 1; }
-            messageCount += 1;
             const mheader = `${header}/message#${message.id}`;
 
             // RESULT: no unexpected data structure
@@ -354,17 +269,6 @@ async function read7(): Promise<Session7[]> {
             if (truemessage && message.parent_id && message.parent_id != truemessage.parentId) {
                 console.log(`${mheader} parent id mismatch`, message.parent_id, truemessage.parentId);
             } else { matchCount += 1; }
-            // don't forget validation parent message role relationship for new messages
-            // RESULT: ok
-            if (parentMessage && !(
-                (message.role == 'USER' && parentMessage.role == 'ASSISTANT') || (message.role == 'ASSISTANT' || parentMessage.role == 'USER'))
-            ) {
-                console.log(`${mheader} unexpected parent role relationship`);
-            } else { matchCount += 1; }
-            // RESULT: ok
-            if (!message.parent_id && message.role == 'ASSISTANT') {
-                console.log(`${mheader} assistant message must have parent id`);
-            } else { matchCount += 1; }
 
             // RESULT: ok
             if (!['USER', 'ASSISTANT'].includes(message.role)) {
@@ -374,12 +278,20 @@ async function read7(): Promise<Session7[]> {
             if (truemessage && message.role.toLowerCase() != truemessage.role) {
                 console.log(`${mheader} role mismatch`);
             } else { matchCount += 1; }
+            // RESULT: ok
+            if (parentMessage && !((message.role == 'USER'
+                && parentMessage.role == 'ASSISTANT') || (message.role == 'ASSISTANT' || parentMessage.role == 'USER'))
+            ) {
+                console.log(`${mheader} unexpected parent role relationship`);
+            } else { matchCount += 1; }
+            // RESULT: ok
+            if (!message.parent_id && message.role == 'ASSISTANT') {
+                console.log(`${mheader} assistant message must have parent id`);
+            } else { matchCount += 1; }
 
             // RESULT: ok
-            if (truemessage && !dayjs(message.inserted_at)
-                .isSame(dayjs((truemessage.metadata || truemessage.response)['create-time']), 'second')
-            ) {
-                console.log(`${mheader} time mismatch`);
+            if (truemessage && !dayjs(message.inserted_at).isSame(dayjs(truemessage.metadata['create-time']), 'second')) {
+                console.log(`${mheader} create time mismatch`);
             } else { matchCount += 1; }
 
             // RESULT: ok
@@ -387,30 +299,30 @@ async function read7(): Promise<Session7[]> {
             if (!['FINISHED', 'CONTENT_FILTER', 'INCOMPLETE', 'TIMEOUT'].includes(message.status)) {
                 console.log(`${mheader} unexpected status`, message.status);
             } else { matchCount += 1; }
-            // RESULT: incomplete can mean partial, not always mean empty
+            // RESULT: incomplete may not mean no fragments
             if (message.status == 'INCOMPLETE' && message.fragments.length) {
                 // console.log(`${mheader} is incomplete but content is not empty`, message.fragments);
             }
-            // RESULT: all match, at 20250413 deepseek chatapp timeout for last time, and never timeout like this anymore
+            // RESULT: no fragments means incomplete status
+            if (!message.fragments.length && message.status != 'INCOMPLETE') {
+                console.log(`${mheader} no fragments but not incomplete`);
+            }
+            // RESULT: all match
+            // by the way, at 20250413 deepseek chatapp timeout for last time, and never timeout like this anymore
             if (message.status == 'TIMEOUT' && ![
                 '服务器繁忙，请稍后再试。',
                 'The server is busy. Please try again later.'
             ].includes((message.fragments[0] as any).content)) {
-                console.log(`${mheader} is timeout but content is not`, message.fragments);
+                console.log(`${mheader} is timeout but content not look like timeout`, message.fragments);
+            } else { matchCount += 1; }
+            // RESULT: many timeout sessions was marked FINISHED in source 4, and fixed, now none
+            if (truesession && message.status != truemessage.metadata.status) {
+                console.log(`${mheader} status mismatch`, message.status, truemessage.metadata.status);
             } else { matchCount += 1; }
 
             // RESULT: ok
             if (typeof message.thinking_enabled != 'boolean' || typeof message.search_enabled != 'boolean') {
                 console.log(`${mheader} thinking enabled or search enabled is not boolean`);
-            } else { matchCount += 1; }
-            // RESULT: ok
-            if (typeof message.accumulated_token_usage != 'number') {
-                console.log(`${mheader} accumualated token usage is not number`);
-            } else { matchCount += 1; }
-
-            // RESULT: many timeout sessions was marked FINISHED in source 4, and fixed, now none
-            if (truesession && message.status != truemessage.metadata.status) {
-                console.log(`${mheader} status mismatch`, message.status, truemessage.metadata.status);
             } else { matchCount += 1; }
             // RESULT: none
             if (truesession && message.thinking_enabled && !truemessage.metadata['thinking-enabled']) {
@@ -420,22 +332,18 @@ async function read7(): Promise<Session7[]> {
             if (truesession && message.search_enabled && !truemessage.metadata['search-enabled']) {
                 console.log(`${mheader} search enabled mismatch`);
             } else { matchCount += 1; }
+            // RESULT: ok
+            if (typeof message.accumulated_token_usage != 'number') {
+                console.log(`${mheader} accumualated token usage is not number`);
+            } else { matchCount += 1; }
             // RESULT: none
             if (truesession && message.accumulated_token_usage && message.accumulated_token_usage != truemessage.metadata['accumulated-token-usage']) {
-                console.log(`${mheader} accumulated token usage mismatch`);
+                console.log(`${mheader} accumulated token usage mismatch`, message.accumulated_token_usage, truemessage.metadata['accumulated-token-usage']);
             } else { matchCount += 1; }
 
-            // RESULT: empty means incomplete, although incomplete don't always mean empty
-            if (!message.fragments.length && message.status != 'INCOMPLETE') {
-                console.log(`${mheader} no fragments but not incomplete`);
-            }
-
             for (const [fragment, fragmentIndex] of message.fragments.map((f, i) => [f, i] as const)) {
+                const anyfragment = fragment as any;
                 const fheader = `${mheader}/fragment#${fragmentIndex}`;
-                // RESULT: ok
-                if (!['REQUEST', 'RESPONSE', 'TEMPLATE_RESPONSE', 'THINK', 'FILE', 'TOOL_SEARCH', 'READ_LINK', 'CONTENT_RISK'].includes(fragment.type)) {
-                    console.log(`${fheader}: unknown fragment type`, fragment.type);
-                }
                 // RESULT: ok
                 if (message.role == 'USER' && !['REQUEST', 'FILE'].includes(fragment.type)) {
                     console.log(`${fheader}: unknown fragment type for user`, fragment.type);
@@ -443,16 +351,23 @@ async function read7(): Promise<Session7[]> {
                     console.log(`${fheader}: unknown fragment type for assistant`, fragment.type);
                 } else { matchCount += 1; }
 
-                if (fragment.type == 'REQUEST') {
+                // text blocks are all simple { content: string }
+                if (['REQUEST', 'THINK', 'RESPONSE', 'TEMPLATE_RESPONSE'].includes(fragment.type)) {
                     // RESULT: ok
                     if (Object.keys(fragment).length != 2 && Object.keys(fragment).filter(k => k != 'type')[0] != 'content') {
-                        console.log(`${fheader}: REQUEST unexpected structure`);
+                        console.log(`${fheader}: ${fragment.type} unexpected structure`);
                     } else { matchCount += 1; }
                     // RESULT: ok
-                    if (typeof fragment.content != 'string' || !fragment.content) {
-                        console.log(`${fheader}: REQUEST content is not string or is empty`);
+                    if (typeof anyfragment.content != 'string' || !anyfragment.content) {
+                        console.log(`${fheader}: ${fragment.type} content is not string or is empty`);
                     } else { matchCount += 1; }
+                }
 
+                if (fragment.type == 'REQUEST') {
+                    // RESULT: none
+                    if (message.fragments.filter(f => f.type == 'REQUEST').length != 1) {
+                        console.log(`${fheader} multiple REQUEST blocks?`);
+                    }
                     if (truemessage) {
                         const trueContent = typeof truemessage.content == 'string'
                             ? truemessage.content : (truemessage.content.find(c => c.kind == 'text') as any).value;
@@ -462,78 +377,65 @@ async function read7(): Promise<Session7[]> {
                         } else { matchCount += 1; }
                     }
                 } else if (fragment.type == 'THINK') {
-                    // RESULT: ok
-                    if (Object.keys(fragment).length != 2 && Object.keys(fragment).filter(k => k != 'type')[0] != 'content') {
-                        console.log(`${fheader}: THINK unexpected structure`);
-                    } else { matchCount += 1; }
-                    // RESULT: ok
-                    if (typeof fragment.content != 'string' || !fragment.content) {
-                        console.log(`${fheader}: THINK content is not string or is empty`);
-                    } else { matchCount += 1; }
-
+                    // RESULT: none
+                    if (message.fragments.filter(f => f.type == 'THINK').length != 1) {
+                        console.log(`${fheader} multiple THINK blocks?`);
+                    }
                     // RESULT: new export format don't have citation syntax, some thinking block have citation syntax
                     if (truemessage) {
                         const oldContent = (truemessage.content[0] as any).value as string;
                         const newContent = fragment.content.trim().split('\n').map(v => v.trimEnd()).join('\n');
                         if (newContent != oldContent) {
-                            // console.log(`${fheader}: THINK content mismatch`, fragment.content, (truemessage.content[0] as any).value);
-                            // don't forget to trim again after remove citation syntax
-                            const oldContentWithout = oldContent
+                            // console.log(`${fheader}: THINK content mismatch`, newContent, oldContent);
+                            const oldContentWithoutCitation = oldContent
                                 .replaceAll(/\[!?citation:\d+\]/g, '')
+                                // don't forget to trim again after remove citation syntax
                                 .trim().split('\n').map(v => v.trimEnd()).join('\n');
-                            // RESULT: all same, this means no need to change existing data
-                            if (oldContentWithout != newContent) {
-                                console.log(`${fheader} still not same (2)`, diffLines(newContent, oldContentWithout).filter(c => c.added || c.removed));
+                            // RESULT: all same, what are you actually saving in your database?
+                            if (oldContentWithoutCitation != newContent) {
+                                console.log(`${fheader}: THINK content still mismatch`,
+                                    diffLines(newContent, oldContentWithoutCitation).filter(c => c.added || c.removed));
                             } else { matchCount += 1; }
                         } else { matchCount += 1; }
                     }
                 } else if (fragment.type == 'RESPONSE') {
-                    // RESULT: ok
-                    if (Object.keys(fragment).length != 2 && Object.keys(fragment).filter(k => k != 'type')[0] != 'content') {
-                        console.log(`${fheader}: RESPONSE unexpected structure`);
-                    } else { matchCount += 1; }
-                    // RESULT: ok
-                    if (typeof fragment.content != 'string' || !fragment.content) {
-                        console.log(`${fheader}: RESPONSE content is not string or is empty`);
-                    } else { matchCount += 1; }
-
-                    // may be think block if you forget
-                    const blockIndex = message.fragments.some(f => f.type == 'THINK') ? 1 : 0;
+                    // RESULT: none
+                    if (message.fragments.filter(f => f.type == 'RESPONSE').length != 1) {
+                        console.log(`${fheader} multiple RESPONSE blocks?`);
+                    }
                     // assistant message will not use plain content if you forget
                     // RESULT: new export format don't have citation syntax
                     if (truemessage) {
+                        // may have think block if you forget
+                        const blockIndex = message.fragments.some(f => f.type == 'THINK') ? 1 : 0;
                         const oldContent = (truemessage.content[blockIndex] as any).value as string;
                         const newContent = fragment.content.trim().split('\n').map(v => v.trimEnd()).join('\n');
                         if (newContent != oldContent) {
-                            // console.log(`${fheader}: RESPONSE content mismatch`, fragment.content, (truemessage.content[0] as any).value);
-                            const oldContentWithout = oldContent
+                            // console.log(`${fheader}: RESPONSE content mismatch`, newContent, oldContent);
+                            const oldContentWithoutCitation = oldContent
                                 .replaceAll(/\[!?citation:\d+\]/g, '')
                                 .trim().split('\n').map(v => v.trimEnd()).join('\n');
-                            // RESULT: all same, this means no need to change existing data
-                            if (oldContentWithout != newContent) {
-                                console.log(`${fheader} still not same`, diffLines(newContent, oldContentWithout).filter(c => c.added || c.removed));
+                            // RESULT: all same, what are you actually saving in your database?
+                            if (oldContentWithoutCitation != newContent) {
+                                console.log(`${fheader} RESPONSE content still mismatch`,
+                                    diffLines(newContent, oldContentWithoutCitation).filter(c => c.added || c.removed));
                             } else { matchCount += 1; }
                         } else { matchCount += 1; }
                     }
                 } else if (fragment.type == 'TEMPLATE_RESPONSE') {
-                    // RESULT: ok
-                    if (Object.keys(fragment).length != 2 && Object.keys(fragment).filter(k => k != 'type')[0] != 'content') {
-                        console.log(`${fheader}: TEMPLATE_RESPONSE unexpected structure`);
-                    } else { matchCount += 1; }
-                    // RESULT: ok
-                    if (typeof fragment.content != 'string' || !fragment.content) {
-                        console.log(`${fheader}: TEMPLATE_RESPONSE content is not string or is empty`);
-                    } else { matchCount += 1; }
-
-                    if (message.status == 'TIMEOUT' || message.status == 'CONTENT_FILTER') {
-                        // RESULT: same, this also means TEMPLATE_RESPONSE don't appear with RESPONSE
-                        if (fragment.content != (truemessage.content[0] as any).value) {
-                            console.log(`${fheader} TEMPLATE_RESPONSE unexpected content`);
-                        } else { matchCount += 1; }
-                    } else {
-                        // RESULT: none
+                    // RESULT: none
+                    if (message.fragments.filter(f => f.type == 'TEMPLATE_RESPONSE').length != 1) {
+                        console.log(`${fheader} multiple TEMPLATE_RESPONSE blocks?`);
+                    }
+                    // RESULT: none
+                    if (message.status != 'TIMEOUT' && message.status != 'CONTENT_FILTER') {
                         console.log(`${fheader} TEMPLATE_RESPONSE but is not TIMEOUT or CONTENT_FILTER`, fragment);
                     }
+                    // RESULT: same
+                    if (truemessage && fragment.content != (truemessage.content[0] as any).value) {
+                        console.log(`${fheader} TEMPLATE_RESPONSE unexpected content`);
+                    } else { matchCount += 1; }
+                    // RESULT: none
                     if (message.fragments.some(f => f.type == 'RESPONSE')) {
                         console.log(`${fheader} TEMPLATE_RESPONSE and RESPONSE appear at the same time`);
                     } else { matchCount += 1; }
@@ -543,15 +445,20 @@ async function read7(): Promise<Session7[]> {
                     // these have urls in user message, seems new feature after 202603
                     // but I did not send these urls to read, and many of them are example.com
                     // console.log(fheader, fragment);
-
+                    if (fragment.results.length) {
+                        console.log(fheader, fragment);
+                    }
                 } else if (fragment.type == 'CONTENT_RISK') {
-                    // console.log(fheader, fragment);
+                    // RESULT: none
+                    if (message.fragments.filter(f => f.type == 'CONTENT_RISK').length != 1) {
+                        console.log(`${fheader} multiple CONTENT_RISK blocks?`);
+                    }
                     // RESULT: no unexpected structure
                     const properties = Object.keys(fragment).filter(k => k != 'type').sort((a, b) => a.localeCompare(b));
                     if (properties.length != 2 || properties[0] != 'content' || properties[1] != 'style') {
                         console.log(`${fheader}: CONTENT_RISK unexpected structure`);
                     } else { matchCount += 1; }
-                    // RESULT: all same
+                    // RESULT: all this value
                     if (fragment.style != 'WARNING') {
                         console.log(`${fheader}: CONTENT_RISK unexpected style`, fragment.style);
                     } else { matchCount += 1; }
@@ -562,7 +469,6 @@ async function read7(): Promise<Session7[]> {
                     ].includes(fragment.content)) {
                         console.log(`${fheader}: CONTENT_RISK unexpected content`, fragment.content);
                     } else { matchCount += 1; }
-
                     // RESULT: ok after edit
                     if (truemessage && fragment.content != truemessage.metadata['content-risk']) {
                         console.log(`${fheader}: CONTENT_RISK mismatch`);
@@ -616,25 +522,18 @@ async function read7(): Promise<Session7[]> {
                         if (file.export_path && typeof file.export_path != 'string') {
                             console.log(`${fheader}/file#${fileIndex}: export path is not string`);
                         } else { matchCount += 1; }
-                        // RESULT: ok
+                        // RESULT: ok, redundent data
                         if (file.export_path && file.export_path != `chat_sessions/${session.id}_files/${file.id}_${file.file_name}`) {
                             console.log(`${fheader}/file#${fileIndex}: unexpected export path`);
                         } else { matchCount += 1; }
-                        if (truemessage && file.export_path) {
-                            const ext = path.extname(file.file_name);
-                            // await fs.copyFile(`/data/${file.export_path}`, `/data/huan-data-stage/${truesession.filename}-${file.id.substring(0, 4)}${ext}`);
-                        }
-
                         // RESULT: ok
                         if (file.export_path && !npfs.existsSync(`/data/${file.export_path}`)) {
                             console.log(`${fheader}/file#${fileIndex}: export path not exist`);
                         } else { matchCount += 1; }
                         
-                        if (file.is_image) {
-                            // console.log(`${fheader}/file#${fileIndex}: is image`, file);
-                        } else {
-                            // console.log(file.file_name);
-                        }
+                        if (typeof file.is_image != 'boolean') {
+                            console.log(`${fheader}/file#${fileIndex}: is image is not boolean`);
+                        } else { matchCount += 1; }
                         // RESULT: match, exactly all images are exported
                         // others are all text files and can be seen on official web app
                         // but will not download them automatically because nowadays official web app have very strong defense
@@ -704,8 +603,6 @@ async function read7(): Promise<Session7[]> {
                         }
                     }
                 } else if (fragment.type == 'TOOL_SEARCH') {
-                    // TODO also migrate existing search-results to tool-result in future versions of this migration after server side search is integrated
-
                     // RESULT: no unexpected structure
                     const properties = Object.keys(fragment).filter(k => k != 'type').sort((a, b) => a.localeCompare(b));
                     if (properties.length != 3 || properties[0] != 'queries' || properties[1] != 'results' || properties[2] != 'status') {
@@ -724,6 +621,16 @@ async function read7(): Promise<Session7[]> {
                     if (!['FINISHED', 'FAILED'].includes(fragment.status)) {
                         console.log(`${fheader}: TOOL_SEARCH unexpected status`);
                     } else { matchCount += 1; }
+                    // RESULT: 1 case content filtered
+                    // if (fragment.status == 'FAILED') { console.log(fragment); }
+
+                    // RESULT: 1 session
+                    // manually change that to tool calls and skip validation
+                    // which result in a message count mismatch and parent id mismatch, which is acceptable
+                    if (message.fragments.filter(f => f.type == 'TOOL_SEARCH').length != 1) {
+                        // console.log(`${fheader} multiple TOOL_SEARCH blocks`);
+                        continue;
+                    }
 
                     for (const query of fragment.queries) {
                         // RESULT: all non empty
@@ -731,11 +638,16 @@ async function read7(): Promise<Session7[]> {
                             console.log(`${fheader}: TOOL_SEARCH query element is not string`);
                         } else { matchCount += 1; }
                     }
-                    if (false && truemessage && !truemessage.metadata['search-queries']) {
-                        hasDocumentChange = true;
-                        const messageKey = `${message.role.toLowerCase()} ${message.id}${message.parent_id ? `>${message.parent_id}` : ''}`;
-                        const metadataKey = message.role == 'USER' ? 'metadata' : 'response';
-                        document.setIn([messageKey, metadataKey, 'search-queries'], (fragment as any).queries);
+                    if (truemessage) {
+                        // RESULT: ok
+                        if (!truemessage.metadata['search-queries']) {
+                            console.log(`${fheader}: TOOL_SEARCH queries mismatch`);
+                        } else { matchCount += 1; }
+                        if (fragment.queries.length != truemessage.metadata['search-queries'].length
+                            || fragment.queries.some((n, i) => truemessage.metadata['search-queries'][i] != n)
+                        ) {
+                            console.log(`${fheader}: TOOL_SEARCH queries element mismatch`, fragment.queries, truemessage.metadata['search-queries']);
+                        } else { matchCount += 1; }
                     }
 
                     for (const [result, resultIndex] of fragment.results.map((r, i) => [r, i] as const)) {
@@ -748,12 +660,15 @@ async function read7(): Promise<Session7[]> {
 
                         // all of them are string, means this
                         for (const [key, value] of Object.entries(result)) {
+                            // these are required and not empty
                             if (['url', 'snippet', 'site_icon'].includes(key)) {
+                                // RESULT: ok
                                 if (typeof value != 'string' || !value) {
                                     console.log(`${fheader}/result#${resultIndex}: ${key} is not string or is empty`);
                                 } else { matchCount += 1; }
-                            // title is optional?
+                            // these are optional, why is title optional?
                             } else if (['title', 'published_at', 'site_name'].includes(key)) {
+                                // RESULT: ok
                                 if (value && typeof value != 'string') {
                                     console.log(`${fheader}/result#${resultIndex}: ${key} is not string`);
                                 } else { matchCount += 1; }
@@ -775,88 +690,40 @@ async function read7(): Promise<Session7[]> {
                                 console.log(`${fheader}/result#${resultIndex}: result url not found`);
                             } else { matchCount += 1; }
 
-                            // source4 'url', 'title', 'snippet', 'cite-index'?, 'publish-time'?, 'site-name', 'site-icon'
-                            // source5 only have url, title
-                            // console.log(result, trueresult);
-                            // console.log(Object.keys(trueresult).filter(k => k != 'cite-index'));
-
-                            // I mean why do you want to compare every properties that search result other properties are very not important
-
                             // RESULT: ok
                             if (result.title && result.title.trim() != trueresult.title) {
                                 console.log(`${fheader}/result#${resultIndex}: title mismatch`);
                             } else { matchCount += 1; }
                             // RESULT: ok
-                            if (result.snippet.trim() != trueresult.snippet) {
+                            if (result.snippet.trim().split('\n').map(v => v.trimEnd()).join('\n') != trueresult.snippet) {
                                 console.log(`${fheader}/result#${resultIndex}: snippet mismatch`);
                             } else { matchCount += 1; }
-
-                            // but not for this time, source5 is missing snippet
-                            if (false && !trueresult.snippet) {
-                                hasDocumentChange = true;
-
-                                const messageKey = `${message.role.toLowerCase()} ${message.id}${message.parent_id ? `>${message.parent_id}` : ''}`;
-                                const metadataKey = message.role == 'USER' ? 'metadata' : 'response';
-                                const searchResultsKey = 'search-results';
-                                const searchResultIndex = truemessage.metadata['search-results'].findIndex((r: any) => r.url == result.url);
-
-                                document.setIn([messageKey, metadataKey, searchResultsKey, searchResultIndex, 'snippet'], result.snippet);
-                                if (result.published_at) {
-                                    document.setIn([messageKey, metadataKey, searchResultsKey, searchResultIndex, 'publish-time'], result.published_at);
-                                }
-                                if (result.site_name) {
-                                    document.setIn([messageKey, metadataKey, searchResultsKey, searchResultIndex, 'site-name'], result.site_name);
-                                }
-                                if (result.site_icon) {
-                                    document.setIn([messageKey, metadataKey, searchResultsKey, searchResultIndex, 'site-icon'], result.site_icon);
-                                }
-                            }
+                            // other properties are not important
                         }
                     }
                 }
             }
         }
-        if (hasDocumentChange) {
-            const updatedContent = document.toString({ indentSeq: false, lineWidth: 0, flowCollectionPadding: false });
-            const changes = diffLines(documentOriginalContent, updatedContent).filter(c => c.added || c.removed);
-            // console.log(changes);
-            // RESULT: ok for search results changes
-            // RESULT: ok, all add is enough for search-queries change
-            if (changes.some(c => c.removed)) {
-                console.log(`${header}: some change is removed?`);
-            } else { matchCount += 1; }
-            // RESULT: ok for search results changes
-            // for (const change of changes) {
-            //     if (!change.value.trim().startsWith('snippet:')
-            //         && !change.value.trim().startsWith('publish-time:')
-            //         && !change.value.trim().startsWith('site-name:')
-            //         && !change.value.trim().startsWith('site-icon:')
-            //     ) {
-            //         console.log(`${header}: unexpected change?`, change);
-            //     } else { matchCount += 1; }
-            // }
-
-            // console.log(`write /data/huan-data-stage/${truesession.filename}.yml`);
-            // await fs.writeFile(`/data/huan-data-stage/${truesession.filename}.yml`, updatedContent);
-            // await fs.writeFile(`/data/huan-data/${truesession.filename}.yml`, updatedContent);
-        }
     }));
     console.log(matchCount, sessionCount, messageCount);
-
     return allSessions;
 }
-async function write5(sessions: Session7[]) {
+async function write7(sessions: Session7[]) {
 
-    let sessionIndex = 0;
-    let reverseValidationSessionCount = 0;
-    let reverseValidationMessageCount = 0;
-    let reverseValidationContentBlockContent = 0;
-
+    let sessionCount = 0;
+    let messageCount = 0;
     for (const session of sessions) {
+        if (truesessions.some(s => s.metadata?.source
+            ?.startsWith('deepseek-chatapp-migration-') && s.metadata['source-id'] == session.id)
+        ) { continue; }
+        sessionCount += 1;
+
         const filename = dayjs(session.inserted_at).format('YYYYMMDD-HHmmss');
-        if (filename != '20250708-005909' && npfs.existsSync(`${filename}.yml`)) {
-            // console.log(`skip ${filename}`);
-            continue;
+        if (npfs.existsSync(`/data/huan-data/${filename}.yml`)) {
+            throw new Error(`${filename}/${session.id}: how does this happen?`);
+        }
+        if (session.messages.some(m => m.fragments.filter(f => f.type == 'TOOL_SEARCH').length > 1)) {
+            throw new Error(`${filename}/${session.id}: cannot handle multiple TOOL_RESULT for now`);
         }
 
         let b = '';
@@ -869,229 +736,189 @@ async function write5(sessions: Session7[]) {
             b += `name: ${session.title.trim()}\n`;
         }
         b += `metadata:\n`;
-        b += `  source: deepseek-chatapp-migration-202611\n`;
+        b += `  source: deepseek-chatapp-migration-202612\n`;
         b += `  source-id: ${session.id}\n`;
+        b += `  source-current-message-id: ${session.current_message_id}\n`;
         b += `  source-create-time: ${dayjs(session.inserted_at).format('YYYY-MM-DDTHH:mm:ss[Z]')}\n`;
         if (session.inserted_at != session.updated_at) {
             b += `  source-update-time: ${dayjs(session.updated_at).format('YYYY-MM-DDTHH:mm:ss[Z]')}\n`;
         }
-        for (const [messageId, messageAndId] of Object.entries(session.mapping)) {
-            if (messageId == 'root') { continue; }
-            const message = messageAndId.message;
-            const role = message.fragments.some(f => f.type == 'REQUEST' || f.type == 'FILE') ? 'user' : 'assistant';
+
+        for (const message of session.messages) {
+            messageCount += 1;
             b += '\n';
-            b += `${role} ${messageId}${messageAndId.parent && messageAndId.parent != 'root' ? `>${messageAndId.parent}` : ''}:\n`;
-            if (role == 'assistant') {
-                b += `  content:\n`;
-                // server side search tool's result is assitant message's content block
-                // but for now just record them in metadata
-                const thinkingFragment = message.fragments.find(f => f.type == 'THINK');
-                if (thinkingFragment) {
-                    b += `  - kind: think\n`;
-                    b += `    value: |-\n`;
-                    for (const line of thinkingFragment.content.trim().split('\n')) {
+            b += `${message.role.toLowerCase()} ${message.id}${message.parent_id ? `>${message.parent_id}` : ''}:\n`;
+            b += `  content:`;
+            if (message.fragments.length == 1 && message.fragments[0].type == 'REQUEST') {
+                // you recognize this time?
+                const content = message.fragments[0].content;
+                if (content.trim().includes('\n')
+                    || content.trim().includes(': ')
+                    || content.trim().startsWith('"')
+                    || content.trim().startsWith('- ')
+                ) {
+                    b += ` |-\n`;
+                    for (const line of content.trim().split('\n')) {
                         if (line.trim().length == 0) {
                             b += '\n'
                         } else {
-                            b += `      ${line.trimEnd()}\n`;
+                            b += `    ${line.trimEnd()}\n`;
                         }
                     }
+                } else if (
+                    content.trim().includes(' #')
+                    // message.content.trim().startsWith('"')
+                    // || message.content.trim().startsWith('[')
+                    // || /^\d+(\.\d+)?$/.test(message.content.trim())
+                ) {
+                    b += ` '${content.trim()}'\n`;
+                // } else if (message.content.trim().length == 0) {
+                //     b += `  content: ''\n`;
+                } else {
+                    b += ` ${content.trim()}\n`;
                 }
-                const textFragment = message.fragments.find(f => f.type == 'RESPONSE');
-                if (textFragment) {
-                    b += `  - kind: text\n`;
-                    b += `    value: |-\n`;
-                    for (const line of textFragment.content.trim().split('\n')) {
-                        if (line.trim().length == 0) {
-                            b += '\n'
-                        } else {
-                            b += `      ${line.trimEnd()}\n`;
-                        }
-                    }
-                }
-                if (!thinkingFragment && !textFragment) {
-                    b += `  - kind: text\n`;
-                    b += `    value: (this is empty message in migrate data, which means 服务器繁忙，请稍后再试)\n`;
-                }
-                b += '  response:\n';
             } else {
-                const textFragment = message.fragments.find(f => f.type == 'REQUEST');
-                if (textFragment) {
-                    if (textFragment.content.trim().includes('\n')
-                        || textFragment.content.trim().includes(': ')
-                        || textFragment.content.trim().startsWith('"')
-                        || textFragment.content.trim().startsWith('- ')
-                    ) {
-                        b += `  content: |-\n`;
-                        for (const line of textFragment.content.trim().split('\n')) {
-                            if (line.trim().length == 0) {
-                                b += '\n'
-                            } else {
-                                b += `    ${line.trimEnd()}\n`;
-                            }
+                b += '\n';
+
+                // files before text blocks
+                const filesFragment = message.fragments.find(f => f.type == 'FILE');
+                if (filesFragment) {
+                    for (const file of filesFragment.files) {
+                        b += `  - kind: file\n`;
+                        b += `    name: ${file.file_name}\n`;
+                        if (file.export_path) {
+                            const ext = path.extname(file.file_name);
+                            await fs.copyFile(`/data/${file.export_path}`, `/data/huan-data-stage/${filename}-${file.id.substring(0, 4)}${ext}`);
                         }
-                    } else if (
-                        textFragment.content.trim().includes(' #')
-                        // message.content.trim().startsWith('"')
-                        // || message.content.trim().startsWith('[')
-                        // || /^\d+(\.\d+)?$/.test(message.content.trim())
-                    ) {
-                        b += `  content: '${textFragment.content.trim()}'\n`;
-                    // } else if (message.content.trim().length == 0) {
-                    //     b += `  content: ''\n`;
-                    } else {
-                        b += `  content: ${textFragment.content.trim()}\n`;
                     }
                 }
-                b += '  metadata:\n';
-            }
-            b += `    create-time: ${dayjs(message.inserted_at).format('YYYY-MM-DDTHH:mm:ss[Z]')}\n`;
-            const filesFragment = message.fragments.find(f => f.type == 'FILE');
-            if (filesFragment) {
-                b += `    files:\n`;
-                for (const file of filesFragment.files) {
-                    b += `    - file-id: ${file.file_id}\n`;
-                    b += `      file-name: ${file.file_name}\n`;
-                    b += `      file-size: ${file.file_size}\n`;
+                // these 4 text blocks use same formatting
+                // in theory thinking should be first, but there is no such requirement in the main program,
+                // so rely on exported data have thinking block placed before normal text block
+                for (const fragment of message.fragments) {
+                    if (fragment.type != 'REQUEST' && fragment.type != 'RESPONSE'
+                        && fragment.type != 'THINK' && fragment.type != 'TEMPLATE_RESPONSE')
+                    { continue; }
+                    b += `  - kind: ${fragment.type == 'THINK' ? 'think' : 'text'}\n`;
+                    b += `    value: |-\n`;
+                    for (const line of fragment.content.trim().split('\n')) {
+                        if (line.trim().length == 0) {
+                            b += '\n'
+                        } else {
+                            b += `      ${line.trimEnd()}\n`;
+                        }
+                    }
                 }
             }
-            const resultsFragments = message.fragments.filter(f => f.type == 'SEARCH');
-            if (resultsFragments.length) {
+            b += `  ${message.role == 'USER' ? 'metadata' : 'response'}:\n`;
+
+            b += `    status: ${message.status}\n`;
+            b += `    create-time: ${dayjs(message.inserted_at).format('YYYY-MM-DDTHH:mm:ss[Z]')}\n`;
+            if (message.thinking_enabled) { b += `    thinking-enabled: true\n`; }
+            if (message.accumulated_token_usage) { b += `    accumulated-token-usage: ${message.accumulated_token_usage}\n`; }
+
+            const contentRiskFragment = message.fragments.find(f => f.type == 'CONTENT_RISK');
+            if (contentRiskFragment) {
+                b += `    content-risk: ${contentRiskFragment.content}\n`;
+            }
+
+            if (message.search_enabled) { b += `    search-enabled: true\n`; }
+            const resultsFragment = message.fragments.find(f => f.type == 'TOOL_SEARCH');
+            if (resultsFragment) {
+                b += `    search-queries:\n`;
+                for (const query of resultsFragment.queries) {
+                    b += `    - ${query}\n`;
+                }
                 b += `    search-results:\n`;
-                for (const search_result of resultsFragments
-                    .reduce<{ url: string, title: string }[]>((acc, f) => { acc.push(...f.results); return acc; }, []))
-                {
-                    // console.log(search_result);
-                    b += `    - url: ${search_result.url}\n`;
-                    if (search_result.title.trim().startsWith('[')
-                        || search_result.title.trim().includes(': ')
-                        || search_result.title.trim().includes(' #')
-                        || search_result.title.trim().startsWith('#')
-                        || search_result.title.trim().startsWith('@')
-                        || search_result.title.trim().startsWith('*')
-                        || search_result.title.trim().startsWith("'")
-                        || search_result.title.trim().endsWith(':')
-                        || search_result.title.trim().startsWith('"')
+                for (const result of resultsFragment.results) {
+                    b += `    - url: ${result.url}\n`;
+                    if (result.title.trim().startsWith('[')
+                        || result.title.trim().includes(': ')
+                        || result.title.trim().includes(' #')
+                        || result.title.trim().startsWith('#')
+                        || result.title.trim().startsWith('@')
+                        || result.title.trim().startsWith('*')
+                        || result.title.trim().startsWith("'")
+                        || result.title.trim().endsWith(':')
+                        || result.title.trim().startsWith('"')
                     ) {
-                        if (search_result.title.trim().includes("'")) {
-                            b += `      title: "${search_result.title.trim()}"\n`;
+                        if (result.title.trim().includes("'")) {
+                            b += `      title: "${result.title.trim()}"\n`;
                         } else {
-                            b += `      title: '${search_result.title.trim()}'\n`;
+                            b += `      title: '${result.title.trim()}'\n`;
                         }
-                    } else if (!search_result.title.trim()) {
+                    } else if (!result.title.trim()) {
                         b += `      title: (empty)\n`;
                     } else {
-                        b += `      title: ${search_result.title.trim()}\n`;
+                        b += `      title: ${result.title.trim()}\n`;
                     }
-                }
-            }
-        }
-
-        await fs.writeFile(`${filename}.yml`, b);
-        sessionIndex += 1;
-
-        // console.log(filename);
-        const document = yaml.parse(b);
-        // const document = yaml.parse(await fs.readFile(`${filename}.yml`, 'utf-8'));
-
-        if (document.name != (session.title?.trim() || '(no title)')) {
-            console.log(`session ${filename} unexpected name`);
-        }
-        if (document.metadata['source'] != 'deepseek-chatapp-migration-202611') {
-            console.log(`session ${filename} unexpected source`);
-        }
-        if (document.metadata['source-id'] != session.id) {
-            console.log(`session ${filename} unexpected source id`);
-        }
-        if (document.metadata['source-create-time'] != dayjs(session.inserted_at).format('YYYY-MM-DDTHH:mm:ss[Z]')) {
-            console.log(`session ${filename} unexpected source create time`);
-        }
-        if (session.inserted_at != session.updated_at
-            && document.metadata['source-update-time'] != dayjs(session.updated_at).format('YYYY-MM-DDTHH:mm:ss[Z]')
-        ) {
-            console.log(`session ${filename} unexpected source update time`);
-        }
-        for (const [messageId, messageAndId] of Object.entries(session.mapping)) {
-            if (messageId == 'root') { continue; }
-            const message = messageAndId.message;
-            const role = message.fragments.some(f => f.type == 'REQUEST' || f.type == 'FILE') ? 'user' : 'assistant';
-
-            const key = `${role} ${messageId}${messageAndId.parent && messageAndId.parent != 'root' ? `>${messageAndId.parent}` : ''}`;
-            const element = document[key];
-            if (!element) {
-                console.log(`document ${filename} message ${messageId} missing`);
-            }
-            if (role == 'assistant') {
-                let blockIndex = 0;
-                const thinkingFragment = message.fragments.find(f => f.type == 'THINK');
-                if (thinkingFragment) {
-                    if (element.content[blockIndex].kind != 'think') {
-                        console.log(`document ${filename} message ${messageId} content[${blockIndex}].kind not think`);
-                    }
-                    if (element.content[blockIndex].value != thinkingFragment.content.trim().split('\n').map(v => v.trimEnd()).join('\n')) {
-                        console.log(`document ${filename} message ${messageId} content[${blockIndex}].value not same`);
+                    if (result.snippet.trim().includes('\n')
+                        || result.snippet.trim().startsWith('#')
+                        || result.snippet.trim().startsWith('@')
+                        || result.snippet.trim().startsWith('[')
+                        || result.snippet.trim().startsWith('|')
+                        || result.snippet.trim().startsWith('- ')
+                        || result.snippet.trim().includes(': ')
+                        || result.snippet.trim().endsWith(':')
+                        || result.snippet.trim().includes(' #')
+                    ) {
+                        if (result.snippet.trim().includes('\n')
+                            || result.snippet.includes('"') && result.snippet.includes("'")
+                        ) {
+                            b += `      snippet: |-\n`;
+                            for (const line of result.snippet.trim().split('\n')) {
+                                if (line.trim().length == 0) {
+                                    b += '\n'
+                                } else {
+                                    b += `        ${line.trimEnd()}\n`;
+                                }
+                            }
+                        } else if (result.snippet.includes("'")) {
+                            b += `      snippet: "${result.snippet.trim()}"\n`;
+                        } else {
+                            b += `      snippet: '${result.snippet.trim()}'\n`;
+                        }
                     } else {
-                        reverseValidationContentBlockContent += 1;
+                        b += `      snippet: ${result.snippet.trim()}\n`;
                     }
-                    blockIndex += 1;
-                }
-                const textFragment = message.fragments.find(f => f.type == 'RESPONSE');
-                if (textFragment) {
-                    if (element.content[blockIndex].kind != 'text') {
-                        console.log(`document ${filename} message ${messageId} content[${blockIndex}].kind not text`);
+                    if (result.published_at) {
+                        b += `      publish-time: ${result.published_at}\n`;
                     }
-                    if (element.content[blockIndex].value != textFragment.content.trim().split('\n').map(v => v.trimEnd()).join('\n')) {
-                        console.log(`document ${filename} message ${messageId} content[${blockIndex}].value not same`);
-                    } else {
-                        reverseValidationContentBlockContent += 1;
-                    }
-                }
-            } else {
-                const textFragment = message.fragments.find(f => f.type == 'REQUEST');
-                if (element.content != textFragment.content.trim().split('\n').map(v => v.trimEnd()).join('\n')) {
-                    console.log(`document ${filename} message ${messageId} content not same`);
-                } else {
-                    reverseValidationContentBlockContent += 1;
+                    // site_name ?? '(empty)' and site_name || '(empty)' differs for empty string
+                    b += `      site-name: ${result.site_name || '(empty)'}\n`;
+                    b += `      site-icon: ${result.site_icon}\n`;
                 }
             }
-            const metadata = role == 'assistant' ? element.response : element.metadata;
-            if (metadata['create-time'] != dayjs(message.inserted_at).format('YYYY-MM-DDTHH:mm:ss[Z]')) {
-                console.log(`document ${filename} message ${messageId} create time not same`);
-            }
-            const filesFragment = message.fragments.find(f => f.type == 'FILE');
-            if (filesFragment) {
-                for (const [file, fileIndex] of filesFragment.files.map((f, i) => [f, i] as const)) {
-                    const element = metadata.files[fileIndex];
-                    if (file.file_id != element['file-id']) {
-                        console.log(`document ${filename} message ${messageId} file ${fileIndex} file id not same`);
-                    }
-                    if (file.file_name != element['file-name']) {
-                        console.log(`document ${filename} message ${messageId} file ${fileIndex} file name not same`);
-                    }
-                    if (file.file_size != element['file-size']) {
-                        console.log(`document ${filename} message ${messageId} file ${fileIndex} file size not same`);
-                    }
-                }
-            }
-            const resultsFragments = message.fragments.filter(f => f.type == 'SEARCH');
-            if (resultsFragments.length) {
-                for (const [result, resultIndex] of resultsFragments
-                    .reduce<{ url: string, title: string }[]>((acc, f) => { acc.push(...f.results); return acc; }, [])
-                    .map((r, i) => [r, i] as const))
-                {
-                    const element = metadata['search-results'][resultIndex];
-                    if (result.url != element.url) {
-                        console.log(`document ${filename} message ${messageId} result ${resultIndex} url not same`);
-                    }
-                    if ((result.title.trim() || '(empty)') != element.title) {
-                        console.log(`document ${filename} message ${messageId} result ${resultIndex} title not same`);
-                    }
-                }
-            }
-            reverseValidationMessageCount += 1;
         }
-        reverseValidationSessionCount += 1;
+
+        const files = session.messages
+            .map(m => m.fragments.filter(f => f.type == 'FILE').map<File7[]>((f: any) => f.files))
+            .flat().flat()
+            .filter((f, i, a) => a.findIndex(e => e.id == f.id) == i);
+        if (files.length) {
+            b += `\nfiles:\n`;
+        }
+        for (const file of files) {
+            // console.log(file);
+            b += `- id: '${file.id.substring(0, 4)}'\n`;
+            b += `  name: ${file.file_name}\n`;
+            b += `  metadata:\n`;
+            b += `    source-id: ${file.id}\n`;
+            b += `    size: ${file.file_size}\n`;
+            b += `    token-usage: ${file.token_usage}\n`;
+            b += `    create-time: ${file.inserted_at}\n`;
+            if (file.width && file.height) {
+                b += `    dimension: [${file.width}, ${file.height}]\n`;
+            }
+        }
+
+        // console.log(`write ${filename}.yml`);
+        // await fs.writeFile(`/data/huan-data-stage/${filename}.yml`, b);
+        // oh, because of source 7's reentrant structure, the reverse validation is same as read
+        // while you should at least pass parse
+        yaml.parse(b);
     }
-    console.log(reverseValidationSessionCount, reverseValidationMessageCount, reverseValidationContentBlockContent);
+    console.log(sessionCount, messageCount);
 }
 const session7s = await read7();
+// await write7(session7s);
