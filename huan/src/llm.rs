@@ -789,6 +789,7 @@ pub async fn run(parameters: RequestParameters<'_>) -> Result<Message> {
             let Some(file) = parameters.session.files.iter().find(|f| &f.name == file_name) else {
                 bail!("message[{}].content[{}]: file name {} not found?", message.id, block_index, file_name);
             };
+            // TODO recommend use remote id instead of inline base64 or text for not simple threads
             if file.remote.is_some() { use_file_service = true; }
 
             // no need to validate file ext, or provide a warning later, note this generates 'jpg' not '.jpg'

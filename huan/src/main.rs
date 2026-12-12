@@ -1,6 +1,8 @@
-use std::fs;
+use std::{fs, path::PathBuf};
 use anyhow::{Result, bail};
+use chrono::Utc;
 use clap::Parser as _;
+use serde::Deserialize;
 
 mod session;
 mod text_repr;
@@ -8,18 +10,30 @@ mod sse;
 mod handler;
 mod llm;
 
-#[derive(clap::Parser)]
-#[command(name = "huan", about = "huan cli")]
-struct Command {
-    #[command(subcommand)]
-    subcommand: SubCommand,
+#[derive(Deserialize)]
+struct Config {
+    #[serde(rename = "data-directory")]
+    data_directory: PathBuf,
 }
 
-#[derive(clap::Subcommand)]
-enum SubCommand {
+#[derive(clap::Parser, Debug)]
+#[command(name = "huan", about = "huan cli")]
+struct Command {
+    #[arg(short, long, help = "config file", value_name = "PATH", env = "HUAN_CONFIG", default_value = "huan.yml")]
+    config: PathBuf,
+    #[arg(long, help = "do not print active config path if environment variable \
+            is set (the hint may help you diagnose unexpectedly used config path)")]
+    no_implicit_config_hint: bool,
+    #[command(subcommand)]
+    kind: CommandKind,
+}
+#[derive(clap::Subcommand, Debug)]
+enum CommandKind {
+    #[command(about = "new session file in configured data directory")]
+    New,
     #[command(about = "run one step: one chat completion or request response roundtrip, or run tools in one message")]
     Step {
-        #[arg(long, help = "workspace directory for fs tools")]
+        #[arg(long, help = "workspace directory for fs tools", env = "HUAN_WORKSPACE")]
         workspace: Option<String>,
         file_name: String,
         #[arg(long)]
@@ -29,11 +43,20 @@ enum SubCommand {
     Migrate,
 }
 
-async fn step(workspace: Option<&str>, file_name: &str, dry: bool) -> Result<()> {
-    println!("step {}", file_name);
+fn create_session(config: &Config) -> Result<()> {
+    let datetime = Utc::now().format("%Y%m%d-%H%M%S");
+    let file_path = config.data_directory.join(format!("{}.yml", datetime));
+    println!("create {}", file_path.display());
+    fs::write(file_path, "name: name\n\nuser 1:\n  content: >-\n    TODO\n\nrequest:\n  message-id: 1\n")?;
+    Ok(())
+}
 
-    let session_original_content = fs::read_to_string(file_name)?;
-    let (session, request_config) = text_repr::from_str(file_name, &session_original_content)?;
+async fn step(config: &Config, workspace: Option<&str>, file_name: &str, dry: bool) -> Result<()> {
+    let file_path = config.data_directory.join(file_name);
+    println!("step {}", file_path.display());
+
+    let session_original_content = fs::read_to_string(&file_path)?;
+    let (session, request_config) = text_repr::from_str(&file_path.to_string_lossy(), &session_original_content)?;
     println!("{}", session);
     let Some(request_config) = request_config else { bail!("missing request config, exit"); };
     println!("{}", request_config);
@@ -54,8 +77,8 @@ async fn step(workspace: Option<&str>, file_name: &str, dry: bool) -> Result<()>
 
     let result_message = text_repr::to_string(&result_message)?;
     let output_content = format!("{}\n{}", session_original_content, result_message);
-    println!("write {}", file_name);
-    fs::write(file_name, output_content)?;
+    println!("write {}", file_path.display());
+    fs::write(file_path, output_content)?;
     Ok(())
 }
 
@@ -65,7 +88,7 @@ fn migrate() -> Result<()> {
     let mut session_count = 0;
     let mut message_count = 0;
     let mut character_count = 0;
-    for entry in fs::read_dir("/workspaces/huan-data-stage")? {
+    for entry in fs::read_dir("/data/huan-data")? {
         let entry = entry?;
         let entry_path = entry.path();
         let file_name = entry_path.file_stem().unwrap().to_str().unwrap();
@@ -99,9 +122,18 @@ fn migrate() -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let command = Command::parse();
-    match command.subcommand {
-        SubCommand::Step{ workspace, file_name, not_dry } => step(workspace.as_deref(), &file_name, !not_dry).await?,
-        SubCommand::Migrate => migrate()?,
+    println!("command {:?}", command);
+    if !command.no_implicit_config_hint && std::env::var_os("DOKI_CONFIG").is_some() {
+        println!("use config path {}", command.config.display());
+    }
+    let config_original_content = fs::read_to_string(&command.config)?;
+    let config: Config = serde_yaml_ng::from_str(&config_original_content)?;
+    println!("config data directory {}", config.data_directory.display());
+
+    match command.kind {
+        CommandKind::New => create_session(&config)?,
+        CommandKind::Step{ workspace, file_name, not_dry } => step(&config, workspace.as_deref(), &file_name, !not_dry).await?,
+        CommandKind::Migrate => migrate()?,
     }
     Ok(())
 }
