@@ -171,3 +171,9 @@ paid attention
 TODO openvsx reputation, what do you mean by openvsx registry is created by eclipse foundation?
 
 oh, download the release package and extract is enough to start code-server and open web page and write files
+
+```sh
+# may need to change container name if multiple exists at the same time
+# should change port if multiple exists at the same time
+docker run --rm --name code1 --network host -h CODE -v xxxx:/work my/code /work --bind-addr 0.0.0.0:2634
+```

@@ -246,7 +246,7 @@ EORUN
 FROM my/shell AS code-installer
 
 # https://github.com/coder/code-server/releases
-ADD code-server-4.146.0-linux-amd64.tar.gz /
+ADD code-server-4.150.0-linux-amd64.tar.gz /
 
 # why is there no config reference in official document?
 # config file schema is generally consistent with code-server --help
@@ -257,7 +257,7 @@ ADD code-server-4.146.0-linux-amd64.tar.gz /
 # this also means config entries are generally flat and suitable for later append in concrete images
 RUN <<EORUN
 set -ex
-mv /code-server-4.146.0-linux-amd64 /code
+mv /code-server-4.150.0-linux-amd64 /code
 cat <<'EOCAT' > /code/config.yml
 bind-addr: 0.0.0.0:2633
 auth: none
@@ -278,60 +278,19 @@ EOCAT
 chmod +x /code/setup.sh
 EORUN
 
-ADD GitHub.github-vscode-theme-6.4.1.vsix \
-  PKief.material-icon-theme-5.41.0.vsix \
-  rust-lang.rust-analyzer-0.4.3143@linux-x64.vsix /code/offline-extensions/
-
-# default settings
-# color theme and icon theme is shared between all concrete images
 ENV CODE_SERVER_CONFIG=/code/config.yml
+# shared global settings
+ADD vscode-settings.json /vscode-user-data/User/settings.json
+# shared appearance extensions, and some other extensions by the way
+ADD GitHub.github-vscode-theme-6.6.1.vsix \
+  PKief.material-icon-theme-5.41.0.vsix \
+  rust-lang.rust-analyzer-0.4.3143@linux-x64.vsix \
+  /code/offline-extensions/
+
 RUN <<EORUN
 set -ex
-/code/bin/code-server --install-extension /code/offline-extensions/GitHub.github-vscode-theme-6.4.1.vsix
+/code/bin/code-server --install-extension /code/offline-extensions/GitHub.github-vscode-theme-6.6.1.vsix
 /code/bin/code-server --install-extension /code/offline-extensions/PKief.material-icon-theme-5.41.0.vsix
-# basic settings, this mean later change to this file need jq
-mkdir -p /vscode-user-data/User
-cat <<'EOCAT' > /vscode-user-data/User/settings.json
-{
-    "editor.minimap.enabled": false,
-    "editor.guides.bracketPairs": "active",
-    "editor.fontFamily": "Cascadia Code, 'Courier New', monospace",
-    "editor.fontLigatures": true,
-    "editor.autoClosingBrackets": "beforeWhitespace",
-    "editor.unicodeHighlight.nonBasicASCII": false,
-    "editor.unicodeHighlight.ambiguousCharacters": false,
-    "editor.inlayHints.enabled": "offUnlessPressed",
-    "editor.tabCompletion": "on",
-    "editor.inlineSuggest.enabled": false,
-    "editor.smoothScrolling": true,
-    "editor.semanticTokenColorCustomizations": { "enabled": "true", "rules": { "*.mutable": { "underline": false } } },
-    "files.autoSave": "off",
-    "workbench.colorTheme": "Dark 2026",
-    "workbench.iconTheme": "material-icon-theme",
-    "workbench.editor.wrapTabs": true,
-    "workbench.layoutControl.enabled": false,
-    "workbench.list.smoothScrolling": true,
-    "workbench.tree.renderIndentGuides": "always",
-    "workbench.editor.empty.hint": "hidden",
-    "workbench.activityBar.location": "top",
-    "workbench.secondarySideBar.defaultVisibility": "hidden",
-    "window.menuBarVisibility": "classic",
-    "window.commandCenter": false,
-    "window.title": "${dirty}${activeEditorMedium}${separator}${rootName}${separator}git:${activeRepositoryBranchName}${separator}${appName}",
-    "explorer.fileNesting.enabled": true,
-    "explorer.fileNesting.expand": false,
-    "explorer.fileNesting.patterns": {
-        "Cargo.toml": "Cargo.lock",
-        "pyproject.toml": "uv.lock, .python-version"
-    },
-    "terminal.integrated.smoothScrolling": true,
-    "emmet.showExpandedAbbreviation": "never",
-    "extensions.ignoreRecommendations": true,
-    "update.mode": "manual",
-    "js/ts.tsserver.log": "off",
-    "js/ts.preferences.preferTypeOnlyAutoImports": true
-}
-EOCAT
 EORUN
 
 # example node + python image,
@@ -373,6 +332,18 @@ RUN /rust-install/setup.sh && rm /rust-install/setup.sh
 # cargo install tokei
 # cargo install ripgrep
 # EORUN
+
+# example generic code server
+# =========================================================
+# docker build --target generic-code-server --tag my/code .
+FROM my/shell AS generic-code-server
+
+ENV CODE_SERVER_CONFIG=/code/config.yml
+COPY --from=code-installer /code/ /code/
+COPY --from=code-installer /vscode-user-data/ /vscode-user-data/
+RUN /code/setup.sh && rm /code/setup.sh
+
+ENTRYPOINT ["/code/bin/code-server"]
 
 # extract zip, 7z and rar
 # ========================================
