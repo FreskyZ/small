@@ -10,7 +10,8 @@ import yaml from 'yaml';
 type TrueContentBlock =
     // active flag is not related to this script
     | { kind: 'text', value: string, name?: string }
-    | { kind: 'think', value: string, signature: string }
+    | { kind: 'think', value: string }
+    | { kind: 'file', name: string }
     // tool use is not related to this script, just declare a kind
     | { kind: 'tool-use', id: string, name: string, input: string, }
     | { kind: 'tool-result', id: string, value: string }
@@ -23,11 +24,17 @@ interface TrueMessage {
     response?: Record<string, any>,
     // request config is not related to this script
 }
+interface TrueFile {
+    id: string,
+    name: string,
+    metadata: Record<string, any>,
+}
 interface TrueSession {
     filename: string, // manually include a filename for easy id and navigation
     name: string,
     messages: TrueMessage[],
     metadata: Record<string, any>,
+    files: TrueFile[],
 }
 async function readtrue(): Promise<TrueSession[]> {
 
@@ -66,7 +73,7 @@ async function readtrue(): Promise<TrueSession[]> {
         }
         // assign response metadata to metadata to make reading easier
         messages.forEach(m => { if (m.response) { m.metadata = m.response; } });
-        return { filename: filename.split('.')[0], name: session.name, messages, metadata: session.metadata };
+        return { filename: filename.split('.')[0], name: session.name, messages, metadata: session.metadata, files: session.files };
     }))).filter(x => x);
     for (const session of sessions) {
         // console.log(session.filename, session.name, session.messages.length, JSON.stringify(session.metadata));
@@ -80,6 +87,86 @@ async function readtrue(): Promise<TrueSession[]> {
     return sessions;
 }
 const truesessions = await readtrue();
+
+async function fix5() {
+    interface Session5 {
+        id: string,
+        mapping: Record<string, Message5AndId>,
+    }
+    interface Message5AndId {
+        id: string,
+        parent: string,
+        children: string[],
+        message: Message5,
+    }
+    interface Message5 {
+        model: string,
+    }
+    const sessions = JSON.parse(await fs.readFile('/data/deepseek-export-20261105.json', 'utf-8')) as Session5[];
+
+    let matchCount = 0;
+    for (const [session, sessionIndex] of sessions.map((s, i) => [s, i] as const)) {
+
+        const actualPropertyNames = Object.keys(session).sort((a, b) => a.localeCompare(b));
+        const expectedPropertyNames = ['id', 'title', 'inserted_at', 'updated_at', 'mapping'].sort((a, b) => a.localeCompare(b));
+        if (actualPropertyNames.length != expectedPropertyNames.length || actualPropertyNames.some((n, i) => expectedPropertyNames[i] != n)) {
+            console.log(`session ${session.id} property name mismatch ${actualPropertyNames}`);
+        }
+
+        const truesession = truesessions.find(s => s.metadata?.source?.startsWith('deepseek-chatapp-migration-') && s.metadata['source-id'] == session.id);
+        if (!truesession) {
+            console.log(`${session.id}: true session not found?`);
+        }
+        const originalContent = await fs.readFile(`/data/huan-data/${truesession.filename}.yml`, 'utf-8');
+        const document = yaml.parseDocument(originalContent);
+
+        for (const [messageId, messageAndId] of Object.entries(session.mapping)) {
+            const actualPropertyNames = Object.keys(messageAndId).sort((a, b) => a.localeCompare(b));
+            const expectedPropertyNames = ['id', 'parent', 'children', 'message'].sort((a, b) => a.localeCompare(b));
+            if (actualPropertyNames.length != expectedPropertyNames.length || actualPropertyNames.some((n, i) => expectedPropertyNames[i] != n)) {
+                console.log(`session ${session.id} message ${messageId} property name mismatch ${actualPropertyNames}`);
+            }
+
+            if (messageId == 'root') {
+                continue;
+            }
+            const message = messageAndId.message;
+            const truemessage = truesession ? truesession.messages.find(m => m.id == +messageId) : null;
+            if (truesession && !truemessage) {
+                console.log(`session ${truesession.filename} message ${messageId} not found in existing data`);
+            }
+
+            // this is still using -chat and -reasoner? but not -flash and -pro?
+            if (!['deepseek-chat', 'deepseek-reasoner'].includes(message.model)) {
+                console.log(`session ${session.id} message ${messageId} model ${message.model}`);
+            } else { matchCount += 1; }
+
+            const messageKey = `${truemessage.role} ${messageId}${truemessage.parentId ? `>${truemessage.parentId}` : ''}`;
+            const metadataKey = truemessage.role == 'user' ? 'metadata' : 'response';
+            document.setIn([messageKey, metadataKey, 'model'], message.model);
+        }
+        const updatedContent = document.toString({ indentSeq: false, lineWidth: 0, flowCollectionPadding: false });
+        const changes = diffLines(originalContent, updatedContent).filter(c => c.added || c.removed);
+        // console.log(changes);
+        // RESULT: ok
+        if (changes.some(c => c.removed)) {
+            console.log(`${truesession.filename}: some change is removed?`);
+        } else { matchCount += 1; }
+        // RESULT: ok
+        for (const change of changes) {
+            if (change.value.trim() != `model: deepseek-chat` && change.value.trim() != 'model: deepseek-reasoner') {
+                console.log(`${truesession.filename}: unexpected change?`, change);
+            } else { matchCount += 1; }
+        }
+
+        // console.log(`write /data/huan-data-stage/${truesession.filename}.yml`);
+        // await fs.writeFile(`/data/huan-data-stage/${truesession.filename}.yml`, updatedContent);
+        // await fs.writeFile(`/data/huan-data/${truesession.filename}.yml`, updatedContent);
+    }
+    console.log(matchCount);
+    return sessions;
+}
+// await fix5();
 
 // although session3, session4, session6, sessionalt1-3 are all gone, keep the naming convention to make it unique
 interface Session7 {
@@ -119,16 +206,22 @@ type Fragment7 =
             inserted_at: string, // iso8601
             export_path: string,
             is_image: boolean,
-            width: any, // TODO
-            height: any, // TODO
+            width: number,
+            height: number,
         }[],
     }
     | {
         type: 'TOOL_SEARCH',
+        queries: string[],
         results: {
             url: string,
             title: string,
+            snippet: string,
+            published_at: string, // iso8601
+            site_icon: string,
+            site_name: string,
         }[],
+        status: 'FINISHED' | 'FAILED',
     }
     // no data
     | { type: 'READ_LINK', results: [] }
@@ -138,19 +231,24 @@ type Fragment7 =
 // the data structure completely change between 202611 and 202612? the new data structure looks very like source4?
 // stage#1: validate session level and message level properties, fix inconsistencies by editing existing data files
 // stage#2: remove manifest, session_index, and edit histories
+//          validate message level properties, text content blocks and files, fill in missing file level properties
+// stage#3: validate search results, fill in missing search tool values
+// TODO for stable version, after validate itself properties, message id exist regard as same, message id list same regard as session same
 
-async function read5(): Promise<Session7[]> {
+async function read7(): Promise<Session7[]> {
     const baseDirectory = '/data';
 
     let matchCount = 0;
     let sessionCount = 0;
     let messageCount = 0;
+    let allSessions: Session7[] = [];
     // let newSessionCount = 0;
     await Promise.all((await fs.readdir(path.join(baseDirectory, 'chat_sessions'))).map(async filename => {
         // lazy to regex match guid, use length and file ext should be enough
         if (filename.length != 41 || !filename.endsWith('.json')) { return; }
         const originalContent = await fs.readFile(path.join(baseDirectory, 'chat_sessions', filename), 'utf-8');
         const session = JSON.parse(originalContent) as Session7;
+        allSessions.push(session);
         const filenameWithoutExtension = filename.substring(0, 36);
         
         // RESULT: ok
@@ -217,23 +315,13 @@ async function read5(): Promise<Session7[]> {
             console.log(`${header} session count mismatch (2)`);
         } else { matchCount += 1; }
 
-        interface NewFileMetadata {
-            id: string,
-            name: string,
-            size: number,
-            media_type: string,
-            token_usage: number,
-            create_time: string,
-            // ids in export data and existing data are all remote id
-            // but they are remote id belong to chat app user account, not api user account
-            // record them here and cut a short part to use as local id
-            provider_id?: string,
-            provider_update_time?: string,
-            provider_migrate_time?: string,
-            image_dimension?: [number, number],
+        let document: ReturnType<typeof yaml.parseDocument>;
+        let documentOriginalContent: string;
+        if (truesession) {
+            documentOriginalContent = await fs.readFile(`/data/huan-data/${truesession.filename}.yml`, 'utf-8');
+            document = yaml.parseDocument(documentOriginalContent);
         }
-        // files metadata to be stored in session.files
-        const allNewFiles: NewFileMetadata[] = [];
+        let hasDocumentChange = false;
 
         for (const message of session.messages) {
             // RESULT: ok
@@ -366,7 +454,8 @@ async function read5(): Promise<Session7[]> {
                     } else { matchCount += 1; }
 
                     if (truemessage) {
-                        const trueContent = typeof truemessage.content == 'string' ? truemessage.content : (truemessage.content[0] as any).value;
+                        const trueContent = typeof truemessage.content == 'string'
+                            ? truemessage.content : (truemessage.content.find(c => c.kind == 'text') as any).value;
                         // RESULT: ok
                         if (fragment.content.trim().split('\n').map(v => v.trimEnd()).join('\n') != trueContent) {
                             console.log(`${fheader}: REQUEST content mismatch`);
@@ -478,58 +567,7 @@ async function read5(): Promise<Session7[]> {
                     if (truemessage && fragment.content != truemessage.metadata['content-risk']) {
                         console.log(`${fheader}: CONTENT_RISK mismatch`);
                     } else { matchCount += 1; }
-                    if (false && truemessage) {
-                        // source 202507 have tip-content-risk-category: general | legal, source 202611 don't have
-                        // console.log(truemessage.metadata['tip-content-risk-category'], truesession.metadata.source);
-                        // RESULT: match
-                        if (truesession.metadata.source.endsWith('-202507') && !truemessage.metadata['tip-content-risk-category']) {
-                            console.log(`${fheader} tip-content-risk-category mismatch`);
-                        } else { matchCount += 1; }
 
-                        // change both of them to this conrete text
-                        const originalContent = await fs.readFile(`/data/huan-data/${truesession.filename}.yml`, 'utf-8');
-                        const document = yaml.parseDocument(originalContent);
-
-                        const messageKey = `${message.role.toLowerCase()} ${message.id}${message.parent_id ? `>${message.parent_id}` : ''}`;
-                        const metadataKey = message.role == 'USER' ? 'metadata' : 'response';
-                        document.deleteIn([messageKey, metadataKey, 'tip-content-risk-category']);
-                        // why do you lose type after if (false)?
-                        document.setIn([messageKey, metadataKey, 'content-risk'], (fragment as any).content);
-                        const updatedContent = document.toString({ indentSeq: false, lineWidth: 0, flowCollectionPadding: false });
-                        const changes = diffLines(originalContent, updatedContent).filter(c => c.added || c.removed);
-                        // console.log(changes);
-                        if (truesession.metadata.source.endsWith('-202507')) {
-                            if (changes.length != 2) {
-                                console.log(`${fheader} message metadata fix (4) changes length not 2`);
-                            }
-                            if (changes[0].added || !changes[0].removed) {
-                                console.log(`${fheader} message metadata fix (4) changes[0] not remove`);
-                            }
-                            if (!changes[1].added || changes[1].removed) {
-                                console.log(`${fheader} message metadata fix (4) changes[1] not add`);
-                            }
-                            // console.log(changes[0].value);
-                            if (changes[0].value != `    tip-content-risk-category: general\n` && changes[0].value != `    tip-content-risk-category: legal\n`) {
-                                console.log(`${fheader} message metadata fix (4) changes[0] unexpected?`, changes);
-                            }
-                            if (changes[1].value != `    content-risk: ${(fragment as any).content}\n`) {
-                                console.log(`${fheader} message metadata fix (4) changes[1] unexpected?`, changes);
-                            }
-                        } else {
-                            if (changes.length != 1) {
-                                console.log(`${fheader} message metadata fix (4) changes length not 1`);
-                            }
-                            if (!changes[0].added || changes[0].removed) {
-                                console.log(`${fheader} message metadata fix (4) changes not add`);
-                            }
-                            if (changes[0].value != `    content-risk: ${(fragment as any).content}\n`) {
-                                console.log(`${fheader} message metadata fix (4) changes unexpected?`, changes);
-                            }
-                        }
-                        // console.log(`write /data/huan-data-stage/${truesession.filename}.yml`);
-                        // await fs.writeFile(`/data/huan-data-stage/${truesession.filename}.yml`, updatedContent);
-                        // await fs.writeFile(`/data/huan-data/${truesession.filename}.yml`, updatedContent);
-                    }
                 } else if (fragment.type == 'FILE') {
                     // RESULT: ok
                     if (Object.keys(fragment).length != 2 && Object.keys(fragment).filter(k => k != 'type')[0] != 'files') {
@@ -582,6 +620,11 @@ async function read5(): Promise<Session7[]> {
                         if (file.export_path && file.export_path != `chat_sessions/${session.id}_files/${file.id}_${file.file_name}`) {
                             console.log(`${fheader}/file#${fileIndex}: unexpected export path`);
                         } else { matchCount += 1; }
+                        if (truemessage && file.export_path) {
+                            const ext = path.extname(file.file_name);
+                            // await fs.copyFile(`/data/${file.export_path}`, `/data/huan-data-stage/${truesession.filename}-${file.id.substring(0, 4)}${ext}`);
+                        }
+
                         // RESULT: ok
                         if (file.export_path && !npfs.existsSync(`/data/${file.export_path}`)) {
                             console.log(`${fheader}/file#${fileIndex}: export path not exist`);
@@ -616,395 +659,191 @@ async function read5(): Promise<Session7[]> {
                             // console.log(`${fheader}/file#${fileIndex}: image widthout width or height`);
                         }
 
-                        // although non image files not exported, but file information is all recorded
+                        // although non image files not exported, but file information is all exported and need validation
                         if (truemessage) {
                             // RESULT: ok
-                            if (!truemessage.metadata.files) {
-                                console.log(`${fheader}/file#${fileIndex}: files mismatch`);
+                            const truefileblock = truemessage.content.find(f => f.kind == 'file' && f.name == file.file_name);
+                            if (!truefileblock) {
+                                console.log(`${fheader}/file#${fileIndex}: file block not found`);
                             } else { matchCount += 1; }
-
-                            // source 4 files: id, status, file-name, file-size, token-usage, create-time, update-time
-                            // source 4 file id is `file-{guid}`, status is all SUCCESS, update-time is upload time I guess
-                            // source 5 files: file-id, file-name, file-size
-                            const truefile = truemessage.metadata.files.find((f: any) => (f['file-id'] || f.id.substring(5)) == file.id);
                             // RESULT: all found
+                            const truefile = truesession.files.find(f => f.name == (truefileblock as any).name);
                             if (!truefile) {
                                 console.log(`${fheader}/file#${fileIndex}: true file not found`);
-                            }
-                            // console.log(file, truefile);
-
-                            // will be duplicate between messages
-                            // const allFileIds = session.messages.map(m => m.fragments.filter(f => f.type == 'FILE').map((f: any) => f.files.map((f: any) => f.id)).flat()).flat();
-                            // const allTrueFileIds = truesession.messages.map(m => (m.metadata.files ?? []).map((f: any) => f['file-id'] || f.id.substring(5))).flat();
-                            // console.log(allFileIds, allTrueFileIds);
+                            } else { matchCount += 1; }
+                            // console.log(file, truefileblock, truefile);
 
                             // RESULT: ok
-                            if (file.file_name != truefile['file-name']) {
+                            if (file.id != truefile.metadata['source-id']) {
+                                console.log(`${fheader}/file#${fileIndex}: id mismatch`, file.id, truefile.metadata['source-id']);
+                            } else { matchCount += 1; }
+                            // RESULT: ok
+                            if (file.file_name != truefile.name) {
                                 console.log(`${fheader}/file#${fileIndex}: file name mismatch`);
                             } else { matchCount += 1; }
                             // RESULT: ok
-                            if (file.file_size != truefile['file-size']) {
+                            if (file.file_size != truefile.metadata['size']) {
                                 console.log(`${fheader}/file#${fileIndex}: file size mismatch`);
                             } else { matchCount += 1; }
                             // RESULT: ok
-                            if (truefile['token-usage'] && file.token_usage != truefile['token-usage']) {
+                            if (file.token_usage != truefile.metadata['token-usage']) {
                                 console.log(`${fheader}/file#${fileIndex}: token usage mismatch`);
                             } else { matchCount += 1; }
-                            // RESULT: all source 4 time mismatch a lot
-                            // original data is same day as session create time at about 202503,
-                            // new data is 202512, I think that's the time they are migrated to formal files api, record them both for fun
-                            if (truefile['create-time'] && file.inserted_at != truefile['create-time']) {
-                                // console.log(`${fheader}/file#${fileIndex}: create time mismatch`, file.inserted_at, truefile['create-time']);
-                            }
+                            // RESULT: ok
+                            // the second condition is that 202612 data is not same as 202507 data,
+                            // while 202507 data's old session's file's create time is same day as session create time, about 202503,
+                            // but 202612 data's old session's file's create time is a later 202512, I think that's the time they migrate to formal files api
+                            // I recorded both for fun so can check here
+                            if (file.inserted_at != truefile.metadata['create-time'] && file.inserted_at != truefile.metadata['source-migrate-time']) {
+                                console.log(`${fheader}/file#${fileIndex}: create time mismatch`);
+                            } else { matchCount += 1; }
+                            // RESULT: ok
+                            if (file.width && file.height && (truefile.metadata['dimension'][0] != file.width || truefile.metadata['dimension'][1] != file.height)) {
+                                console.log(`${fheader}/file#${fileIndex}: dimensions mismatch`);
+                            } else { matchCount += 1; }
+                        }
+                    }
+                } else if (fragment.type == 'TOOL_SEARCH') {
+                    // TODO also migrate existing search-results to tool-result in future versions of this migration after server side search is integrated
 
-                            const media_type = file.file_name.endsWith('.jpg') ? 'image/jpeg' : file.file_name.endsWith('.png') ? 'image/png' : 'text/plain';
-                            if (file.is_image && media_type == 'text/plain') {
-                                console.log(`${fheader}/file#${fileIndex}: unknown image media type`, file.file_name);
-                            }
+                    // RESULT: no unexpected structure
+                    const properties = Object.keys(fragment).filter(k => k != 'type').sort((a, b) => a.localeCompare(b));
+                    if (properties.length != 3 || properties[0] != 'queries' || properties[1] != 'results' || properties[2] != 'status') {
+                        console.log(`${fheader}: TOOL_SEARCH unexpected structure`, properties);
+                    } else { matchCount += 1; }
 
-                            const newfile: NewFileMetadata = {
-                                id: file.id.substring(0, 4),
-                                name: file.file_name,
-                                size: file.file_size,
-                                media_type,
-                                token_usage: file.token_usage,
-                                // use source 4 create time first
-                                create_time: truefile['create-time'] || file.inserted_at,
-                                provider_id: file.id,
-                                provider_update_time: truefile['update-time'],
-                                provider_migrate_time: truefile['create-time'] && file.inserted_at != truefile['create-time'] ? file.inserted_at : null,
-                                image_dimension: file.width && file.height ? [file.width, file.height] : null,
-                            };
-                            // don't think same id file will have different metadata
-                            if (allNewFiles.some(f => f.id == newfile.id)) {
-                                const existingFile = allNewFiles.find(f => f.id == newfile.id);
-                                // RESULT: none, actually match count 2
-                                if (JSON.stringify(existingFile) != JSON.stringify(newfile)) {
-                                    console.log(`${fheader}/file#${fileIndex}: new file: duplicate id but not same content?`, existingFile, newfile);
+                    // RESULT: all not empty
+                    if (!Array.isArray(fragment.queries) || !fragment.queries) {
+                        console.log(`${fheader}: TOOL_SEARCH queries is not array or is empty`);
+                    } else { matchCount += 1; }
+                    // RESULT: all not empty
+                    if (!Array.isArray(fragment.results) || !fragment.results) {
+                        console.log(`${fheader}: TOOL_SEARCH results is not array or is empty`);
+                    } else { matchCount += 1; }
+                    // RESULT: ok
+                    if (!['FINISHED', 'FAILED'].includes(fragment.status)) {
+                        console.log(`${fheader}: TOOL_SEARCH unexpected status`);
+                    } else { matchCount += 1; }
+
+                    for (const query of fragment.queries) {
+                        // RESULT: all non empty
+                        if (typeof query != 'string' || !query) {
+                            console.log(`${fheader}: TOOL_SEARCH query element is not string`);
+                        } else { matchCount += 1; }
+                    }
+                    if (false && truemessage && !truemessage.metadata['search-queries']) {
+                        hasDocumentChange = true;
+                        const messageKey = `${message.role.toLowerCase()} ${message.id}${message.parent_id ? `>${message.parent_id}` : ''}`;
+                        const metadataKey = message.role == 'USER' ? 'metadata' : 'response';
+                        document.setIn([messageKey, metadataKey, 'search-queries'], (fragment as any).queries);
+                    }
+
+                    for (const [result, resultIndex] of fragment.results.map((r, i) => [r, i] as const)) {
+                        // RESULT: no unexpected structure, no optional properties
+                        const actualProperties = Object.keys(result).sort((a, b) => a.localeCompare(b));
+                        const expectProperties = ['url', 'title', 'snippet', 'published_at', 'site_icon', 'site_name'].sort((a, b) => a.localeCompare(b));
+                        if (actualProperties.length != expectProperties.length || actualProperties.some((n, i) => expectProperties[i] != n)) {
+                            console.log(`${fheader}/result#${resultIndex}: property name mismatch ${actualProperties}`);
+                        } else { matchCount += 1; }
+
+                        // all of them are string, means this
+                        for (const [key, value] of Object.entries(result)) {
+                            if (['url', 'snippet', 'site_icon'].includes(key)) {
+                                if (typeof value != 'string' || !value) {
+                                    console.log(`${fheader}/result#${resultIndex}: ${key} is not string or is empty`);
                                 } else { matchCount += 1; }
-                            } else {
-                                allNewFiles.push(newfile);
-                            }
-                        } else { // don't forget new session also need this
-
-                            const media_type = file.file_name.endsWith('.jpg') ? 'image/jpeg' : file.file_name.endsWith('.png') ? 'image/png'
-                                : file.file_name.endsWith('.webp') ? 'image/webp' : 'text/plain';
-                            if (file.is_image && media_type == 'text/plain') {
-                                console.log(`${fheader}/file#${fileIndex}: unknown image media type`, file.file_name);
-                            }
-                            const newfile: NewFileMetadata = {
-                                id: file.id.substring(0, 4),
-                                name: file.file_name,
-                                size: file.file_size,
-                                media_type,
-                                token_usage: file.token_usage,
-                                create_time: file.inserted_at,
-                                provider_id: file.id,
-                                image_dimension: file.width && file.height ? [file.width, file.height] : null,
-                            };
-                            if (allNewFiles.some(f => f.id == newfile.id)) {
-                                const existingFile = allNewFiles.find(f => f.id == newfile.id);
-                                // RESULT: none, actually match count 2
-                                if (JSON.stringify(existingFile) != JSON.stringify(newfile)) {
-                                    console.log(`${fheader}/file#${fileIndex}: new file: duplicate id but not same content?`, existingFile, newfile);
+                            // title is optional?
+                            } else if (['title', 'published_at', 'site_name'].includes(key)) {
+                                if (value && typeof value != 'string') {
+                                    console.log(`${fheader}/result#${resultIndex}: ${key} is not string`);
                                 } else { matchCount += 1; }
-                            } else {
-                                allNewFiles.push(newfile);
+                            }
+                        }
+                        // all of them are empty title with meaningful snippet
+                        // if (!result.title) { console.log(result); }
+
+                        if (truemessage) {
+                            // RESULT: ok
+                            if (!truemessage.metadata['search-results']) {
+                                console.log(`${fheader}/result#${resultIndex}: results mismatch`);
+                            } else { matchCount += 1; }
+
+                            // url seems the only property suitable for identifier
+                            // RESULT: all found
+                            const trueresult = truemessage.metadata['search-results'].find((r: any) => r.url == result.url);
+                            if (!trueresult) {
+                                console.log(`${fheader}/result#${resultIndex}: result url not found`);
+                            } else { matchCount += 1; }
+
+                            // source4 'url', 'title', 'snippet', 'cite-index'?, 'publish-time'?, 'site-name', 'site-icon'
+                            // source5 only have url, title
+                            // console.log(result, trueresult);
+                            // console.log(Object.keys(trueresult).filter(k => k != 'cite-index'));
+
+                            // I mean why do you want to compare every properties that search result other properties are very not important
+
+                            // RESULT: ok
+                            if (result.title && result.title.trim() != trueresult.title) {
+                                console.log(`${fheader}/result#${resultIndex}: title mismatch`);
+                            } else { matchCount += 1; }
+                            // RESULT: ok
+                            if (result.snippet.trim() != trueresult.snippet) {
+                                console.log(`${fheader}/result#${resultIndex}: snippet mismatch`);
+                            } else { matchCount += 1; }
+
+                            // but not for this time, source5 is missing snippet
+                            if (false && !trueresult.snippet) {
+                                hasDocumentChange = true;
+
+                                const messageKey = `${message.role.toLowerCase()} ${message.id}${message.parent_id ? `>${message.parent_id}` : ''}`;
+                                const metadataKey = message.role == 'USER' ? 'metadata' : 'response';
+                                const searchResultsKey = 'search-results';
+                                const searchResultIndex = truemessage.metadata['search-results'].findIndex((r: any) => r.url == result.url);
+
+                                document.setIn([messageKey, metadataKey, searchResultsKey, searchResultIndex, 'snippet'], result.snippet);
+                                if (result.published_at) {
+                                    document.setIn([messageKey, metadataKey, searchResultsKey, searchResultIndex, 'publish-time'], result.published_at);
+                                }
+                                if (result.site_name) {
+                                    document.setIn([messageKey, metadataKey, searchResultsKey, searchResultIndex, 'site-name'], result.site_name);
+                                }
+                                if (result.site_icon) {
+                                    document.setIn([messageKey, metadataKey, searchResultsKey, searchResultIndex, 'site-icon'], result.site_icon);
+                                }
                             }
                         }
                     }
                 }
-
-                // TODO queries: string[], results: { url: string, title: string, snippet: string,
-                //   published_at: string iso8601, site_icon: string, site_name: string }[]
-                // this is the first time you see query keyword!
-                // if (fragment.type == 'TOOL_SEARCH') { console.log(fheader, fragment); }
             }
-
-            // TODO as these files will be edited, I suggest migrate search-results to tool-result, files to files
-            // no, server side search tool's results in part of assistant message, currently no content.kind for that
-            // TODO convert server side search to generic tool call steps, also for later formal support of server side searches, this make the data more generic
         }
-    
-        if (allNewFiles.length && truesession) {
-            // console.log(header, allNewFiles);
-
-            // change both of them to this conrete text
-            const originalContent = await fs.readFile(`/data/huan-data/${truesession.filename}.yml`, 'utf-8');
-            const document = yaml.parseDocument(originalContent);
-
-            // if you are recovering from this (really?), use -backup1.tar.xz
-            for (const message of truesession.messages) {
-                if (message.metadata.files) {
-                    // not figure out how to change plain content to content blocks,
-                    // as the following session.files need manual adjust and inspection, change this to manual, too
-
-                    // const messageKey = `${message.role.toLowerCase()} ${message.id}${message.parentId ? `>${message.parentId}` : ''}`;
-                    // const metadataKey = message.role == 'user' ? 'metadata' : 'response';
-                    // document.deleteIn([messageKey, metadataKey, 'files']);
-                }
-            }
-            
-            const fileElements = new yaml.YAMLSeq<yaml.YAMLMap>();
-            for (const file of allNewFiles) {
-                const fileElement = new yaml.YAMLMap();
-                fileElement.add(new yaml.Pair('id', file.id));
-                fileElement.add(new yaml.Pair('name', file.name));
-                fileElement.add(new yaml.Pair("media-type", file.media_type));
-                const metadataElement = new yaml.YAMLMap();
-                metadataElement.add(new yaml.Pair("size", file.size));
-                metadataElement.add(new yaml.Pair("token-usage", file.token_usage));
-                metadataElement.add(new yaml.Pair('create-time', file.create_time));
-                metadataElement.add(new yaml.Pair('source-id', file.provider_id));
-                if (file.provider_update_time) {
-                    metadataElement.add(new yaml.Pair('source-update-time', file.provider_update_time));
-                }
-                if (file.provider_migrate_time) {
-                    metadataElement.add(new yaml.Pair('source-migrate-time', file.provider_migrate_time));
-                }
-                if (file.image_dimension) {
-                    // I think you need token level control to make this inline
-                    metadataElement.add(new yaml.Pair('dimension', file.image_dimension));
-                }
-                fileElement.add(new yaml.Pair("metadata", metadataElement));
-                fileElements.add(fileElement);
-            }
-            document.add(new yaml.Pair('files', fileElements));
-
+        if (hasDocumentChange) {
             const updatedContent = document.toString({ indentSeq: false, lineWidth: 0, flowCollectionPadding: false });
-            // cannot diff on this scale, session with files is not much, can manually compare them in vscode
-            console.log(`write /data/huan-data-stage/${truesession.filename}.yml`);
+            const changes = diffLines(documentOriginalContent, updatedContent).filter(c => c.added || c.removed);
+            // console.log(changes);
+            // RESULT: ok for search results changes
+            // RESULT: ok, all add is enough for search-queries change
+            if (changes.some(c => c.removed)) {
+                console.log(`${header}: some change is removed?`);
+            } else { matchCount += 1; }
+            // RESULT: ok for search results changes
+            // for (const change of changes) {
+            //     if (!change.value.trim().startsWith('snippet:')
+            //         && !change.value.trim().startsWith('publish-time:')
+            //         && !change.value.trim().startsWith('site-name:')
+            //         && !change.value.trim().startsWith('site-icon:')
+            //     ) {
+            //         console.log(`${header}: unexpected change?`, change);
+            //     } else { matchCount += 1; }
+            // }
+
+            // console.log(`write /data/huan-data-stage/${truesession.filename}.yml`);
             // await fs.writeFile(`/data/huan-data-stage/${truesession.filename}.yml`, updatedContent);
             // await fs.writeFile(`/data/huan-data/${truesession.filename}.yml`, updatedContent);
         }
     }));
     console.log(matchCount, sessionCount, messageCount);
 
-    return;
-
-    for (const [session, sessionIndex] of sessions.map((s, i) => [s, i] as const)) {
-
-        if (!session.mapping) {
-            console.log(`session ${session.id}: missing mapping`);
-        }
-        let hasRoot = false;
-        for (const [messageId, messageAndId] of Object.entries(session.mapping)) {
-
-            // this is still using -chat and -reasoner? but not -flash and -pro?
-            // source5 has model, but source4 don't have a field to distinguish -chat and -reasoner or -flash and -pro
-            // RESULT from later validation: message.model can be regarded as consistent with has-thinking-block
-            // but I'd like to add additional model information to distinguish v3, v4 and v4.1, split line according to official news release date
-            // source4 data is not changed, source: deepseek-extract implies deepseek v3
-            // 2026-04-24 change to -v4-flash and -v4-pro, 2026-09-10 change to -flash and -v4-pro
-            if (!['deepseek-chat', 'deepseek-reasoner'].includes(message.model)) {
-                console.log(`session ${session.id} message ${messageId} model ${message.model}`);
-            }
-
-            // const createTime = dayjs(message.inserted_at).format('YYYY-MM-DDTHH:mm:ss[Z]');
-            // console.log(`session ${session.id} message ${messageId} create time ${createTime}`);
-            if (!Array.isArray(message.fragments)) {
-                console.log(`session ${session.id} message ${messageId} fragments is not array`);
-            }
-            for (const [fragment, fragmentIndex] of message.fragments.map((f, i) => [f, i] as const)) {
-                blockCount += 1;
-                if (!['REQUEST', 'RESPONSE', 'THINK', 'SEARCH', 'FILE'].includes(fragment.type)) {
-                    console.log(`session ${session.id} message ${messageId} fragement ${fragmentIndex} unknown type ${fragment.type}`);
-                }
-
-                const actualPropertyNames = Object.keys(fragment).filter(p => p != 'type').sort((a, b) => a.localeCompare(b));
-                if (fragment.type == 'REQUEST' || fragment.type == 'RESPONSE' || fragment.type == 'THINK') {
-                    if (actualPropertyNames.length != 1 || actualPropertyNames[0] != 'content') {
-                        console.log(`session ${session.id} message ${messageId} fragement ${fragmentIndex} property name mismatch ${actualPropertyNames}`);
-                    }
-                    if (typeof fragment.content != 'string') {
-                        console.log(`session ${session.id} message ${messageId} fragement ${fragmentIndex} content not string`);
-                    }
-                } else if (fragment.type == 'FILE') {
-                    if (actualPropertyNames.length != 1 || actualPropertyNames[0] != 'files') {
-                        console.log(`session ${session.id} message ${messageId} fragement ${fragmentIndex} property name mismatch ${actualPropertyNames}`);
-                    }
-                    if (!Array.isArray(fragment.files)) {
-                        console.log(`session ${session.id} message ${messageId} fragement ${fragmentIndex} files not array`);
-                    }
-                    for (const [file, fileIndex] of fragment.files.map((f, i) => [f, i] as const)) {
-                        // console.log(file);
-                        const actualPropertyNames = Object.keys(file).sort((a, b) => a.localeCompare(b));
-                        const expectedPropertyNames = ['file_id', 'file_name', 'file_size'].sort((a, b) => a.localeCompare(b));
-                        if (actualPropertyNames.length != expectedPropertyNames.length || actualPropertyNames.some((n, i) => expectedPropertyNames[i] != n)) {
-                            console.log(`session ${session.id} message ${messageId} fragement ${fragmentIndex} file ${fileIndex} property name mismatch ${actualPropertyNames}`);
-                        }
-                        if (typeof file.file_id != 'string') {
-                            console.log(`session ${session.id} message ${messageId} fragement ${fragmentIndex} file ${fileIndex} file_id not string`);
-                        }
-                        if (typeof file.file_name != 'string') {
-                            console.log(`session ${session.id} message ${messageId} fragement ${fragmentIndex} file ${fileIndex} file_name not string`);
-                        }
-                        if (typeof file.file_size != 'number') {
-                            console.log(`session ${session.id} message ${messageId} fragement ${fragmentIndex} file ${fileIndex} file_size not number`);
-                        }
-                    }
-                } else if (fragment.type == 'SEARCH') {
-                    if (actualPropertyNames.length != 1 || actualPropertyNames[0] != 'results') {
-                        console.log(`session ${session.id} message ${messageId} fragement ${fragmentIndex} property name mismatch ${actualPropertyNames}`);
-                    }
-                    if (!Array.isArray(fragment.results)) {
-                        console.log(`session ${session.id} message ${messageId} fragement ${fragmentIndex} results not array`);
-                    }
-                    for (const [result, resultIndex] of fragment.results.map((r, i) => [r, i] as const)) {
-                        // console.log(result);
-                        // snippet, site name, site icon etc. is not in export data while available in web app
-                        // it's not very not ok because I only record these for fun
-                        const actualPropertyNames = Object.keys(result).sort((a, b) => a.localeCompare(b));
-                        const expectedPropertyNames = ['url', 'title'].sort((a, b) => a.localeCompare(b));
-                        if (actualPropertyNames.length != expectedPropertyNames.length || actualPropertyNames.some((n, i) => expectedPropertyNames[i] != n)) {
-                            console.log(`session ${session.id} message ${messageId} fragement ${fragmentIndex} result ${resultIndex} property name mismatch ${actualPropertyNames}`);
-                        }
-                        if (typeof result.url != 'string') {
-                            console.log(`session ${session.id} message ${messageId} fragement ${fragmentIndex} result ${resultIndex} url not string`);
-                        }
-                        if (typeof result.title != 'string') {
-                            console.log(`session ${session.id} message ${messageId} fragement ${fragmentIndex} result ${resultIndex} title not string`);
-                        }
-                    }
-                }
-
-                if (fragment.type == 'REQUEST') {
-                    if (truemessage && truemessage.role != 'user') {
-                        console.log(`session ${session.id} message ${messageId} fragement ${fragmentIndex} unknown type ${fragment.type}`);
-                    }
-                }
-            }
-            // at max 1 for each fragment types, request don't stay with other types I guess
-            const requestCount = message.fragments.filter(f => f.type == 'REQUEST').length;
-            if (requestCount > 1) {
-                console.log(`session ${session.id} message ${messageId} REQUEST fragment more than 1`);
-            }
-            const responseCount = message.fragments.filter(f => f.type == 'RESPONSE').length;
-            const thinkCount = message.fragments.filter(f => f.type == 'THINK').length;
-            const filesCount = message.fragments.filter(f => f.type == 'FILE').length;
-            const resultsCount = message.fragments.filter(f => f.type == 'SEARCH').length;
-            // RESULT: 1 session multiple search fragments, should be multiple server side search tool calls with different queries
-            //         but keyword is not exported so collect them together
-            if (responseCount > 1 || thinkCount > 1 || filesCount > 1 || resultsCount > 1) {
-                console.log(`session ${session.id} message ${messageId} assistant fragment more than 1`);
-            }
-            if ((requestCount || filesCount) && (responseCount || thinkCount || resultsCount)) {
-                console.log(`session ${session.id} message ${messageId} user fragment and assistant fragment appear in same message, ${JSON.stringify({ requestCount, responseCount, thinkCount, filesCount, resultsCount })}`);
-            }
-            // RESULT: 3 messages, is cancelled assistant message
-            if (!(requestCount || filesCount) && !(responseCount || thinkCount || resultsCount)) {
-                // console.log(`session ${session.id} message ${messageId} neither user nor assistant?, ${JSON.stringify({ requestCount, responseCount, thinkCount, filesCount, resultsCount })}`);
-            }
-            // no fragment message don't have children
-            if (message.fragments.length == 0 && messageAndId.children.length) {
-                console.log(`session ${session.id} message ${messageId} is empty but has children`);
-            }
-
-            // same as source 4, deepseek export don't have system message
-            const role = requestCount || filesCount ? 'user' : 'assistant';
-            if (truemessage && role != truemessage.role) {
-                console.log(`session ${session.id} message ${messageId} role not same`);
-            }
-
-            // imported data don't have multiple text block or thinking block
-            const textFragment = message.fragments.find(f => f.type == 'REQUEST' || f.type == 'RESPONSE');
-            const textBlock = truemessage ? truemessage.content.find(c => c.kind == 'text') : null;
-            if (textFragment && truemessage) { // not include textblock nullablity in condition implies a text block must be in truemessage validation
-                const s5value = textFragment.content.trim().split('\n').map(v => v.trimEnd()).join('\n');
-                const s4value = textBlock.value;
-                // RESULT: fixed 1 error in source4 result building in 4 messages
-                if (s5value != s4value) {
-                    // diffCount += 1;
-                    console.log(`session ${truesession.filename} message ${messageId} text block not same`);
-                    if (diffCount == 1) {
-                        console.log(s4value, s5value);
-                    }
-                }
-            }
-
-            const thinkFragment = message.fragments.find(f => f.type == 'THINK');
-            const thinkBlock = truemessage ? truemessage.content.find(c => c.kind == 'think') : null;
-            if (thinkFragment && truemessage) { // not include thinkblock nullablity in condition implies a think block must be in truemessage validation
-                const s5value = thinkFragment.content.trim().split('\n').map(v => v.trimEnd()).join('\n');
-                const s4value = thinkBlock.value;
-                if (s5value != s4value) {
-                    diffCount += 1;
-                    console.log(`session ${truesession.filename} message ${messageId} think block not same`);
-                    if (diffCount == 1) {
-                        console.log(s4value, s5value);
-                    }
-                }
-            }
-
-            if (role == 'user' && message.model == 'deepseek-reasoner') {
-                // RESULT: many
-                // console.log(`session ${session.title} message ${messageId} is user while model is reasoner`);
-            } else if (role == 'assistant') {
-                if (thinkFragment && message.model != 'deepseek-reasoner') {
-                    console.log(`session ${session.id} message ${messageId} is assistant, has thinking block but not reasoner`);
-                // RESULT: some, at least 1 empty message, at least 5 服务器繁忙请稍后再试
-                } else if (!thinkFragment && message.model == 'deepseek-reasoner') {
-                    // console.log(`session ${session.id} message ${messageId} is assistant, has no thinking block but is reasoner`);
-                }
-            }
-
-            const files = message.fragments.find(f => f.type == 'FILE')?.files;
-            if (files && truemessage) {
-                if (!Array.isArray(truemessage.metadata.files)) {
-                    console.log(`session ${truesession.filename} message ${messageId} files mismatch`);
-                }
-                if (files.length != truemessage.metadata.files.length) {
-                    console.log(`session ${truesession.filename} message ${messageId} file count mismatch`);
-                }
-                const s4files = truemessage.metadata.files.sort((f1: Message4File, f2: Message4File) => f1.id.localeCompare(f2.id));
-                const s5files = [...files].sort((f1, f2) => f1.file_id.localeCompare(f2.file_id));
-                for (let fileIndex = 0; fileIndex < s4files.length; fileIndex += 1) {
-                    const s4file = s4files[fileIndex];
-                    const s5file = s5files[fileIndex];
-                    if (s4file.id != `file-${s5file.file_id}`) {
-                        console.log(`session ${truesession.filename} message ${messageId} file ${fileIndex} id not same`);
-                    }
-                    if (s4file['file-name'] != s5file.file_name) {
-                        console.log(`session ${truesession.filename} message ${messageId} file ${fileIndex} name not same`);
-                    }
-                    if (s4file['file-size'] != s5file.file_size) {
-                        console.log(`session ${truesession.filename} message ${messageId} file ${fileIndex} size not same`);
-                    }
-                }
-            }
-
-            const results = message.fragments.filter(f => f.type == 'SEARCH')
-                .reduce<{ url: string, title: string }[]>((acc, f) => { acc.push(...f.results); return acc; }, []);
-            if (results.length && truemessage) {
-                if (!Array.isArray(truemessage.response?.['search-results'])) {
-                    console.log(`session ${truesession.filename} message ${messageId} search-results mismatch`);
-                } else {
-                    if (results.length != truemessage.response['search-results'].length) {
-                        console.log(`session ${truesession.filename} message ${messageId} search result count mismatch`);
-                    }
-                    const s4results = truemessage.response['search-results'].sort((f1: Message4Result, f2: Message4Result) => f1.url.localeCompare(f2.url));
-                    const s5results = [...results].sort((f1, f2) => f1.url.localeCompare(f2.url));
-                    for (let resultIndex = 0; resultIndex < s4results.length; resultIndex += 1) {
-                        const s4file = s4results[resultIndex];
-                        const s5file = s5results[resultIndex];
-                        if (s4file.url != s5file.url) {
-                            console.log(`session ${truesession.filename} message ${messageId} result ${resultIndex} url not same`);
-                        }
-                        if (s4file.title != s5file.title.trim()) {
-                            // RESULT: ' #' again
-                            console.log(`session ${truesession.filename} message ${messageId} result ${resultIndex} title not same, ${s4file.title}, ${s5file.title.trim()}`);
-                        }
-                    }
-                    // console.log(s4results, s5results);
-                }
-            }
-        }
-        if (!hasRoot) {
-            console.log(`session ${session.id} no root`);
-        }
-    }
-    console.log(sessionCount, existingSessionCount, messageCount, blockCount);
-    return sessions;
+    return allSessions;
 }
 async function write5(sessions: Session7[]) {
 
@@ -1255,5 +1094,4 @@ async function write5(sessions: Session7[]) {
     }
     console.log(reverseValidationSessionCount, reverseValidationMessageCount, reverseValidationContentBlockContent);
 }
-const session5s = await read5();
-// await write5(session5s);
+const session7s = await read7();
