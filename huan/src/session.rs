@@ -46,12 +46,12 @@ pub enum ContentBlock {
         // name from session.files
         name: String,
     },
-    ToolUse{ 
+    ToolUse{
         id: String,
         name: String,
         // the value types in serde_json and serde_yaml_anything are just flexible objects,
         // it's ok to serialize and deserialize between serde_json value type and yaml text,
-        // but actually currently it is serializing and deserializing between json text as 
+        // but actually currently it is serializing and deserializing between json text as
         // yaml string to avoid occupying too many lines with minor values
         input: serde_json::Value,
     },
@@ -92,7 +92,7 @@ impl Thinking {
 #[derive(Debug)]
 pub struct RequestConfig {
     // message id is part of active request config,
-    // is not in request config log in completed message 
+    // is not in request config log in completed message
     pub message_id: usize,
     pub base_url: Option<String>,
     pub model: Option<String>,

@@ -131,3 +131,6 @@ strange trailing whitespace handling approach I've error seen, by removing and r
 at the same time, and store them elsewhere without using trailing whitespaces, and later reconstruct exact original
 content to use in llm message history, also check for accidental trailing whitespaces in system and user message by
 the way, this avoids cache miss accident in both kinds of messages
+
+UPDATE: libyaml refuse to render \t literally,
+this is also libyaml's error with same proof, this is also correctly implemented in nodejs yaml

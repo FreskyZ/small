@@ -170,7 +170,7 @@ impl<'a> Serialize for RequestBody<'a> {
         }
         if self.config.title {
             map.serialize_entry("title", &MinorSerializeHelper("enabled", &true))?;
-        }    
+        }
         map.end()
     }
 }
@@ -629,7 +629,7 @@ impl ResponseIntegrator {
         let Ok(ResponseDeltaW(delta, warnings)) = serde_json::from_str(&event.data)
             .map_err(|e| raise!("{}: deserialize error: {}", event.data, e)) else { return; };
         self.warnings.extend(warnings);
-        
+
         let delta_kind = match delta {
             ResponseDelta::Ping => "ping",
             ResponseDelta::MessageStart{..} => "message_start",
@@ -757,13 +757,13 @@ impl ResponseIntegrator {
     }
 }
 
-pub struct RequestParameters<'a> {
+pub struct RunParameters<'a> {
     pub dry: bool,
     pub api_key: String,
     pub session: &'a Session,
     pub config: RequestConfig,
 }
-pub async fn run(parameters: RequestParameters<'_>) -> Result<Message> {
+pub async fn run(parameters: RunParameters<'_>) -> Result<Message> {
 
     let mut thread = Vec::new();
     let mut next_parent_id = Some(parameters.config.message_id);
@@ -793,9 +793,9 @@ pub async fn run(parameters: RequestParameters<'_>) -> Result<Message> {
             if file.remote.is_some() { use_file_service = true; }
 
             // no need to validate file ext, or provide a warning later, note this generates 'jpg' not '.jpg'
-            let file_ext = std::path::Path::new(&file.name).extension().map(|v| v.to_str()).flatten().unwrap_or("");
+            let file_ext = std::path::Path::new(&file.name).extension().and_then(|v| v.to_str()).unwrap_or("");
             let mut file_path = parameters.session.file_path.clone();
-            let Some(file_stem_base) = parameters.session.file_path.file_stem().map(|v| v.to_str()).flatten() else {
+            let Some(file_stem_base) = parameters.session.file_path.file_stem().and_then(|v| v.to_str()) else {
                 bail!("message[{}].content[{}]: you don't have a normal file stem for session file path?", message.id, block_index);
             };
             // pop: the file path successfully reads a session, no pop must pop something
@@ -830,7 +830,7 @@ pub async fn run(parameters: RequestParameters<'_>) -> Result<Message> {
         }
     }
     let runtime_files_reference = runtime_files.iter()
-        .map(|(f, t, c)| RuntimeFile{ file: *f, media_type: t, content: c }).collect::<Vec<_>>();
+        .map(|(f, t, c)| RuntimeFile{ file: f, media_type: t, content: c }).collect::<Vec<_>>();
 
     // validate tool names
     let unknown_tool_names = parameters.config.tool_names.iter()
@@ -842,7 +842,7 @@ pub async fn run(parameters: RequestParameters<'_>) -> Result<Message> {
 
     let request_body = RequestBody { config: &parameters.config, thread, files: &runtime_files_reference };
     fs::write("request.json", &serde_json::to_string_pretty(&request_body)?)?;
-    
+
     let base_url = parameters.config.base_url.as_deref().unwrap_or("https://api.deepseek.com/anthropic");
     let mut url = reqwest::Url::parse(base_url)?;
     let path_name = std::path::PathBuf::from(url.path()).join("v1/messages");
@@ -853,7 +853,7 @@ pub async fn run(parameters: RequestParameters<'_>) -> Result<Message> {
 
     let client = reqwest::Client::builder().build()?;
     let request = client
-        .post(url.clone())
+        .post(url)
         .header("content-type", "application/json");
     let request = if use_file_service {
         request.header("anthropic-beta", "files-api-2025-04-14")

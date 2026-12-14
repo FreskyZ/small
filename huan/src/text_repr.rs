@@ -1,3 +1,4 @@
+#![allow(clippy::absurd_extreme_comparisons)] // it's natural to compare <=0 when you are already validating ==0
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
@@ -230,7 +231,7 @@ fn side_load_trailing_whitespaces(original_value: &str) -> (String, Vec<(usize, 
     let mut last_line_index = 0;
     let without_last_trailing_whitespace = original_value.trim_ascii_end();
 
-    // ATTENTION not .lines() because that automatically 
+    // ATTENTION not .lines() because that automatically
     // handles \r\n and if you regard all as \n that is binary change
     for (line_index, line) in without_last_trailing_whitespace.split('\n').enumerate() {
         let trimmed = line.trim_ascii_end();
@@ -455,7 +456,7 @@ impl<'de> DeserializeVisitor<'de> for MessageDeserializeVisitor {
                 "content" => content = Some(map.next_value_seed(ContentDeserializeSeed(self.0.role))?),
                 "metadata" if self.0.role.is_assistant() =>
                     return Err(DeserializeError::custom(concat!(
-                        "use response metadata for assistant message generic metadata,", 
+                        "use response metadata for assistant message generic metadata,",
                         "there is no schema requirement in completed assistent message"))),
                 // no need to deserialize request, response and generic information of completed messages
                 "metadata" => { map.next_value::<IgnoredAny>()?; }
@@ -922,7 +923,7 @@ fn test_read() {
     // read don't read response metadata
     assert!(session.messages[2].request_config.is_none());
     assert!(session.messages[2].response_metadata.is_none());
-    
+
     assert_eq!(session.messages[3].id, 4);
     assert_eq!(session.messages[3].parent_id, Some(3));
     assert_matches!(session.messages[3].role, Role::User);
