@@ -1,11 +1,12 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufReader, BufRead as _, Write as _};
-use std::path::PathBuf;
+use std::path::Path;
 use anyhow::{bail, Result, Context as _};
 use serde::{Deserialize, Serialize, Serializer};
 use serde::ser::SerializeMap as _;
-use crate::session::{ContentBlock, Message, RequestConfig, Role, Session};
+
+use crate::session::{ToolResultContentBlock, ToolUseContentBlock};
 
 // tool definitions and handlers
 
@@ -166,7 +167,7 @@ pub struct ReadFileInput {
 // NOTE these fs operations are async because want to invoke handlers
 // in a dispatch macro, but these operations will eventually be async after migrate to async fs
 // currently all returned Err is expected error (like file not exist or value out of range), unexpected error goes to panic
-pub async fn handle_read_file(ctx: &HandleParameters<'_>, input: ReadFileInput) -> Result<String> {
+pub async fn handle_read_file(ctx: &DispatchParameters<'_>, input: ReadFileInput) -> Result<String> {
 
     if input.path.is_empty() {
         bail!("path cannot be empty");
@@ -234,6 +235,7 @@ pub async fn handle_read_file(ctx: &HandleParameters<'_>, input: ReadFileInput) 
     front_matter.push_str("---\n");
 
     Ok(format!("{}{}", front_matter, read_result.trim_ascii()))
+    // read file don't dry if you have searched for it until here
 }
 
 // write file is create or overwrite
@@ -250,7 +252,7 @@ pub struct WriteFileInput {
     path: String,
     content: String,
 }
-pub async fn handle_write_file(ctx: &HandleParameters<'_>, input: WriteFileInput) -> Result<String> {
+pub async fn handle_write_file(ctx: &DispatchParameters<'_>, input: WriteFileInput) -> Result<String> {
 
     if input.path.is_empty() {
         bail!("path cannot be empty");
@@ -274,6 +276,10 @@ pub async fn handle_write_file(ctx: &HandleParameters<'_>, input: WriteFileInput
         bail!("content size exceeds limit 100kb");
     }
 
+    if ctx.dry {
+        println!("write file {}\n{}", file_path.display(), input.content);
+        bail!("this is dry run, use --not-dry to actually run");
+    }
     let mut file = fs::File::create(&file_path)?;
     file.write_all(input.content.as_bytes())
         .with_context(|| format!("failed to write file {}", file_path.display()))?;
@@ -288,6 +294,7 @@ pub async fn handle_write_file(ctx: &HandleParameters<'_>, input: WriteFileInput
 }
 
 // edit file replace content in an existing file
+// TODO change to batch edits
 static DEF_EDIT_FILE: ToolDefinition = ToolDefinition {
     name: "edit",
     description: "Replace content in a file.",
@@ -304,7 +311,7 @@ pub struct EditFileInput {
     old_content: String,
     new_content: String,
 }
-pub async fn handle_edit_file(ctx: &HandleParameters<'_>, input: EditFileInput) -> Result<String> {
+pub async fn handle_edit_file(ctx: &DispatchParameters<'_>, input: EditFileInput) -> Result<String> {
 
     if input.path.is_empty() {
         bail!("path cannot be empty");
@@ -351,6 +358,11 @@ pub async fn handle_edit_file(ctx: &HandleParameters<'_>, input: EditFileInput) 
     new_content.push_str(&input.new_content);
     new_content.push_str(&original_content[first_position + input.old_content.len()..]);
 
+    if ctx.dry {
+        println!("edit file {}\n{}---------\nCHANGE TO\n---------\n{}",
+            file_path.display(), input.old_content, input.new_content);
+        bail!("this is dry run, use --not-dry to actually run");
+    }
     fs::write(&file_path, &new_content)
         .with_context(|| format!("failed to write file {}", file_path.display()))?;
     Ok(format!("Edit {} replace {} bytes of content with {} bytes of content.",
@@ -371,9 +383,14 @@ pub struct RunShellInput {
     #[allow(dead_code)] // this is already saved in assistant message, not real dead code
     description: String,
 }
-pub async fn handle_run_command(ctx: &HandleParameters<'_>, input: RunShellInput) -> Result<String> {
+pub async fn handle_run_command(ctx: &DispatchParameters<'_>, input: RunShellInput) -> Result<String> {
     // agent shell can be as complex as 100 crates or 100 programs,
     // and is very different between linux and windows, but the simplest version is like this
+
+    if ctx.dry {
+        println!("run command {}", input.command);
+        bail!("this is dry run, use --not-dry to actually run");
+    }
 
     let mut command = std::process::Command::new("zsh");
     command.args(["-c", &input.command]);
@@ -469,7 +486,7 @@ macro_rules! normalize_text { ($value:expr) => {
     $value.trim_ascii().lines().map(|v| v.trim_ascii_end()).collect::<Vec<_>>().join("\n").replace('\t', "  ")
 } }
 
-pub async fn handle_web_search(ctx: &HandleParameters<'_>, input: WebSearchInput) -> Result<String> {
+pub async fn handle_web_search(ctx: &DispatchParameters<'_>, input: WebSearchInput) -> Result<String> {
 
     if input.query.trim().is_empty() {
         bail!("query cannot be empty");
@@ -491,8 +508,10 @@ pub async fn handle_web_search(ctx: &HandleParameters<'_>, input: WebSearchInput
         }
     }
     let Some(api_key) = ctx.api_key.as_ref() else {
+        println!("web search {}", input.query);
         bail!("missing api key for web search service");
     };
+    if ctx.dry { bail!("this is dry run, use --not-dry to actually run"); }
 
     let url = reqwest::Url::parse("https://api.deepseek.com/v1/tools/search")?;
     // unwrap: the new() include builder().build().unwrap()
@@ -574,7 +593,7 @@ struct WebFetchResult {
     title: String,
     content: String,
 }
-pub async fn handle_web_fetch(ctx: &HandleParameters<'_>, input: WebFetchInput) -> Result<String> {
+pub async fn handle_web_fetch(ctx: &DispatchParameters<'_>, input: WebFetchInput) -> Result<String> {
 
     if input.url.is_empty() {
         bail!("url cannot be empty");
@@ -586,6 +605,11 @@ pub async fn handle_web_fetch(ctx: &HandleParameters<'_>, input: WebFetchInput) 
     let Some(api_key) = ctx.api_key.as_ref() else {
         bail!("missing api key for web fetch service");
     };
+    if ctx.dry {
+        println!("web fetch {}", input.url);
+        bail!("this is dry run, use --not-dry to actually run");
+    }
+
     let url = reqwest::Url::parse("https://api.deepseek.com/v1/tools/fetch")?;
     let client = reqwest::Client::new();
     let request = client
@@ -601,8 +625,8 @@ pub async fn handle_web_fetch(ctx: &HandleParameters<'_>, input: WebFetchInput) 
     let status = response.status();
     let response_body = response.text().await
         .with_context(|| format!("failed to read response body with status {}?", status))?;
-    if let Err(e) = fs::write("web-fetch-response.json", &response_body) {
-        println!("failed to write web-fetch-response.json: {}", e);
+    if let Err(e) = fs::write("/var/log/huan/web-fetch-response.json", &response_body) {
+        println!("failed to write /var/log/huan/web-fetch-response.json: {}", e);
         println!("{}", response_body);
     }
 
@@ -642,68 +666,50 @@ pub static ALL_TOOLS: &[&ToolDefinition] = &[
     &DEF_WEB_FETCH,
 ];
 
-pub struct HandleParameters<'a> {
-    pub workspace: PathBuf,
+pub struct DispatchParameters<'a> {
+    pub workspace: &'a Path,
     // web search and fetch service api key
-    pub api_key: Option<String>,
-    pub session: &'a Session,
-    pub request_config: RequestConfig,
+    pub api_key: Option<&'a str>,
+    pub dry: bool,
+    pub block: &'a ToolUseContentBlock,
 }
-pub async fn run(parameters: HandleParameters<'_>) -> Result<Message> {
-    // unwrap: validated request config message id exist
-    let message = parameters.session.messages.iter().find(|m| m.id == parameters.request_config.message_id).unwrap();
-
-    let mut results = Vec::new();
-    for block in &message.content {
-        if let ContentBlock::ToolUse { id, name, input } = block {
-            macro_rules! dispatch { ($($name:literal => $handle:expr,)+) => {
-                match name.as_str() {
-                    $(
-                    $name =>  match serde_json::from_value(input.clone()) {
-                        Ok(input) => match $handle(&parameters, input).await {
-                            // normal result is here
-                            Ok(output) => results.push((id, output)),
-                            // let-else don't have e if you think that looks better
-                            Err(e) => { results.push((id, format!("Error: {}", e))); continue; }
-                        },
-                        // let-else don't have e if you think that looks better
-                        Err(e) => { results.push((id, format!("Error: failed to parse input: {}", e))); continue; }
-                    },
-                    )+
-                    other => bail!("you seems forget to add {} into dispatch function", other),
-                }
-            } }
-            dispatch!{
-                "read" => handle_read_file,
-                "write" => handle_write_file,
-                "edit" => handle_edit_file,
-                "shell" => handle_run_command,
-                "web-search" => handle_web_search,
-                "web-fetch" => handle_web_fetch,
-            }
+// it's clear after migrate to use dedicated content block type in this signature
+// errors returned as contentblock is going to return to model errors returned in Err is unexpected error
+pub async fn dispatch(parameters: DispatchParameters<'_>) -> Result<ToolResultContentBlock> {
+    macro_rules! dispatch { ($($name:literal => $handle:expr,)+) => {
+        match parameters.block.name.as_str() {
+            $(
+            $name => match serde_json::from_value(parameters.block.input.clone()) {
+                Ok(input) => match $handle(&parameters, input).await {
+                    // normal result is here
+                    Ok(output) => output,
+                    // let-else don't have e if you think that looks better
+                    Err(e) => format!("Error: {}", e),
+                },
+                // let-else don't have e if you think that looks better
+                Err(e) => format!("Error: failed to parse input: {}", e),
+            },
+            )+
+            other => bail!("you seems forget to add {} into dispatch function", other),
         }
-    }
-
-    // unwrap: session is not empty
-    let result_message_id = parameters.session.messages.iter().map(|m| m.id).max().unwrap() + 1;
-    Ok(Message {
-        id: result_message_id,
-        parent_id: Some(message.id),
-        role: Role::User,
-        content: results.into_iter().map(|(id, content)|
-            ContentBlock::ToolResult{ id: id.to_string(), value: content, metadata: Vec::new() }).collect(),
-        request_config: None,
-        response_metadata: None,
-    })
+    } }
+    let output = dispatch!{
+        "read" => handle_read_file,
+        "write" => handle_write_file,
+        "edit" => handle_edit_file,
+        "shell" => handle_run_command,
+        "web-search" => handle_web_search,
+        "web-fetch" => handle_web_fetch,
+    };
+    Ok(ToolResultContentBlock{ id: parameters.block.id.clone(), value: output, metadata: Vec::new() })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    static SESSION: Session = Session{ file_path: PathBuf::new(), name: String::new(), files: Vec::new(), messages: Vec::new() };
-    macro_rules! make_workspace_context { ($value:expr) => { HandleParameters { workspace: PathBuf::from($value), api_key: None, session: &SESSION,
-        request_config: RequestConfig{ message_id: 0, base_url: None, model: None, thinking: crate::session::Thinking::Switch(false), max_tokens: None, title: false, tool_names: Vec::new() } }} }
+    static DUMMY_BLOCK: ToolUseContentBlock = ToolUseContentBlock{ id: String::new(), name: String::new(), input: serde_json::Value::Null };
+    macro_rules! make_workspace_context { ($value:expr) => { DispatchParameters { workspace: Path::new($value), api_key: None, dry: false, block: &DUMMY_BLOCK } } }
 
     #[tokio::test]
     async fn test_read_file() {

@@ -1,110 +1,149 @@
+use std::{fmt::Write as _, io::Write as _};
 use std::fs;
 use std::path::PathBuf;
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use chrono::Utc;
 use clap::Parser as _;
-use serde::Deserialize;
+
+use crate::session::{ContentBlock, Message, Session};
 
 mod session;
 mod text_repr;
 mod sse;
-mod handler;
+mod tools;
 mod llm;
 
-#[derive(Deserialize)]
-struct Config {
-    #[serde(rename = "data-directory")]
-    data_directory: PathBuf,
-}
-
-#[derive(clap::Parser, Debug)]
-#[command(name = "huan", about = "huan cli")]
-struct Command {
-    #[arg(short, long, help = "config file", value_name = "PATH", env = "HUAN_CONFIG", default_value = "huan.yml")]
-    config: PathBuf,
-    #[arg(long, help = "do not print active config path if environment variable \
-        is set (the hint may help you diagnose unexpectedly used config path)")]
-    no_implicit_config_hint: bool,
+#[derive(clap::Parser)]
+#[command(name = "huan", about = "huan agent cli")]
+struct CommandParser {
     #[command(subcommand)]
-    kind: CommandKind,
+    command: Command,
 }
-#[derive(clap::Subcommand, Debug)]
-enum CommandKind {
-    #[command(about = "new session file in configured data directory")]
-    New,
-    #[command(about = "run one step: one chat completion or request response roundtrip, or run tools in one message")]
-    Step {
-        #[arg(long, help = "workspace directory for fs tools", env = "HUAN_WORKSPACE")]
-        workspace: Option<String>,
-        file_name: String,
-        #[arg(long)]
-        not_dry: bool,
+#[derive(clap::Subcommand)]
+enum Command {
+    #[command(about = "create new session file with basic scaffolding")]
+    New {
+        #[arg(help = "new session file path", value_name = "PATH")]
+        file_path: Option<String>,
+    },
+    #[command(about = "run one turn")]
+    Run {
+        #[arg(help = "session file path", value_name = "PATH")]
+        file_path: PathBuf,
+        #[arg(short, long, help = "select a thread with message id")]
+        message_id: Option<usize>,
+        #[command(flatten)]
+        command: RunCommand,
+    },
+    // cannot use FileService(FileServiceCommand) for nested subcommand?
+    #[command(name = "files-api", about = "work with llm provider's files api")]
+    FileService{
+        #[command(subcommand)]
+        command: FileServiceCommand,
+    },
+    #[command(about = "search the web for structured result")]
+    WebSearch {
+        #[command(flatten)]
+        command: WebSearchCommand,
+    },
+    #[command(about = "search the web for structured result")]
+    WebFetch {
+        #[arg(help = "url")]
+        url: String,
     },
     #[command(about = "migrate something")]
     Migrate,
 }
 
-fn create_session(config: &Config) -> Result<()> {
-    let datetime = Utc::now().format("%Y%m%d-%H%M%S");
-    let file_path = config.data_directory.join(format!("{}.yml", datetime));
-    println!("create {}", file_path.display());
-    fs::write(file_path, "name: name\n\nuser 1:\n  content: >-\n    TODO\n\nrequest:\n  message-id: 1\n")?;
+#[derive(clap::Args, Debug)]
+struct RunCommand {
+    #[arg(long, help = "default to dry run, stop before any web request or tool")]
+    not_dry: bool,
+    #[arg(long, help = "llm conversation api base url", value_name = "URL")]
+    base_url: Option<String>,
+    #[arg(long, help = "overwrite base url for web search service ", value_name = "URL")]
+    web_search_service_base_url: Option<String>,
+    #[arg(long, help = "overwrite base url for web fetch service", value_name = "URL")]
+    web_fetch_service_base_url: Option<String>,
+}
+#[derive(clap::Subcommand, Debug)]
+enum FileServiceCommand {
+    #[command(about = "upload file")]
+    Upload {
+        #[arg(help = "file path or url")]
+        uri: String,
+        #[arg(short, long, help = "upload purpose, user-data, TODO other values")]
+        purpose: String,
+        // TODO can this be chrono datatime
+        #[arg(short, long, help = "expire time")]
+        expires: Option<String>,
+        #[arg(short, long, help = "record result in a session file")]
+        session: String,
+        // TODO can this be reqwest url
+        #[arg(long, help = "file service base url")]
+        base_url: Option<String>,
+    },
+    #[command(about = "list files")]
+    List {
+        #[arg(long, help = "file service base url")]
+        base_url: Option<String>,
+    },
+    #[command(about = "list files")]
+    Remove {
+        #[arg(long, help = "file-id to remove")]
+        id: String,
+        #[arg(long, help = "file service base url")]
+        base_url: Option<String>,
+    },
+}
+#[derive(clap::Args, Debug)]
+struct WebSearchCommand {
+    #[arg(short, long, help = "search query, can use site:, double quoted, negative, before:, after: syntax")]
+    query: String,
+    #[arg(short = 'n', long, help = "result count")]
+    count: Option<usize>,
+    #[arg(short, long, help = "original question to help improve search result")]
+    original_question: Option<String>,
+    #[arg(short = 'c', long, help = "include content")]
+    include_content: bool,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let command = CommandParser::parse();
+    match command.command {
+        Command::New{ file_path } => handle_new_session_file(file_path)?,
+        Command::Run{ file_path, message_id, command } => run(file_path, message_id, command).await?,
+        Command::FileService{ command } => handle_file_service_command(command),
+        Command::WebSearch { command } => handle_web_search_command(command),
+        Command::WebFetch { url } => handle_web_fetch_command(url),
+        Command::Migrate => migrate()?,
+    }
     Ok(())
 }
 
-async fn step(config: &Config, workspace: Option<&str>, file_name: &str, dry: bool) -> Result<()> {
-    let file_path = config.data_directory.join(file_name);
-    println!("step {}", file_path.display());
-
-    let session_original_content = fs::read_to_string(&file_path)?;
-    let (session, request_config) = text_repr::from_str(&file_path.to_string_lossy(), &session_original_content)?;
-    println!("{}", session);
-    let Some(request_config) = request_config else { bail!("missing request config, exit"); };
-    println!("{}", request_config);
-
-    // unwrap: validated request config message id exist
-    let request_message = session.messages.iter().find(|m| m.id == request_config.message_id).unwrap();
-
-    let result_message = if request_message.role.is_user() {
-        let Ok(api_key) = std::env::var("HUAN_API_KEY") else {
-            bail!("env var HUAN_API_KEY missing");
-        };
-        llm::run(llm::RunParameters{ dry, api_key, session: &session, config: request_config }).await?
-    } else if request_message.role.is_assistant() && request_message.content.iter().any(|b| b.is_tool_use()) {
-        let api_key = std::env::var("HUAN_API_KEY").ok();
-        let workspace = fs::canonicalize(workspace.unwrap_or("."))?;
-        handler::run(handler::HandleParameters{ workspace, api_key, session: &session, request_config }).await?
-    } else {
-        bail!("request config message id is an assistant message but don't have tool use blocks?")
-    };
-
-    let result_message = text_repr::to_string(&result_message)?;
-    let output_content = format!("{}\n{}", session_original_content, result_message);
-    println!("write {}", file_path.display());
-    fs::write(file_path, output_content)?;
+fn handle_new_session_file(file_path: Option<String>) -> Result<()> {
+    let file_path = file_path.unwrap_or_else(|| format!("{}.yml", Utc::now().format("%Y%m%d-%H%M%S")));
+    println!("create {}", file_path);
+    fs::write(file_path, "name: session name\n\nuser 1:\n  content: >-\n    TODO\n")?;
     Ok(())
+}
+
+fn handle_file_service_command(command: FileServiceCommand) {
+    // TODO do not actually print a Debug display
+    println!("file service {:?}", command);
+}
+fn handle_web_search_command(command: WebSearchCommand) {
+    // TODO do not actually print a Debug display
+    println!("web search {:?}", command);
+}
+fn handle_web_fetch_command(url: String) {
+    // TODO do not actually print a Debug display
+    println!("web fetch {}", url);
 }
 
 fn migrate() -> Result<()> {
     println!("migrate");
-
-    let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(r#"
-user 4>2:
-  content:
-  - kind: tool-result
-    id: id1
-    value: "---\nWeb search returned 10 results for query wsl record audio.\n---\nrerank-score: 2.054254055023194\ntitle: WSL环境下Python sounddevice录音报错PortAudioError：找不到设备\nurl: https://www.volcengine.com/article/1634120#1\nsnippet: 问题\nError querying device -1。\n解决方法\n- 检查WSL版本：运行wsl --list --verbose确认使用的是WSL 2，WSL 1对USB设备支持有限，必须切换到WSL 2\n- 重新编译PortAudio并启用ALSA支持：WSL 2依赖ALSA层实现音频，编译时需指定--with-alsa参数，步骤如下：./configure --with-alsa\nmake\nsudo make install\nsudo ldconfig\nsummary: # WSL环境下Python sounddevice录音报错PortAudioError：找不到设备\n开发者阿泽\n问题\n在WSL环境中使用sounddevice录制音频时，触发错误：sounddevice.PortAudioError: Error querying device -1。\n已完成以下操作：\n- 按照sounddevice安装指南安装了libportaudio2、CFFI和numpy\n- 遵循PortAudio说明编译了PortAudio\n- 通过usbipd将USB麦克风（Logi USB Headset H340）连接到WSL，PowerShell中usbipd wsl list和WSL bash中sudo usbip port均显示设备已成功连接\n但调用sd.rec时仍报错，运行python3 -m sounddevice或sd.query_devices()均无设备返回结果。\n解决方法\n- 检查WSL版本：运行wsl --list --verbose确认使用的是WSL 2，WSL 1对USB设备支持有限，必须切换到WSL 2\n- 验证底层音频工具是否识别设备：在WSL中运行arecord -l或pacmd list-sources（需先安装PulseAudio），如果这两个命令也找不到设备，说明硬件识别存在问题，需优先排查USB设备在WSL中的挂载状态\n- 重新编译PortAudio并启用ALSA支持：WSL 2依赖ALSA层实现音频，编译时需指定--with-alsa参数，步骤如下：./configure --with-alsa\nmake\nsudo make install\nsudo ldconfig\n- 确认sounddevice绑定的PortAudio库：运行python3 -c \"import sounddevice; print(sounddevice._libname)\"，确保路径指向你编译安装的PortAudio库，而非系统默认的libportaudio2（可能缺少USB支持）\n- 手动指定设备：如果底层工具能找到设备但sounddevice识别不到，可尝试用arecord -l查到的设备ID（如hw:1,0），在代码中手动指定设备：import sounddevice as sd\nsd.default.device = 0  # 替换为实际设备索引或设备名称\n- 重启WSL服务：在PowerShell中执行wsl --shutdown，再重新启动WSL，确保USB设备挂载状态生效\n内容的提问来源于stack exchange，提问作者amash\n最近更新时间：2026.07.12 07:30:05\ninfo: { site-name: 火山引擎, date: 2026-07-11T16:00:00+00:00, authority: 3 }\n---\nrerank-score: 2.006619930267334\ntitle: 如何让WSL Ubuntu 20.04系统下的麦克风正常工作\nurl: https://www.volcengine.com/article/3678846#1\nsnippet: # 如何让WSL Ubuntu 20.04系统下的麦克风正常工作\n确认WSL版本\n- 首先确保你使用的是WSL2，WSL1本身不支持硬件音频设备直通。\nWSL侧安装音频依赖\n- 打开WSL Ubuntu终端，先更新包列表：sudo apt update && sudo apt upgrade -y\n- 安装音频驱动相关包：sudo apt install pulseaudio pulseaudio-utils alsa-utils\n验证麦克风可用性\nsummary: # 如何让WSL Ubuntu 20.04系统下的麦克风正常工作\n算力阿峰\nWSL Ubuntu 麦克风访问问题解决方案\n确认WSL版本\n- 首先确保你使用的是WSL2，WSL1本身不支持硬件音频设备直通。可在Windows终端运行wsl --update升级WSL内核，之后运行wsl --set-version Ubuntu 2切换到WSL2版本。\nWindows侧权限配置\n- 打开Windows设置→隐私和安全性→麦克风，开启「允许应用访问你的麦克风」开关\n- 向下滑动找到「让桌面应用访问你的麦克风」选项，同步开启权限\nWSL侧安装音频依赖\n- 打开WSL Ubuntu终端，先更新包列表：sudo apt update && sudo apt upgrade -y\n- 安装音频驱动相关包：sudo apt install pulseaudio pulseaudio-utils alsa-utils\n配置音频转发规则\n- 编辑bash配置文件：nano ~/.bashrc\n- 在文件末尾添加以下内容，实现自动识别Windows主机IP转发音频流：\nexport PULSE_SERVER=tcp:$(grep nameserver /etc/resolv.conf | awk '{print $2}')\n- 保存退出后执行source ~/.bashrc让配置生效\n验证麦克风可用性\n- 运行arecord -l，如果能正常列出音频输入设备说明基础配置成功\n- 可直接录制测试音频验证：arecord -f cd test.wav，录制结束后播放验证：aplay test.wav\nPython应用适配\n- 如果你用pyaudio做音频采集，先安装系统依赖：sudo apt install portaudio19-dev，之后重新安装pyaudio：pip install --force-reinstall pyaudio\n- 确认代码里的音频采样率、声道数参数和WSL识别到的麦克风参数匹配，避免采集到空白音频\n注意：如果重启WSL后麦克风失效，先检查Windows侧麦克风权限有没有被重置，再重新执行\nsource ~/.bashrc即可恢复。\n内容的提问来源于stack exchange，提问作者Wei\n最近更新时间：2026.10.19 07:54:04\ninfo: { site-name: 火山引擎, date: 2026-10-18T16:00:00+00:00, authority: 3 }\n---\nrerank-score: 1.8795955181121824\ntitle: Voice mode incorrectly blocked on WSL2 — WSLg provides working audio · Issue #33701 · anthropics/claude-code\nurl: https://github.com/anthropics/claude-code/issues/33701#1\nsnippet: WSLg (included in WSL2 since Windows 11) provides full PulseAudio support via RDP audio pipes, and botharecord and rec (sox) successfully capture audio.\n## Evidence that audio works on WSL2\nAfter installinglibasound2-plugins, alsa-utils, sox, and configuring ~/.asoundrc to route ALSA through PulseAudio:\n- PulseAudio: Running via WSLg (server v17.0)\nsummary: # Voice mode incorrectly blocked on WSL2 — WSLg provides working audio #33701\n## Description\n## Bug Description\nVoice mode is hardcoded to reject WSL environments entirely:\nif(SA()===\"wsl\") return {\n  available: false,\n  reason: \"Voice mode is not supported in WSL (Windows Subsystem for Linux) because audio devices are not available.\"\nThis check is outdated. WSLg (included in WSL2 since Windows 11) provides full PulseAudio support via RDP audio pipes, and botharecord and rec (sox) successfully capture audio.\n## Evidence that audio works on WSL2\nAfter installinglibasound2-plugins, alsa-utils, sox, and configuring ~/.asoundrc to route ALSA through PulseAudio:\n$ pactl list sources short\n1\tRDPSink.monitor\tmodule-rdp-sink.c\ts16le 2ch 44100Hz\tSUSPENDED\n2\tRDPSource\tmodule-rdp-source.c\ts16le 1ch 44100Hz\tSUSPENDED\n$ timeout 3 rec /tmp/test.wav trim 0 1\nInput File     : 'default' (pulseaudio)\nChannels       : 2\nSample Rate    : 48000\nDone.\n$ arecord -D default -f S16_LE -r 44100 -c 1 -d 1 /tmp/test2.wav\nRecording WAVE '/tmp/test2.wav' : Signed 16 bit Little Endian, Rate 44100 Hz, Mono\nBothrec and arecord record successfully. Claude Code's own fallback recording code (Fr6 using rec and cr6 using arecord) would work — but the WSL detection gate prevents them from ever being reached.\n## Environment\n- OS: Ubuntu 24.04 on WSL2 (kernel 6.6.87.2-microsoft-standard-WSL2)\n- Windows: Windows 11 with WSLg\n- Claude Code: v2.1.74\n- PulseAudio: Running via WSLg (server v17.0)\n## Expected Behavior\nVoice mode should attempt to usearecord/rec on WSL2 (the existing fallback path) rather than blanket-rejecting all WSL environments. The native audio module will fail (no /proc/asound/cards), but the arecord → rec fallback chain works perfectly with PulseAudio.\n## Suggested Fix\nEither:\n- Remove the WSL blanket block and let the existing fallback chain (native → arecord → rec) handle it naturally\n- Or check for actual audio availability (e.g.,pactl info or attempt a short test recording) instead of checking the platform string\ninfo: { site-name: GitHub, date: 2026-03-11T16:00:00+00:00, authority: 3 }\n---\nrerank-score: 1.855778455734253\ntitle: ai_assisted_research/pocket_tts_demo/record_voice.py at main · aflaxman/ai_assisted_research · GitHub\nurl: https://github.com/aflaxman/ai_assisted_research/blob/main/pocket_tts_demo/record_voice.py#1\nsnippet: \"\"\"\nprint(\"\\n  Recommended: Record on Windows, then copy to WSL\")\n            print(\"    1. Use Windows Voice Recorder or Audacity\")\n            print(\"    2. Save as WAV (24kHz, mono)\")\n\nsys.exit(1)\n\nreturn filename\nprint(\"\\n  Option 2: Set up PulseAudio for WSL (advanced)\")\n        print(\"    See: https://github.com/microsoft/WSL/issues/237\")\n        sys.exit(1)\nsummary: Record audio from your microphone for voice cloning.\nimport sounddevice as sd\nimport scipy.io.wavfile\nimport numpy as np\nimport sys\ndef record_voice(duration=15, sample_rate=24000):\n\"\"\"\nRecord audio from the default microphone.\nArgs:\nduration: Recording duration in seconds (default: 15)\n        sample_rate: Sample rate in Hz (default: 24000, matches Pocket TTS)\n\"\"\"\n    print(\"🎙️  Voice Recording for Pocket TTS\")\n    print(\"=\"*60)\n# Check for available audio devices\n    try:\ndevices = sd.query_devices()\n        input_devices = [d for d in devices if d['max_input_channels'] > 0]\n        if not input_devices:\nprint(\"\\n❌ No input devices found!\")\n            print(\"\\n⚠️  WSL Audio Issue:\")\n            print(\"  WSL doesn't have direct access to Windows microphones.\")\n            print(\"\\n  Recommended: Record on Windows, then copy to WSL\")\n            print(\"    1. Use Windows Voice Recorder or Audacity\")\n            print(\"    2. Save as WAV (24kHz, mono)\")\n            print(\"    3. Copy to WSL:\")\n            print(\"       cp /mnt/c/Users/YourName/Downloads/recording.wav my_voice.wav\")\n            sys.exit(1)\n    except Exception as e:\nprint(f\"\\n❌ Error checking audio devices: {e}\")\n        print(\"\\n  Install portaudio: sudo apt-get install portaudio19-dev\")\n        sys.exit(1)\nprint(f\"\\nRecording Settings:\")\n    print(f\"  • Duration: {duration} seconds\")\n    print(f\"  • Sample Rate: {sample_rate} Hz\")\n    print(f\"  • Format: WAV (mono)\")\nprint(\"\\n📝 Tips for a good recording:\")\n\n# Record audio\n    recording = sd.rec(\n        int(duration * sample_rate),\n        samplerate=sample_rate,\n        channels=1,  # Mono\n        dtype=np.float32\n)\n    sd.wait()  # Wait until recording is finished\ndef save_recording(recording, sample_rate, filename=\"my_voice.wav\"):\n\"\"\"Save the recording to a WAV file.\"\"\"\n# Convert to int16 for WAV format\n    recording_int16 = np.int16(recording * 32767)\nscipy.io.wavfile.write(filename, sample_rate, recording_int16)\n    print(f\"\\n💾 Saved recording to: {filename}\")\nreturn filename\ntry:\n# Save to file\n        filename = save_recording(recording, sample_rate, output_file)\n# Next steps\n        print(\"\\n\" + \"=\"*60)\n        print(\"🎉 Done! Your voice sample is ready for cloning!\")\n        print(\"=\"*60)\nprint(\"  • Make sure you have a microphone connected\")\n        print(\"  • Check that sounddevice is installed: uv pip install sounddevice\")\n        print(\"  • On Linux, install: sudo apt-get install portaudio19-dev\")\n        print(\"\\n⚠️  WSL Audio Issue:\")\n        print(\"  WSL doesn't have direct access to Windows microphones.\")\n        print(\"\\n  Option 1 (Easiest): Record on Windows, copy to WSL\")\n        print(\"    1. Use Windows Voice Recorder or Audacity\")\n        print(\"    2. Save as WAV (24kHz recommended)\")\n        print(\"    3. Copy: cp /mnt/c/Users/YourName/Downloads/recording.wav my_voice.wav\")\n        print(\"\\n  Option 2: Set up PulseAudio for WSL (advanced)\")\n        print(\"    See: https://github.com/microsoft/WSL/issues/237\")\n        sys.exit(1)\ninfo: { site-name: GitHub, date: 2026-01-16T16:00:00+00:00, authority: 3 }\n---\nrerank-score: 1.8166388273239136\ntitle: WSL2通过usbipd挂载USB麦克风后PyAudio无法识别，求解决方案\nurl: https://www.volcengine.com/article/1606693#1\nsnippet: 先执行ALSA的录音设备列表命令，验证系统层面是否能检测到麦克风：\narecord -l\n确保用usbipd挂载时指定正确的设备总线ID：\n- 在WSL中执行挂载命令：\nusbipd wsl attach --busid <你的BUSID>\n}\n}\n- 测试ALSA录音功能：\narecord -D plughw:1,0 -f S16_LE -r 16000 test.wav\nsummary: # WSL2通过usbipd挂载USB麦克风后PyAudio无法识别，求解决方案\n云原生阿岚\n2026-7-11\nWSL下PyAudio无法识别挂载的USB麦克风问题解决\n## 问题根源分析\nlsusb能检测到USB麦克风，但PyAudio识别不到、调用speech_recognition出现ALSA错误，通常是以下原因：\n- WSL音频子系统未正确配置，ALSA未映射到USB麦克风\n- USB麦克风设备权限不足\n- PyAudio依赖的ALSA库未正确链接（预编译包可能存在兼容性问题）\n- 默认音频设备未指向USB麦克风\n## 分步解决步骤\n确认ALSA是否识别麦克风\n先执行ALSA的录音设备列表命令，验证系统层面是否能检测到麦克风：\narecord -l\n如果输出能看到你的Q9-1麦克风（类似card 1: Device [USB Audio Device], device 0: USB Audio [USB Audio]），说明系统已识别设备，跳过步骤2直接看步骤3；如果看不到，执行步骤2。\n修复ALSA设备识别问题\n#### 2.1 重新挂载USB设备\n确保用usbipd挂载时指定正确的设备总线ID：\n- 在Windows命令行执行usbipd list，找到Q9-1麦克风对应的BUSID（比如1-2）\n- 在WSL中执行挂载命令：\nusbipd wsl attach --busid <你的BUSID>\n#### 2.2 配置udev权限规则\n创建udev规则赋予麦克风设备读写权限：\nsudo nano /etc/udev/rules.d/99-usb-audio.rules\n写入以下内容（对应你的设备ID0d8c:0135）：\nSUBSYSTEM==\"usb\", ATTRS{idVendor}==\"0d8c\", ATTRS{idProduct}==\"0135\", MODE=\"0666\"\n保存后重载udev规则：\nsudo udevadm control --reload-rules && sudo udevadm trigger\n#### 2.3 添加用户到audio组\n确保当前用户拥有音频设备访问权限：\nsudo usermod -aG audio $USER\n执行后退出WSL再重新登录生效。\n修复PyAudio识别问题\n如果ALSA已识别设备但PyAudio检测不到，大概率是PyAudio安装方式导致的兼容性问题：\n#### 3.1 卸载现有PyAudio\npip uninstall -y pyaudio\n#### 3.2 安装编译依赖\nsudo apt-get update && sudo apt-get install portaudio19-dev python3-dev -y\n#### 3.3 从源码编译安装PyAudio\n强制源码编译，确保链接系统ALSA库：\n配置默认音频设备（解决ALSA错误）\n创建ALSA配置文件，将默认设备指向USB麦克风：\nnano ~/.asoundrc\n写入以下内容（注意替换card 1和device 0为你在arecord -l中查到的设备编号）：\npcm.!default {\n    type hw\n    card 1\n    device 0\n}\nctl.!default {\n    type hw\n    card 1\n    device 0\n}\n保存后退出，重新运行Python脚本测试。\n## 验证测试\n- 测试ALSA录音功能：\narecord -D plughw:1,0 -f S16_LE -r 16000 test.wav\n录制后按Ctrl+C停止，能生成test.wav说明设备正常。\n2. 重新运行PyAudio检测脚本：\n此时应该能看到设备数量大于0。\n内容的提问来源于stack exchange，提问作者Finno\n最近更新时间：2026.07.11 02:45:57\ninfo: { site-name: 火山引擎, date: 2026-07-10T16:00:00+00:00, authority: 3 }\n---\nrerank-score: 1.8012975454330444\ntitle: voicemode/docs/.archive/troubleshooting/wsl2-microphone-access.md at c825f2a062d55fc2c42655d74a97df458211a494 · mbailey/voicemode\nurl: https://github.com/mbailey/voicemode/blob/c825f2a062d55fc2c42655d74a97df458211a494/docs/.archive/troubleshooting/wsl2-microphone-access.md#1\nsnippet: # WSL2 Microphone Access Troubleshooting Guide\n## The Problem\n## Root Causes\n- WSL2 Architecture: WSL2 runs in a lightweight VM and doesn't have direct access to Windows hardware devices\n- Missing Audio Subsystem: WSL2 doesn't include ALSA or PulseAudio by default\n## Solutions\n### Solution 1: Windows Permissions + WSL2 Packages (Recommended for WSL 2.3.26.0+)\n## Debugging Steps\nsummary: # WSL2 Microphone Access Troubleshooting Guide\n## Overview\n which relies on PortAudio for cross-platform audio I/O. WSL2 has known limitations with audio device access, particularly for microphone input.\n## The Problem\nWSL2 does not natively support audio devices. When running voice-mode in WSL2, you may encounter:\nNo audio devices detected:\nsounddevice.PortAudioError: Error querying device -1\nEmpty device list:\nsd.query_devices()  # Returns nothing\nRecording failures:\nError: Could not record audio\n## Root Causes\n- WSL2 Architecture: WSL2 runs in a lightweight VM and doesn't have direct access to Windows hardware devices\n- Missing Audio Subsystem: WSL2 doesn't include ALSA or PulseAudio by default\n- No Native Audio Drivers: WSL2 kernel doesn't include sound card drivers\n## Solutions\n### Solution 1: Windows Permissions + WSL2 Packages (Recommended for WSL 2.3.26.0+)\nThis solution has been confirmed working on recent WSL2 versions with WSLg support.\n#### Prerequisites\n- WSL version: 2.3.26.0 or higher\n- WSLg enabled (comes with recent WSL2)\n- Windows 10/11 with latest updates\n#### Steps\nInstall Required Packages in WSL2:\nsudo apt update\nsudo apt install -y libasound2-plugins pulseaudio\nStart PulseAudio (if not auto-started):\npulseaudio --start\nTest Audio Devices:\n# Test with pactl\npactl info\npactl list sources short\n# Test with Python\npython3 -c \"import sounddevice as sd; print(sd.query_devices())\"\nSet Default Audio Device (if needed):\n# List devices\npython3 -m sounddevice\n- Install the MSI package\nInstall USB/IP in WSL2:\nsudo apt install linux-tools-generic hwdata\nsudo update-alternatives --install /usr/local/bin/usbip usbip /usr/lib/linux-tools/*-generic/usbip 20\n# In Windows PowerShell (as Administrator)\nusbipd list\nusbipd bind --busid <BUSID>\nusbipd attach --wsl --busid <BUSID>\nVerify in WSL2:\nUse a network audio solution to stream audio from Windows to WSL2.\n#### Option A: PulseAudio Server on Windows\nInstall PulseAudio for Windows:\n- Download from PulseAudio Windows builds\n- Extract toC:\\pulseaudio\nConfigure PulseAudio (\nC:\\pulseaudio\\etc\\pulse\\default.pa):load-module module-native-protocol-tcp auth-ip-acl=127.0.0.1;172.16.0.0/12\nload-module module-waveout sink_name=output source_name=input\nStart PulseAudio on Windows:\nConfigure WSL2 to use Windows PulseAudio:\n# In WSL2\nexport PULSE_SERVER=tcp:$(cat /etc/resolv.conf | grep nameserver | awk '{print $2}')\n## Debugging Steps\nCheck WSL Version:\nwsl --version\nVerify Audio Subsystem:\n# Check if PulseAudio is running\nps aux | grep pulse\n# Check ALSA\naplay -l\n# Check sounddevice\npython3 -m sounddevice\nTest Basic Audio:\nimport sounddevice as sd\nimport numpy as np\n# List devices\nprint(sd.query_devices())\n# Try recording\nduration = 1  # seconds\nfs = 44100\nrecording = sd.rec(int(duration * fs), samplerate=fs, channels=1)\nsd.wait()\nprint(f\"Recorded {len(recording)} samples\")\n## Known Limitations\n## Environment Variables for Troubleshooting\ninfo: { site-name: GitHub, date: 2025-06-07T16:00:00+00:00, authority: 3 }\n---\nrerank-score: 1.7706148624420166\ntitle: @gabrielcraveiro/meeting-cli\nurl: https://www.npmjs.com/package/@gabrielcraveiro/meeting-cli?activeTab=readme#1\nsnippet: CLI tool that captures system audio + microphone, transcribes with AI, and generates structured meeting notes — all from your terminal.\n## Features\n- WASAPI audio capture — records system audio (calls, browser) + microphone simultaneously\n## Requirements\n- Windowsnode.exe in PATH (for WASAPI audio capture)\n## Installation\nmeeting setup    # installs sidecar + native audio\nmeeting config   # set API keys and vault path\n## Usage\n## Configuration\n## Architecture\nsummary: # @gabrielcraveiro/meeting-cli\n1.3.0 • Public • Published\n# meeting-cli\nCLI tool that captures system audio + microphone, transcribes with AI, and generates structured meeting notes — all from your terminal.\nBuilt for WSL2 + Windows environments with Obsidian vault integration.\n## Features\n- WASAPI audio capture — records system audio (calls, browser) + microphone simultaneously\n## Requirements\n- WSL2 (Ubuntu/Debian) with Node.js 18+\n- Windowsnode.exe in PATH (for WASAPI audio capture)\n- Deepgram API key (for transcription)\n## Installation\n### From npm\nnpm install -g @gabrielcraveiro/meeting-cli\nmeeting setup\n### From source\ngit clone https://github.com/gabrielcraveiro/meeting-cli.git\ncd meeting-cli\nbash install.sh\nThe install script handles everything: dependencies, build, global install, and initial configuration.\n### Manual setup\nnpm install\nnpm run build\nnpm install -g .\nmeeting setup    # installs sidecar + native audio\nmeeting config   # set API keys and vault path\n## Usage\n### Record a meeting\nmeeting start\nDuring recording:\n- Type anything to chat with AI about the meeting\n- /stop — stop recording and generate notes\n- /ctx <file.md> — add a vault file as context for the chat\n- /ctx <text> — add free text as context\n- /contexto — show loaded contexts\n- /help — show all commands\n- Ctrl+C — graceful stop (same as /stop)\n### Other commands\nmeeting list              # list all meeting notes\nmeeting summary <file>\n# transcribe an existing audio file\nmeeting config            # edit configuration\nmeeting setup             # install/update sidecar\n## Configuration\nConfig is stored at~/.config/meeting-cli/config.json:\n{\n\"vaultPath\": \"/mnt/c/path/to/your/obsidian/vault\",\n\"deepgramApiKey\": \"your-deepgram-api-key\",\n\"micDeviceId\": \"\",        // optional: specific mic device\n\"micGain\": 1.0,           // mic volume multiplier\n\"speakerNames\": {         // optional: map speaker IDs to names\n\"Speaker 0\": \"Alice\",\n\"Speaker 1\": \"Bob\"\n}\n## Architecture\nWSL2 (Linux)                    Windows\n│  meeting-cli │──stdin/out──▶ │  sidecar/capture  │\n│  (Node.js)   │◀─ JSON events │  (node.exe)       │\n│              │               │  WASAPI loopback  │\n│  Deepgram ◀──┤               │  + microphone     │\n- CLI runs in WSL, handles transcription, AI, and note generation\n- Sidecar runs as Windowsnode.exe, captures audio via WASAPI loopback\n- Communication via JSON events over stdin/stdout\n- Segments written as WAV files to a temp directory\n## Cost\nTypical meeting costs (30 min):\n- Total: ~$0.50/meeting\ninfo: { site-name: NPM, date: 2026-03-10T16:00:00+00:00, authority: 3 }\n---\nrerank-score: 1.625\ntitle: How to record audio with python sounddevice on WSL?\nurl: https://stackoverflow.com/feeds/question/77012897#1\nsnippet: How to record audio with python sounddevice on WSL? - Stack Overflowmost recent 30 from stackoverflow.com2026-12-10T22:41:27Zhttps://stackoverflow.com/feeds/question/77012897https://creativecommons.org/licenses/by-sa/4.0/rdfhttps://stackoverflow.com/q/770128972How to record audio with python sounddevice on WSL?...<code>sounddevice.PortAudioError:... channels,\nsummary: How to record audio with python sounddevice on WSL? - Stack Overflowmost recent 30 from stackoverflow.com2026-12-10T22:41:27Zhttps://stackoverflow.com/feeds/question/77012897https://creativecommons.org/licenses/by-sa/4.0/rdfhttps://stackoverflow.com/q/770128972How to record audio with python sounddevice on WSL?amashhttps://stackoverflow.com/users/224747152023-08-31T04:42:37Z2024-03-21T14:31:00Z <p>I am on WSL, and when trying to record audio using sounddevice, I get an error saying no device was found: <code>sounddevice.PortAudioError:... <p>I followed <a href=\"https://python-sounddevice.readthedocs.io/en/0.4.6/installation.html\" rel=\"nofollow noreferrer\">sounddevice's instructions</a> and installed libportaudio2, CFFI,... <p>I also followed <a href=\"https://files.portaudio.com/docs/v19-doxydocs/tutorial_start.html\" rel=\"nofollow noreferrer\">PortAudio's instructions</a> and compiled PortAudio.</p> <p>As my device is a USB microphone, I also followed <a href=\"https://learn.microsoft.com/en-us/windows/wsl/connect-usb\" rel=\"nofollow noreferrer\">this</a> to attach the device to WSL,... channels,... <pre><code>def record_audio_py() -> str: chunk = 1024 # Record in chunks of 1024 samples sample_format = pyaudio.paInt16 # 16 bits per sample channels = 1 fs = 44100 # Record at 44100 samples per second seconds = 5 filename = \"output.wav\" p = pyaudio.PyAudio() # Create an interface to PortAudio print('Recording') stream = p.open(format=sample_format, channels=channels, rate=fs, frames_per_buffer=chunk, input=True) frames = [] # Initialize array to store frames # Store data in chunks for 5 seconds for i in range(0, int(fs / chunk * seconds)): data = stream.read(chunk) frames.append(data) # Stop and close the stream stream.stop_stream() stream.close() # Terminate the PortAudio interface p.terminate() print('Finished recording') # Save the recorded data as a WAV file wf = wave.open(filename, 'wb') wf.setnchannels(channels) wf.setsampwidth(p.get_sample_size(sample_format)) wf.setframerate(fs) wf.writeframes(b''.join(frames)) wf.close() return filename </code></pre> <p>and to play the file:</p> <pre><code>def play_file(filename): # Set chunk size of 1024 samples per data frame chunk = 1024 # Open the sound file wf = wave.open(filename, 'rb') # Create an interface to PortAudio p = pyaudio.PyAudio() # Open a .Stream object to write the WAV file to # 'output = True' indicates that the sound will be played rather than recorded stream = p.open(format = p.get_format_from_width(wf.getsampwidth()), channels = wf.getnchannels(), rate = wf.getframerate(), output = True) # Read data in chunks data = wf.readframes(chunk) # Play the sound by writing the audio data to the stream while data != '': stream.write(data) data = wf.readframes(chunk) # Close and terminate the stream stream.close() p.terminate() </code></pre>\ninfo: { site-name: Stack Overflow, authority: 3 }\n---\nrerank-score: 1.5521742105484009\ntitle: Audio Recording Script not working on WSL2 Ubuntu\nurl: https://stackoverflow.com/feeds/question/71945812#1\nsnippet:  I get bunch of ALSA errors and it seems like WSL2 is not recognizing my microphone:</p>...One of these is through USB/IP,... <ul> <li>Windows: Make sure that under Privacy & security,... <li>wsl Ubuntu: <code>sudo apt install libasound2-plugins</code></li> </ul> <p>wls and os version: WSL version: 2.3.26.0 Kernel version:\nsummary: Audio Recording Script not working on WSL2 Ubuntu - Stack Overflowmost recent 30 from stackoverflow.com2026-11-18T14:32:04Zhttps://stackoverflow.com/feeds/question/71945812https://creativecommons.org/licenses/by-sa/4.0/rdfhttps://stackoverflow.com/q/719458122Audio Recording Script not working on WSL2 UbuntuJeff Bokerhttps://stackoverflow.com/users/129464012022-04-20T20:27:35Z2024-11-21T11:59:14Z <p>I have the following code on WSL2 with Ubuntu:</p>...wave chunk = 1024 # Record in chunks of 1024 samples sample_format = pyaudio.paInt16 # 16 bits per sample channels = 2 fs = 44100 # Record at 44100 samples per second seconds = 3 filename = \"output.wav\" p = pyaudio.PyAudio() # Create an interface to PortAudio print('Recording') stream = p.open(format=sample_format, channels=channels, rate=fs, frames_per_buffer=chunk, input=True) frames = [] # Initialize array to store frames for i in range(0, int(fs / chunk * seconds)): data = stream.read(chunk) frames.append(data) stream.stop_stream() stream.close() p.terminate() print('Finished recording') wf = wave.open(filename, 'wb') wf.setnchannels(channels) wf.setsampwidth(p.get_sample_size(sample_format)) wf.setframerate(fs) wf.writeframes(b''.join(frames)) wf.close() </code></pre> <p>However,... I get bunch of ALSA errors and it seems like WSL2 is not recognizing my microphone:</p>... <p>I am unsure if WSL2 has built in audio support as there aren't many examples of recording audio from a script. How can I fix these errors and make WSL2 record audio from my python script?... https://stackoverflow.com/questions/71945812/audio-recording-script-not-working-on-wsl2-ubuntu/71947253#719472531Answer by NotTheDr01ds for Audio Recording Script not working on WSL2 UbuntuNotTheDr01dshttps://stackoverflow.com/users/118109332022-04-20T23:34:16Z2022-04-20T23:34:16Z<p>WSL2 doesn't have direct access to most hardware devices, so it's no surprise that mic access is failing.</p>... there are <em>some</em> ways to access certain hardware devices through WSL2. One of these is through USB/IP, to share a Windows USB device through to WSL2/Linux.</p>... you will need a USB microphone installed in <em>Windows</em> and to then share that USB device via <a href=\"https://learn.microsoft.com/en-us/windows/wsl/connect-usb\" rel=\"nofollow noreferrer\">USB/IP</a>.</p> <p>You should be able to access the device through PyAudio with that in place.</p>... following worked for me after a lot of debugging in <strong>Ubuntu</strong> with <strong>sounddevice</strong> python library:</p> <ul> <li>Windows: Make sure that under Privacy & security,... permissions are set ON for <strong>Let desktop apps access your microphone</strong></li> <li>wsl Ubuntu: <code>sudo apt install libasound2-plugins</code></li> </ul> <p>wls and os version: WSL version: 2.3.26.0 Kernel version:\ninfo: { site-name: Stack Overflow, authority: 3 }\n---\nrerank-score: 1.5082958936691284\ntitle: Spracherfassung - Claude Code Docs - sudo apt-get install sox\nurl: https://code.claude.com/docs/de/voice-dictation#rebind-the-push-to-talk-key#2\nsnippet: sudo apt-get install sox.\nWSLg leitet Audio über PulseAudio statt über ein ALSA-Gerät weiter, daher muss das PulseAudio-Backend von SoX explizit installiert werden. Führen Sie sudo apt install sox libsox-fmt-pulse aus. Die Installation von sox allein zieht das ALSA-Backend mit sich, das unter WSL nicht aufnehmen kann, da es kein /dev/snd-Gerät gibt.\nsummary: sudo apt-get install sox.\nVoice mode needs a microphone, and SoX couldn't open one: SoX ist installiert, aber der Host hat kein Audioaufnahmegerät, z. B. ein Headless-Server oder ein Container. Führen Sie Claude Code auf einem Computer mit einem Mikrofon aus.\nVoice mode could not find a working audio recorder in WSL: WSLg leitet Audio über PulseAudio statt über ein ALSA-Gerät weiter, daher muss das PulseAudio-Backend von SoX explizit installiert werden. Führen Sie sudo apt install sox libsox-fmt-pulse aus. Die Installation von sox allein zieht das ALSA-Backend mit sich, das unter WSL nicht aufnehmen kann, da es kein /dev/snd-Gerät gibt.\nVoice input is failing repeatedly and has been paused: Die Spracherfassung hat drei Aufnahmefehler innerhalb von 10 Sekunden erreicht. Claude Code pausiert die Erfassung, bis 10 Sekunden seit dem ersten dieser Fehler vergangen sind. Dies bedeutet normalerweise, dass das Mikrofon oder der Audiostapel auf diesem Host keinen Audio erfassen kann, z. B. ein Server ohne Kopfhörer, eine Remote-Shell ohne Audio-Durchleitung oder eine verweigerte Mikrofonberechtigung. Bestätigen Sie ein funktionierendes Eingabegerät, beheben Sie die zugrunde liegende Ursache aus den obigen Einträgen und lösen Sie dann die Spracherfassung erneut aus. Vor v2.1.202 zählten nur Start-Fehler zur Pause.\nNo audio detected from microphone: Die Aufnahme wurde gestartet, aber es wurde Stille erfasst. Bestätigen Sie, dass das richtige Eingabegerät als Systemstandard eingestellt ist und dass sein Eingabepegel nicht stummgeschaltet oder nahe Null ist. Unter Windows öffnen Sie Einstellungen → System → Sound → Eingabe und wählen Sie Ihr Mikrofon aus. Unter macOS öffnen Sie Systemeinstellungen → Sound → Eingabe.\ninfo: { site-name: claude.com, date: 2026-12-02T16:00:00+00:00, authority: 3 }\n---"
-    whitespace: '[[124,"            "],[126,"    "],[168,"    "],[391," "],[429,"    "]]'
-"#)?;
-    let value = value.get("user 4>2").unwrap().get("content").unwrap().get(0).unwrap().get("value").unwrap().as_str().unwrap();
-
-    assert_eq!(serde_yaml_ng::to_string(&serde_json::json!({ "value": "multi\nline\ncontent" }))?, "value: |-\n  multi\n  line\n  content\n");
-    assert!(!value.contains(" \n"));
-    println!("{}", value.len()); // 31000
-    println!("{}", serde_yaml_ng::to_string(&serde_json::json!({ "value": &value[6402..6405] }))?);
-    println!("{}", serde_yaml_ng::to_string(&serde_json::json!({ "value": "arbitrary\tcontent" }))?);
-    let not = value.replace('\t', "  ");
-    println!("{}", serde_yaml_ng::to_string(&serde_json::json!({ "value": not }))?);
 
     // let mut session_count = 0;
     // let mut message_count = 0;
@@ -140,21 +179,150 @@ user 4>2:
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let command = Command::parse();
-    println!("command {:?}", command);
-    if !command.no_implicit_config_hint && std::env::var_os("HUAN_CONFIG").is_some() {
-        println!("use config path {}", command.config.display());
-    }
-    let config_original_content = fs::read_to_string(&command.config)?;
-    let config: Config = serde_yaml_ng::from_str(&config_original_content)?;
-    println!("config data directory {}", config.data_directory.display());
+fn find_thread<'a>(session: &'a Session, thread_indicator: Option<usize>) -> Result<Vec<usize>> {
 
-    match command.kind {
-        CommandKind::New => create_session(&config)?,
-        CommandKind::Step{ workspace, file_name, not_dry } => step(&config, workspace.as_deref(), &file_name, !not_dry).await?,
-        CommandKind::Migrate => migrate()?,
+    // find incomplete thread, which does not ends with assistant message without tool call
+    // if no thread indicator, all threads in the session must have exactly 1 incomplete
+    // if have thread indicator, all thread containing the message id must have exactly 1 incomplete
+    let mut incomplete_threads = Vec::new();
+    let starting_messages = if let Some(message_id) = thread_indicator {
+        let indicator = session.try_get(message_id)
+            .ok_or_else(|| anyhow::anyhow!("message id {} not found", message_id))?;
+        vec![indicator]
+    } else {
+        session.messages.iter().filter(|m| m.parent_id.is_none()).collect()
+    };
+    // already validated there is no loop in any parent message relationship
+    // any message have at most 1 parent message, the trees rooted with these messages won't overlap
+    for start_message in starting_messages {
+        // collect path for start message if it is not absolute root
+        let mut start_message_path = vec![start_message.id];
+        let mut cursor = start_message;
+        while let Some(parent_id) = cursor.parent_id {
+            start_message_path.push(cursor.id);
+            cursor = session.get(parent_id); // unwrap: validated parent_id exists
+        }
+        start_message_path.reverse();
+        // and then bfs without recursion
+        let mut stack = vec![(start_message, start_message_path)];
+        while let Some((current, path)) = stack.pop() {
+            let child_messages = session.messages.iter()
+                .filter(|m| m.parent_id == Some(current.id)).collect::<Vec<_>>();
+            if child_messages.is_empty() {
+                // conditionally push here is easier than filter later
+                if !current.is_complete_turn() { incomplete_threads.push(path); }
+            } else {
+                stack.extend(child_messages.into_iter().map(|m| (m, { let mut p = path.clone(); p.push(m.id); p })));
+            }
+        }
+    }
+    
+    let given = if thread_indicator.is_some() { " given thread indicator message id" } else { "" };
+    if incomplete_threads.is_empty() {
+        bail!("cannot determine which thread to run{} because all threads are completed", given);
+    } else if incomplete_threads.len() > 1 {
+        println!("incomplete threads:");
+        incomplete_threads.iter().for_each(|t| println!("  {}", t.iter().map(|id| id.to_string()).collect::<Vec<_>>().join("<")));
+        bail!("cannot determine which thread to run{} because multiple threads are incompleted", given);
+    }
+    // unwrap: validated length
+    Ok(incomplete_threads.pop().unwrap())
+}
+
+async fn run(session_file_path: PathBuf, thread_indicator: Option<usize>, command: RunCommand) -> Result<()> {
+    println!("run session {}", session_file_path.display());
+
+    let mut session_text = fs::read_to_string(&session_file_path)?;
+    let mut session = text_repr::from_str(&session_text)?;
+    println!("read session {}", session.name);
+
+    let mut thread = find_thread(&session, thread_indicator)?;
+    /* THE LOOP */ loop {
+        // unwrap: thread is not empty
+        // unwrap: id in thread all comes from real message object's id
+        let current_message = session.get(*thread.last().unwrap());
+        println!("run message {}", current_message);
+
+        let tool_use_blocks = if current_message.role.is_assistant() {
+            current_message.content.iter()
+                .filter_map(|b| match b { ContentBlock::ToolUse(r#use) => Some(r#use), _ => None }).collect()
+        } else if /* is user && */ let Some(parent_id) = current_message.parent_id {
+            // unwrap: validated parent id exist
+            let parent_message = session.get(parent_id);
+            parent_message.content.iter().filter_map(|b| match b {
+                ContentBlock::ToolUse(r#use) if current_message.content.iter()
+                    .any(|b| matches!(b, ContentBlock::ToolResult(result) if r#use.id == result.id)) => Some(r#use),
+                _ => None,
+            }).collect()
+        } else /* user and no parent message, that goes to llm step */ {
+            Vec::new()
+        };
+
+        let result_message = if tool_use_blocks.is_empty() { // run llm step
+            // only validate going to run message's tool names, don't reject all existing data
+            static EMPTY_TOOL_NAMES: Vec<String> = Vec::new();
+            // unwrap: thread is not empty
+            let thread_start_message = session.get(thread[0]);
+            let tool_names = thread_start_message.request_config.as_ref().map(|c| &c.tool_names).unwrap_or(&EMPTY_TOOL_NAMES);
+            let unknown_tool_names = tool_names.iter().map(|n| n.as_str())
+                .filter(|n| !tools::ALL_TOOLS.iter().any(|e| &e.name == n)).collect::<Vec<_>>();
+            if !unknown_tool_names.is_empty() {
+                bail!("message[{}]: unknown tool names {}", thread[0], unknown_tool_names.join(","));
+            }
+            
+            let Ok(api_key) = std::env::var("HUAN_API_KEY") else { bail!("missing env var HUAN_API_KEY"); };
+            llm::run(llm::RunParameters {
+                session: &session,
+                session_file_path: &session_file_path,
+                default_model_name: "deepseek-flash".to_string(),
+                base_url: command.base_url.as_deref().unwrap_or("https://api.deepseek.com/anthropic"),
+                api_key,
+                dry: !command.not_dry,
+                thread: thread.iter().map(|&id| session.get(id)).collect(),
+            }).await?
+        } else { // run tool call step
+            let api_key = std::env::var("HUAN_API_KEY").map(|v| v.to_string()).ok();
+            let mut workspace = session_file_path.parent().context("session file path don't have a parent?")?.to_owned();
+            // push session.workspace into session file parent directory, works for both
+            // explicit absolute path (project directory known but session file may move)
+            // or explicit relative path (session file is part of project directory while project directory may move)
+            if let Some(explicit_workspace) = &session.workspace { workspace.push(explicit_workspace); }
+
+            let results = futures::future::try_join_all(tool_use_blocks.into_iter().map(|block|
+                tools::dispatch(tools::DispatchParameters { workspace: &workspace, api_key: api_key.as_deref(), dry: !command.not_dry, block })
+            )).await?;
+
+            let result_message_id = session.messages.iter().map(|m| m.id).max().unwrap() + 1;
+            Message {
+                id: result_message_id,
+                parent_id: Some(current_message.id),
+                role: session::Role::User,
+                content: results.into_iter().map(ContentBlock::ToolResult).collect(),
+                request_config: None,
+                response_metadata: None,
+            }
+        };
+        println!("result message {}", result_message);
+        
+        let result_message_text = text_repr::to_string(&result_message)?;
+        write!(&mut session_text, "\n{}", result_message_text)?;
+        match fs::write(&session_file_path, &session_text) {
+            Ok(_) => println!("append session {}", session_file_path.display()),
+            Err(e) => { eprintln!("failed to write file? {}", e); println!("{}", result_message_text); }
+        }
+
+        thread.push(result_message.id);
+        session.messages.push(result_message);
+
+        print!("Continue? ");
+        std::io::stdout().flush()?; // don't forget print without newline need flush
+        let mut cli_input = String::new();
+        std::io::stdin().read_line(&mut cli_input)?;
+        if !matches!(cli_input.trim(), "Y" | "y") {
+            println!("user cancel"); break;
+        } else if session.messages.last().unwrap().is_complete_turn() { // unwrap: just pushed
+            println!("end turn"); break;
+        }
     }
     Ok(())
 }
