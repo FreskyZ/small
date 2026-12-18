@@ -1,0 +1,124 @@
+# Session Text Format
+
+Before writing the first line of source code, the design started as a database schema. LLM conversation history
+normally contains many large text chunks: they can be stored in a json string field, but the serialized format
+is hard to read; they can be stored in a database text column, but are hard to read in the grid view common in
+sql/database connection GUI; they can be stored in sql or csv backup files, but are hard to inspect manually or
+parse for non-trivial migration work. So a text format is designed for quick starting an ai agent cli, for easy
+debugging and test data preparation, and potentially as a more reliable format for export and backup. Example:
+
+```yaml
+name: session name
+
+user 1:
+  content:
+    summarize src/main.rs
+
+assistant 2>1:
+  content:
+  - kind: think
+    value: may be very long content
+  - kind: text
+    value: may be very long content
+
+user 3>2:
+  content: ...
+```
+
+In YAML, multi-line string literals need no escaping. This achieves readability and information density nearly
+equal to a common GUI ai chat application, if you don't hesitate to read raw markdown text.
+
+Using a single text file as both persistent storage and user interface brings the pros and cons you learned in
+school when comparing databases with text data files, and GUI applications with CLI applications:
+
+- zero database setup; fast full text reading; text processing utilities like file move and copy commands,
+  grep search, or even a git-tracked audit log; no database client-side setup, records can be easily read and
+  manipulated by other programs such as utility scripts
+- no GUI or real-time interprocess communication to design and implement, if browser-server and client-server
+  communication count as ipc; features like request config, message fork, tool call approval and interruption
+  are built in with plain text editing
+- on the other hand, no concurrency or transaction support for multiple processes, threads or tasks working on
+  the same session, such as parallel tool execution and subagents
+- additionally, no rich representation or interaction, such as markdown rendering, markdown formula/table/graph
+  rendering, and hierarchical session management
+
+Currently this program sticks to the single text file design, to see what can be done with this structure.
+
+If you look into the history of this project, or into the original repository if the project has been moved to
+a dedicated repository by the time of reading, you will find that the designing and developing this text format
+takes many commits in the early development stage. That is not the full view: this project has a predecessor
+with some investigation around March 2025. That is not the full view: there was more investigation not tracked
+in git, which you may say is normal for investigation work, but it becomes very interesting to find some of the
+data files are saved in vscode github copilot session storage during the development of the old project. These
+files are seen at a later step in the process of migrating different data sources into this format, which exactly
+answers a question from an early step, where some sessions from the old project describe themselves as migrated
+from an even older format, and the files in github copilot sessions are one of the older formats.
+
+## Reference
+
+The session text file is an YAML document, it contains these top level keys,
+
+- `name`: required, session name
+- `workspace`: optional, default to session file's directory, can be absolute path, or relative path based on
+  session file's directory
+- `metadata`: arbitrary metadata, this program don't read this key
+- messages, key format `ROLE ID ('>' PARENT-ID)?`, role can be system, user or assistant, id is positive number
+
+If you are not familiar with llm conversation conventions, assistant message's parent need to be a user message,
+user message's parent normally is assistant message if have value, the parent relationship forms a tree structure
+between messages, or a forest because there may be multiple root messages in a session. A sequence of messages
+descending from a root message to a specific node is called a thread, which are the messages included in an llm
+api invocation. A subsequence start from a user message without tool-result blocks end with an assistant message
+without tool-use blocks is called a turn, if a subsequence does not have such ending message, it is an incomplete
+turn.
+
+There may be system message before the first user message in a thread, some llm providers support intermediate
+system message that can appear in the middle of a thread, this does not break user-assistant or assistant-user
+parent relationship if system messages are skipped in the check.
+
+A message object is a map with these keys,
+
+- `content`: required, plain text or a sequence of content blocks, this program always generate content block
+  sequences for new assistant message, but don't forbid you to fake an assistant message that uses plain text
+  content, but why do you do that?
+- `request`: optional request config object in system or user message, affects additional properties in request
+  object sent to llm conversation api, keys include
+  - `model`: model name, currently default to deepseek-flash
+  - `think`: use true/false for thinking switch, and low/high/max for thinking effort, default to false, more
+    effort terms may be supported in future
+  - `tools`: a list of tool names, e.g. `tools: [read, write, shell]`
+  - `title`: a minor deepseek api extension to suggest a title for current conversation
+- `metadata`: arbitrary metadata, this program writes some response information to generated assistant message,
+  like actually used model, create time, token usage and stop reason, while don't read the key for all existing
+  messages
+
+Content block type is determined by the `kind` key, include
+
+- `text`: normal text for all kinds of roles of messages, this type of content block support these keys:
+  - `value`: required, text value
+  - `name`: an optional group name that will become a `<name>value</name>` block in rendered message
+- `think`: assistant message reasoning content, keys:
+  - `value`: required, reasoning content
+  - `signature`: some llm providers require this property, not required by this program
+- `file`: reference a file in user message
+  - `name`: file name TODO file reference to be redesigned
+- `tool-use`: assistant message to use a tool
+  - `id`: tool use id, generated assistant message will always have this key
+  - `name`: tool name, generated assistant message will always have this key
+  - `input`: always have, currently a json serialized json text for tool call parameters
+- `tool-result`: tool result in a user message
+  - `id`: tool use id that should appear in parent message's tool-use blocks
+  - `value`: tool execution result, can be plain text or a content block sequence, again, which currently only
+    allow `file` blocks as image results
+  - `metadata`: arbitrary tool execution meetadata, this program currently don't generate and read this key
+
+The actual request config is determined by the first message in a thread, if it does not have a request config
+object or missing some properties, default value is selected, later messages can overwrite the default values,
+currently,
+
+- `model` can be overwritten
+- not allow changing `think` switch in the middle of a turn (using thinking effort implies enable of thinking),
+- not allow changing `tools` in the middle of a thread
+- `title` is only applied to the first user message of a thread without any tools configured.
+
+The detailed keys, values and requirements are subject to change in this development stage of the program.

@@ -7,7 +7,7 @@ tracked files or else it will not work well, and now llm message history should 
 you pay for 10x or 100x cache miss price and it becomes an issue related with money
 
 by the way, generated assistant message will have trailing whitespace because models are trained with materials with
-trailing whitespace, these materials is written by human and human constantly write trailing whitespace without help
+trailing whitespace, these materials are written by human and human constantly write trailing whitespace without help
 of tools, on the other side, it is not ok for llm api providers to remove all trailing whitespaces, some of them may
 have real meaning e.g. as markdown syntax
 
