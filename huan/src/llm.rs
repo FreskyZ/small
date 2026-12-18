@@ -70,6 +70,7 @@ impl<'a> Serialize for ContentBlockSerializeHelper<'a> {
                 }
             },
             ContentBlock::File{ name } => {
+                // TODO or document
                 map.serialize_entry("type", "image")?;
                 let Some(runtime_file) = self.files.iter()
                     .find(|rf| &rf.file.name == name) else { unreachable!("file not found?") };
@@ -104,9 +105,7 @@ impl<'a> Serialize for ContentSerializeHelper<'a> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
         let mut seq = serializer.serialize_seq(Some(self.blocks.len()))?;
         for block in self.blocks {
-            if !matches!(block, ContentBlock::Text{ active: false, .. }) {
-                seq.serialize_element(&ContentBlockSerializeHelper{ block, files: self.files })?;
-            }
+            seq.serialize_element(&ContentBlockSerializeHelper{ block, files: self.files })?;
         }
         seq.end()
     }
@@ -141,14 +140,15 @@ struct RequestBody<'a> {
     // &File is &Session lifetime, &referenced_files is llm::run's lifetime,
     // but it's ok to unify them to a shorter lifetime to make type definitions simpler
     files: &'a [RuntimeFile<'a>],
-    default_model_name: &'a str,
+    model: &'a str,
+    thinking: Thinking,
+    tool_names: &'a [String],
+    title_suggestion: bool,
 }
 impl<'a> Serialize for RequestBody<'a> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
         let mut map = serializer.serialize_map(None)?;
-        // unwrap: thread is not empty
-        map.serialize_entry("model", self.thread.last().unwrap()
-            .request_config.as_ref().and_then(|c| c.model.as_deref()).unwrap_or(self.default_model_name))?;
+        map.serialize_entry("model", self.model)?;
         map.serialize_entry("messages", &self.thread.iter()
             .filter(|m| !m.role.is_system())
             .map(|m| MessageSerializeHelper{ message: *m, files: self.files }).collect::<Vec<_>>())?;
@@ -157,25 +157,18 @@ impl<'a> Serialize for RequestBody<'a> {
         }
         map.serialize_entry("stream", &true)?;
 
-        // unwrap: must find a match because validated user message's tool-result id exist in assistant
-        // message's tool-use id, while assistant message cannot have no parent, there must exist a user message
-        // in the thread that not have tool-result
-        let turn_start_message = self.thread.iter()
-            .rfind(|m| m.role.is_user() && !m.content.iter().any(|b| b.is_tool_result())).unwrap();
-
-        match turn_start_message.request_config.as_ref().and_then(|c| c.thinking).unwrap_or_default() {
+        match self.thinking {
             Thinking::Switch(true) => map.serialize_entry("thinking", &MinorSerializeHelper("type", "enabled"))?,
             Thinking::Switch(false) => map.serialize_entry("thinking", &MinorSerializeHelper("type", "disabled"))?,
             Thinking::Effort(effort) => map.serialize_entry("output_config", &MinorSerializeHelper("effort", effort))?,
         }
 
         let tools: Vec<_> = ALL_TOOLS.iter()
-            .filter(|t| self.thread[0].request_config.as_ref()
-            .map(|c| c.tool_names.iter().any(|n| n == t.name)).unwrap_or(false)).copied().collect();
+            .filter(|t| self.tool_names.iter().any(|n| n == t.name)).copied().collect();
         if !tools.is_empty() {
             map.serialize_entry("tools", &tools)?;
         }
-        if self.thread.last().unwrap().request_config.as_ref().map(|c| c.title).unwrap_or(false) {
+        if self.title_suggestion {
             map.serialize_entry("title", &MinorSerializeHelper("enabled", &true))?;
         }
         map.end()
@@ -318,7 +311,7 @@ impl<'de> DeserializeVisitor<'de> for ContentBlockDeserializeVisitor {
         match kind {
             "text" => {
                 let Some(value) = text else { return Err(DeserializeError::missing_field("text")) };
-                Ok((ContentBlock::new_text(value), warnings))
+                Ok((ContentBlock::Text{ name: None, value }, warnings))
             },
             "thinking" => {
                 let Some(value) = thinking else { return Err(DeserializeError::missing_field("thinking")) };
@@ -769,19 +762,59 @@ pub struct RunParameters<'a> {
     pub session: &'a Session,
     pub session_file_path: &'a Path,
     pub base_url: &'a str,
-    pub api_key: String,
+    pub api_key: &'a str,
     // should not mut into message.request_config to change .model, so provide a default value here
-    pub default_model_name: String,
+    pub default_model_name: &'a str,
     pub dry: bool,
     pub thread: Vec<&'a Message>,
 }
-pub async fn run(parameters: RunParameters<'_>) -> Result<Message> {
+// return Ok(Some) for normal result, Ok(None) for dry run
+pub async fn run(parameters: RunParameters<'_>) -> Result<Option<Message>> {
 
+    // only validate going to run message's tool names, don't reject all existing data
+    static EMPTY_TOOL_NAMES: Vec<String> = Vec::new();
+    // unwrap: thread is not empty
+    let thread_start_message = parameters.thread[0];
+    let tool_names = thread_start_message.request_config.as_ref().and_then(|c| c.tool_names.as_ref()).unwrap_or(&EMPTY_TOOL_NAMES);
+    let unknown_tool_names = tool_names.iter().map(|n| n.as_str())
+        .filter(|n| !crate::tools::ALL_TOOLS.iter().any(|e| &e.name == n)).collect::<Vec<_>>();
+    if !unknown_tool_names.is_empty() {
+        bail!("message[{}]: unknown tool names {}", parameters.thread[0].id, unknown_tool_names.join(","));
+    }
+
+    let mut model = parameters.default_model_name;
+    let mut thinking = Thinking::default();
+    let mut title_suggestion = false;
     // read files inside serialize impl is very bad,
     // read them here is also compatible with future change to promise.all them
+    // TODO runtime file need to be main::run lifetime not llm::run/main::run::loop lifetime
+    //      file content block should not change between steps
     let mut use_file_service = false;
     let mut runtime_files = Vec::<(&File, &'static str, Vec<u8>)>::new();
     for &message in &parameters.thread {
+        if let Some(request_config) = &message.request_config {
+            if request_config.tool_names.is_some() && message.id != parameters.thread[0].id {
+                bail!("message[{}]: cannot change tool list in the middle of a thread{}", message.id,
+                    /* TODO if api provider support that */ ", use tool-addition intermediate system message instead");
+            }
+            if let Some(modified_model) = &request_config.model {
+                model = modified_model;
+            }
+            if let Some(modified_thinking) = request_config.thinking {
+                if thinking.enabled() != modified_thinking.enabled()
+                    && (!message.role.is_user() || message.content.iter().any(|c| c.is_tool_result()))
+                {
+                    bail!("message[{}]: cannot change thinking switch in the middle of a tool call turn", message.id);
+                }
+                thinking = modified_thinking;
+            }
+            // unwrap: a thread must have a user message
+            let is_first_user_message = message.id == parameters.thread.iter().find(|m| m.role.is_user()).unwrap().id;
+            if is_first_user_message && tool_names.is_empty() && request_config.title {
+                title_suggestion = true;
+            }
+        }
+
         for (block_index, file_name) in message.content.iter()
             .enumerate()
             .filter_map(|(i, b)| match b { ContentBlock::File{ name } => Some((i, name)), _ => None })
@@ -833,7 +866,7 @@ pub async fn run(parameters: RunParameters<'_>) -> Result<Message> {
     let request_body = RequestBody {
         thread: &parameters.thread,
         files: &runtime_files_reference,
-        default_model_name: &parameters.default_model_name,
+        model, thinking, tool_names, title_suggestion,
     };
     // no files changed or request sent at this time, so can directly ?out
     fs::create_dir_all("/var/log/huan").context("failed to create log directory in /var/log?")?;
@@ -844,7 +877,7 @@ pub async fn run(parameters: RunParameters<'_>) -> Result<Message> {
     let path_name = path_name.to_str().ok_or_else(|| anyhow::anyhow!("failed to create request url?"))?;
     url.set_path(path_name);
 
-    if parameters.dry { bail!("this is dry run, use --not-dry to actually run"); }
+    if parameters.dry { return Ok(None); }
 
     let client = reqwest::Client::builder().build()?;
     let request = client
@@ -936,7 +969,7 @@ pub async fn run(parameters: RunParameters<'_>) -> Result<Message> {
         additional.push(("title".to_string(), serde_json::Value::String(title)));
     }
 
-    Ok(Message {
+    Ok(Some(Message {
         id: result_message_id,
         parent_id: Some(current_message_id),
         role: Role::Assistant,
@@ -953,7 +986,7 @@ pub async fn run(parameters: RunParameters<'_>) -> Result<Message> {
             usage: complete_usage,
             additional,
         }),
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -1004,12 +1037,11 @@ mod tests {
         // json parse and serialize make properties reorder TODO change to compare json
         assert_eq!(builder.data.usage.0, serde_json::json!({"input_tokens":12,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0,"service_tier":"standard"}));
         assert_eq!(builder.data.content.len(), 1);
-        let ContentBlock::Text{ value, name, active } = &builder.data.content[0] else {
+        let ContentBlock::Text{ value, name } = &builder.data.content[0] else {
             panic!("content[0] is not text");
         };
         assert!(name.is_none());
         assert_eq!(value, "Hello!");
-        assert!(active);
         assert_eq!(builder.data.stop_reason, "end_turn");
         assert_eq!(builder.data.usage.1, serde_json::json!({"input_tokens":12,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":3,"service_tier":"standard"}));
         assert!(builder.data.title.is_none());
@@ -1340,12 +1372,11 @@ data: {"type":"message_stop"}
         assert_eq!(value, "Now I have ( scalars, all], including `l-empty(n nb- c-byte-order-mark` ( `c-print `s).\n` =ES spaces (`s).\n\nSo — on\"?actly;om-l\\nt than n).) => detectedliteral\" has-white515203.");
         // oh good, signature is same as message id
         assert_eq!(signature, "bdc3");
-        let ContentBlock::Text{ value, name, active } = &builder.data.content[1] else {
+        let ContentBlock::Text{ value, name } = &builder.data.content[1] else {
             panic!("content[1] is not text");
         };
         assert!(name.is_none());
         assert_eq!(value, "## Answerpace(nextra**).");
-        assert!(active);
         let ContentBlock::ToolUse(ToolUseContentBlock{ id, name, input }) = &builder.data.content[2] else {
             panic!("content[2] is not tool-use");
         };

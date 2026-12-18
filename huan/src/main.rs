@@ -1,4 +1,4 @@
-use std::{fmt::Write as _, io::Write as _};
+use std::io::Write as _;
 use std::fs;
 use std::path::PathBuf;
 use anyhow::{Context as _, Result, bail};
@@ -30,8 +30,6 @@ enum Command {
     Run {
         #[arg(help = "session file path", value_name = "PATH")]
         file_path: PathBuf,
-        #[arg(short, long, help = "select a thread with message id")]
-        message_id: Option<usize>,
         #[command(flatten)]
         command: RunCommand,
     },
@@ -57,14 +55,14 @@ enum Command {
 
 #[derive(clap::Args, Debug)]
 struct RunCommand {
+    #[arg(short, long, help = "select a thread with message id", value_name = "ID")]
+    message_id: Option<usize>,
+    #[arg(long, help = "fork from exact message id", requires = "message_id")]
+    fork: bool,
     #[arg(long, help = "default to dry run, stop before any web request or tool")]
     not_dry: bool,
     #[arg(long, help = "llm conversation api base url", value_name = "URL")]
     base_url: Option<String>,
-    #[arg(long, help = "overwrite base url for web search service ", value_name = "URL")]
-    web_search_service_base_url: Option<String>,
-    #[arg(long, help = "overwrite base url for web fetch service", value_name = "URL")]
-    web_fetch_service_base_url: Option<String>,
 }
 #[derive(clap::Subcommand, Debug)]
 enum FileServiceCommand {
@@ -113,7 +111,7 @@ async fn main() -> Result<()> {
     let command = CommandParser::parse();
     match command.command {
         Command::New{ file_path } => handle_new_session_file(file_path)?,
-        Command::Run{ file_path, message_id, command } => run(file_path, message_id, command).await?,
+        Command::Run{ file_path, command } => run(file_path, command).await?,
         Command::FileService{ command } => handle_file_service_command(command),
         Command::WebSearch { command } => handle_web_search_command(command),
         Command::WebFetch { url } => handle_web_fetch_command(url),
@@ -179,9 +177,38 @@ fn migrate() -> Result<()> {
     Ok(())
 }
 
-fn find_thread<'a>(session: &'a Session, thread_indicator: Option<usize>) -> Result<Vec<usize>> {
+fn find_thread<'a>(session: &'a Session, thread_indicator: Option<usize>, fork: bool) -> Result<Vec<usize>> {
 
-    // find incomplete thread, which does not ends with assistant message without tool call
+    // if fork, find the exact thread that ends at thread indicator
+    if fork {
+        let Some(thread_indicator) = thread_indicator else {
+            bail!("explicit message id is required to fork");
+        };
+        let Some(thread_indicator) = session.try_get(thread_indicator) else {
+            bail!("invalid thread indicator message id");
+        };
+        // must be user or incomplete assistant message
+        // condition is not (user or incompelte assistant message)
+        // = !(user || (assistant && has tool use))
+        // = !user && (!assistant || !has tool use)
+        // = (!user && !assistant) || (!user && !has tool use)
+        // = system || ((system || assistant) && !has tool use)
+        // = system || (system && !has tool use) || (assistant && !has tool use), while system always !hastooluse, and the last part is .iscompleteturn
+        // = system || .is_complete_turn
+        if thread_indicator.role.is_system() || thread_indicator.is_complete_turn() {
+            bail!("forking message id must be user message or incomplete assistant message")
+        }
+        let mut thread = vec![thread_indicator.id];
+        let mut cursor = thread_indicator;
+        while let Some(parent_id) = cursor.parent_id {
+            cursor = session.get(parent_id); // unwrap: validated parent_id exists
+            thread.push(cursor.id);
+        }
+        // don't forget to reverse
+        thread.reverse();
+        return Ok(thread);
+    }
+    // find single incomplete thread
     // if no thread indicator, all threads in the session must have exactly 1 incomplete
     // if have thread indicator, all thread containing the message id must have exactly 1 incomplete
     let mut incomplete_threads = Vec::new();
@@ -199,9 +226,10 @@ fn find_thread<'a>(session: &'a Session, thread_indicator: Option<usize>) -> Res
         let mut start_message_path = vec![start_message.id];
         let mut cursor = start_message;
         while let Some(parent_id) = cursor.parent_id {
-            start_message_path.push(cursor.id);
             cursor = session.get(parent_id); // unwrap: validated parent_id exists
+            start_message_path.push(cursor.id);
         }
+        // don't forget to reverse
         start_message_path.reverse();
         // and then bfs without recursion
         let mut stack = vec![(start_message, start_message_path)];
@@ -229,14 +257,15 @@ fn find_thread<'a>(session: &'a Session, thread_indicator: Option<usize>) -> Res
     Ok(incomplete_threads.pop().unwrap())
 }
 
-async fn run(session_file_path: PathBuf, thread_indicator: Option<usize>, command: RunCommand) -> Result<()> {
+async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
+    let session_file_path = fs::canonicalize(session_file_path)?;
     println!("run session {}", session_file_path.display());
 
     let mut session_text = fs::read_to_string(&session_file_path)?;
     let mut session = text_repr::from_str(&session_text)?;
     println!("read session {}", session.name);
 
-    let mut thread = find_thread(&session, thread_indicator)?;
+    let mut thread = find_thread(&session, command.message_id, command.fork)?;
     /* THE LOOP */ loop {
         // unwrap: thread is not empty
         // unwrap: id in thread all comes from real message object's id
@@ -250,7 +279,7 @@ async fn run(session_file_path: PathBuf, thread_indicator: Option<usize>, comman
             // unwrap: validated parent id exist
             let parent_message = session.get(parent_id);
             parent_message.content.iter().filter_map(|b| match b {
-                ContentBlock::ToolUse(r#use) if current_message.content.iter()
+                ContentBlock::ToolUse(r#use) if !current_message.content.iter()
                     .any(|b| matches!(b, ContentBlock::ToolResult(result) if r#use.id == result.id)) => Some(r#use),
                 _ => None,
             }).collect()
@@ -258,25 +287,14 @@ async fn run(session_file_path: PathBuf, thread_indicator: Option<usize>, comman
             Vec::new()
         };
 
-        let result_message = if tool_use_blocks.is_empty() { // run llm step
-            // only validate going to run message's tool names, don't reject all existing data
-            static EMPTY_TOOL_NAMES: Vec<String> = Vec::new();
-            // unwrap: thread is not empty
-            let thread_start_message = session.get(thread[0]);
-            let tool_names = thread_start_message.request_config.as_ref().map(|c| &c.tool_names).unwrap_or(&EMPTY_TOOL_NAMES);
-            let unknown_tool_names = tool_names.iter().map(|n| n.as_str())
-                .filter(|n| !tools::ALL_TOOLS.iter().any(|e| &e.name == n)).collect::<Vec<_>>();
-            if !unknown_tool_names.is_empty() {
-                bail!("message[{}]: unknown tool names {}", thread[0], unknown_tool_names.join(","));
-            }
-            
+        let result_message = if tool_use_blocks.is_empty() { // run llm step            
             let Ok(api_key) = std::env::var("HUAN_API_KEY") else { bail!("missing env var HUAN_API_KEY"); };
             llm::run(llm::RunParameters {
                 session: &session,
                 session_file_path: &session_file_path,
-                default_model_name: "deepseek-flash".to_string(),
+                default_model_name: "deepseek-flash",
                 base_url: command.base_url.as_deref().unwrap_or("https://api.deepseek.com/anthropic"),
-                api_key,
+                api_key: &api_key,
                 dry: !command.not_dry,
                 thread: thread.iter().map(|&id| session.get(id)).collect(),
             }).await?
@@ -287,42 +305,69 @@ async fn run(session_file_path: PathBuf, thread_indicator: Option<usize>, comman
             // explicit absolute path (project directory known but session file may move)
             // or explicit relative path (session file is part of project directory while project directory may move)
             if let Some(explicit_workspace) = &session.workspace { workspace.push(explicit_workspace); }
+            let workspace = fs::canonicalize(workspace)?;
+            println!("workspace: {}", workspace.display());
 
             let results = futures::future::try_join_all(tool_use_blocks.into_iter().map(|block|
                 tools::dispatch(tools::DispatchParameters { workspace: &workspace, api_key: api_key.as_deref(), dry: !command.not_dry, block })
             )).await?;
-
-            let result_message_id = session.messages.iter().map(|m| m.id).max().unwrap() + 1;
-            Message {
-                id: result_message_id,
-                parent_id: Some(current_message.id),
-                role: session::Role::User,
-                content: results.into_iter().map(ContentBlock::ToolResult).collect(),
-                request_config: None,
-                response_metadata: None,
+            if !command.not_dry {
+                None
+            } else {
+                let result_message_id = if current_message.role.is_user() {
+                    // magically assign current message id to result message for incomplete tool-result message
+                    // so that can process in memory state in later mutate stage, while results in a duplicate id
+                    // in text representation which will cause validation error if you forget to manually merge them
+                    current_message.id
+                } else {
+                    session.messages.iter().map(|m| m.id).max().unwrap() + 1
+                };
+                Some(Message {
+                    id: result_message_id,
+                    parent_id: Some(current_message.id),
+                    role: session::Role::User,
+                    content: results.into_iter().filter_map(|x| x).map(ContentBlock::ToolResult).collect(),
+                    request_config: None,
+                    response_metadata: None,
+                })
             }
+        };
+
+        let Some(result_message) = result_message else {
+            println!("this is dry run, use --not-dry to actually run");
+            return Ok(());
         };
         println!("result message {}", result_message);
         
-        let result_message_text = text_repr::to_string(&result_message)?;
-        write!(&mut session_text, "\n{}", result_message_text)?;
+        let result_message_text = result_message.to_string()?;
+        session_text.push('\n');
+        session_text.push_str(&result_message_text);
         match fs::write(&session_file_path, &session_text) {
             Ok(_) => println!("append session {}", session_file_path.display()),
-            Err(e) => { eprintln!("failed to write file? {}", e); println!("{}", result_message_text); }
+            // write failure should abort
+            Err(e) => { println!("result message\n{}", result_message_text); bail!("failed to write file? {}", e); }
         }
 
-        thread.push(result_message.id);
-        session.messages.push(result_message);
+        if current_message.role.is_user() && result_message.role.is_user() {
+            println!("this step completes incompleted tool-result message, for now you have to manually merge them");
+            // no update to thread and modify existing message
+            let current_message_id = current_message.id;
+            let current_message = session.messages.iter_mut().find(|m| m.id == current_message_id).unwrap();
+            current_message.content.extend(result_message.content);
+        } else {
+            thread.push(result_message.id);
+            session.messages.push(result_message);
+        }
 
+        // unwrap: just pushed
+        if session.messages.last().unwrap().is_complete_turn() {
+            println!("end turn"); break;
+        }
         print!("Continue? ");
         std::io::stdout().flush()?; // don't forget print without newline need flush
         let mut cli_input = String::new();
         std::io::stdin().read_line(&mut cli_input)?;
-        if !matches!(cli_input.trim(), "Y" | "y") {
-            println!("user cancel"); break;
-        } else if session.messages.last().unwrap().is_complete_turn() { // unwrap: just pushed
-            println!("end turn"); break;
-        }
+        if !matches!(cli_input.trim(), "Y" | "y") { println!("user cancel"); break; }
     }
     Ok(())
 }
