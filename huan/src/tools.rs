@@ -164,10 +164,9 @@ pub struct ReadFileInput {
     limit: Option<usize>,
     offset: Option<usize>,
 }
-// NOTE these fs operations are async because want to invoke handlers
-// in a dispatch macro, but these operations will eventually be async after migrate to async fs
-// currently all returned Err is expected error (like file not exist or value out of range), unexpected error goes to panic
-pub async fn handle_read_file(ctx: &DispatchParameters<'_>, input: ReadFileInput) -> Result<String> {
+// TODO change fs operations to async
+// Ok(Some) for normal result, Ok(None) for dry, Err for expected error, panic for unexpected error
+pub async fn handle_read_file(ctx: &DispatchParameters<'_>, input: ReadFileInput) -> Result<Option<String>> {
 
     if input.path.is_empty() {
         bail!("path cannot be empty");
@@ -234,7 +233,7 @@ pub async fn handle_read_file(ctx: &DispatchParameters<'_>, input: ReadFileInput
     }
     front_matter.push_str("---\n");
 
-    Ok(format!("{}{}", front_matter, read_result.trim_ascii()))
+    Ok(Some(format!("{}{}", front_matter, read_result.trim_ascii())))
     // read file don't dry if you have searched for it until here
 }
 
@@ -252,7 +251,9 @@ pub struct WriteFileInput {
     path: String,
     content: String,
 }
-pub async fn handle_write_file(ctx: &DispatchParameters<'_>, input: WriteFileInput) -> Result<String> {
+// TODO change fs operations to async
+// Ok(Some) for normal result, Ok(None) for dry, Err for expected error, panic for unexpected error
+pub async fn handle_write_file(ctx: &DispatchParameters<'_>, input: WriteFileInput) -> Result<Option<String>> {
 
     if input.path.is_empty() {
         bail!("path cannot be empty");
@@ -277,8 +278,8 @@ pub async fn handle_write_file(ctx: &DispatchParameters<'_>, input: WriteFileInp
     }
 
     if ctx.dry {
-        println!("write file {}\n{}", file_path.display(), input.content);
-        bail!("this is dry run, use --not-dry to actually run");
+        println!("will write file {}\n{}", file_path.display(), input.content);
+        return Ok(None);
     }
     let mut file = fs::File::create(&file_path)?;
     file.write_all(input.content.as_bytes())
@@ -290,7 +291,7 @@ pub async fn handle_write_file(ctx: &DispatchParameters<'_>, input: WriteFileInp
         bail!("how do you achieve this?"); // by TOCTOU, create symlink after validation before write
     }
 
-    Ok(format!("Write to {} with {} bytes of content.", result_file_path.display(), input.content.len()))
+    Ok(Some(format!("Write to {} with {} bytes of content.", result_file_path.display(), input.content.len())))
 }
 
 // edit file replace content in an existing file
@@ -311,7 +312,9 @@ pub struct EditFileInput {
     old_content: String,
     new_content: String,
 }
-pub async fn handle_edit_file(ctx: &DispatchParameters<'_>, input: EditFileInput) -> Result<String> {
+// TODO change fs operations to async
+// Ok(Some) for normal result, Ok(None) for dry, Err for expected error, panic for unexpected error
+pub async fn handle_edit_file(ctx: &DispatchParameters<'_>, input: EditFileInput) -> Result<Option<String>> {
 
     if input.path.is_empty() {
         bail!("path cannot be empty");
@@ -359,14 +362,15 @@ pub async fn handle_edit_file(ctx: &DispatchParameters<'_>, input: EditFileInput
     new_content.push_str(&original_content[first_position + input.old_content.len()..]);
 
     if ctx.dry {
-        println!("edit file {}\n{}---------\nCHANGE TO\n---------\n{}",
-            file_path.display(), input.old_content, input.new_content);
-        bail!("this is dry run, use --not-dry to actually run");
+        println!("will edit file {path}\n{old}{sep}{new}",
+            sep="---------------\nOLD ^^^ vvv NEW\n---------------\n",
+            path=file_path.display(), old=input.old_content, new=input.new_content);
+        return Ok(None)
     }
     fs::write(&file_path, &new_content)
         .with_context(|| format!("failed to write file {}", file_path.display()))?;
-    Ok(format!("Edit {} replace {} bytes of content with {} bytes of content.",
-        file_path.display(), input.old_content.len(), input.new_content.len()))
+    Ok(Some(format!("Edit {} replace {} bytes of content with {} bytes of content.",
+        file_path.display(), input.old_content.len(), input.new_content.len())))
 }
 
 static DEF_RUN_SHELL: ToolDefinition = ToolDefinition {
@@ -383,21 +387,22 @@ pub struct RunShellInput {
     #[allow(dead_code)] // this is already saved in assistant message, not real dead code
     description: String,
 }
-pub async fn handle_run_command(ctx: &DispatchParameters<'_>, input: RunShellInput) -> Result<String> {
+// TODO change process operations to async and add timeout
+// Ok(Some) for normal result, Ok(None) for dry, Err for expected error, panic for unexpected error
+pub async fn handle_run_command(ctx: &DispatchParameters<'_>, input: RunShellInput) -> Result<Option<String>> {
     // agent shell can be as complex as 100 crates or 100 programs,
     // and is very different between linux and windows, but the simplest version is like this
 
     if ctx.dry {
-        println!("run command {}", input.command);
-        bail!("this is dry run, use --not-dry to actually run");
+        println!("run command {} cwd {}", input.command, ctx.workspace.display());
+        return Ok(None);
     }
 
     let mut command = std::process::Command::new("zsh");
     command.args(["-c", &input.command]);
     command.env_clear(); // is env clear ok for start a shell?
     command.current_dir(&ctx.workspace);
-    // no timeout, you need tokio::time to correctly timeout in async context
-    let output = command.output().context("failed to run command")?;
+    let output = command.output()?;
 
     let mut result = String::new();
     result.push_str("---\n");
@@ -414,7 +419,7 @@ pub async fn handle_run_command(ctx: &DispatchParameters<'_>, input: RunShellInp
     }
     // trim inplace
     result.truncate(result.trim_ascii_end().len());
-    Ok(result)
+    Ok(Some(result))
 }
 
 static DEF_WEB_SEARCH: ToolDefinition = ToolDefinition {
@@ -486,7 +491,8 @@ macro_rules! normalize_text { ($value:expr) => {
     $value.trim_ascii().lines().map(|v| v.trim_ascii_end()).collect::<Vec<_>>().join("\n").replace('\t', "  ")
 } }
 
-pub async fn handle_web_search(ctx: &DispatchParameters<'_>, input: WebSearchInput) -> Result<String> {
+// Ok(Some) for normal result, Ok(None) for dry, Err for expected error, panic for unexpected error
+pub async fn handle_web_search(ctx: &DispatchParameters<'_>, input: WebSearchInput) -> Result<Option<String>> {
 
     if input.query.trim().is_empty() {
         bail!("query cannot be empty");
@@ -511,7 +517,7 @@ pub async fn handle_web_search(ctx: &DispatchParameters<'_>, input: WebSearchInp
         println!("web search {}", input.query);
         bail!("missing api key for web search service");
     };
-    if ctx.dry { bail!("this is dry run, use --not-dry to actually run"); }
+    if ctx.dry { return Ok(None); }
 
     let url = reqwest::Url::parse("https://api.deepseek.com/v1/tools/search")?;
     // unwrap: the new() include builder().build().unwrap()
@@ -540,7 +546,7 @@ pub async fn handle_web_search(ctx: &DispatchParameters<'_>, input: WebSearchInp
     }
     // no need to be strict on result shape, return raw text if failed to parse
     let Ok(search_results) = serde_json::from_str::<WebSearchResults>(&response_body) else {
-        return Ok(format!("---\nWeb search returned results with unexpected format.\n---\n{}", response_body.trim()));
+        return Ok(Some(format!("---\nWeb search returned results with unexpected format.\n---\n{}", response_body.trim())));
     };
 
     let mut text_result = String::new();
@@ -574,7 +580,7 @@ pub async fn handle_web_search(ctx: &DispatchParameters<'_>, input: WebSearchInp
         text_result.push_str("---\n");
     }
     text_result.truncate(text_result.trim_ascii_end().len());
-    Ok(text_result)
+    Ok(Some(text_result))
 }
 
 static DEF_WEB_FETCH: ToolDefinition = ToolDefinition {
@@ -593,7 +599,8 @@ struct WebFetchResult {
     title: String,
     content: String,
 }
-pub async fn handle_web_fetch(ctx: &DispatchParameters<'_>, input: WebFetchInput) -> Result<String> {
+// Ok(Some) for normal result, Ok(None) for dry, Err for expected error, panic for unexpected error
+pub async fn handle_web_fetch(ctx: &DispatchParameters<'_>, input: WebFetchInput) -> Result<Option<String>> {
 
     if input.url.is_empty() {
         bail!("url cannot be empty");
@@ -607,7 +614,7 @@ pub async fn handle_web_fetch(ctx: &DispatchParameters<'_>, input: WebFetchInput
     };
     if ctx.dry {
         println!("web fetch {}", input.url);
-        bail!("this is dry run, use --not-dry to actually run");
+        return Ok(None);
     }
 
     let url = reqwest::Url::parse("https://api.deepseek.com/v1/tools/fetch")?;
@@ -638,7 +645,7 @@ pub async fn handle_web_fetch(ctx: &DispatchParameters<'_>, input: WebFetchInput
     }
     // no need to be strict on result shape, return raw text if failed to parse
     let Ok(fetch_result) = serde_json::from_str::<WebFetchResult>(&response_body) else {
-        return Ok(format!("---\nWeb fetch returned results with unexpected format.\n---\n{}", response_body.trim()));
+        return Ok(Some(format!("---\nWeb fetch returned results with unexpected format.\n---\n{}", response_body.trim())));
     };
     let mut text_result = String::new();
     text_result.push_str("---\n");
@@ -654,7 +661,7 @@ pub async fn handle_web_fetch(ctx: &DispatchParameters<'_>, input: WebFetchInput
     writeln!(&mut text_result, "content: {}", normalize_text!(fetch_content))?;
 
     text_result.truncate(text_result.trim_ascii_end().len());
-    Ok(text_result)
+    Ok(Some(text_result))
 }
 
 pub static ALL_TOOLS: &[&ToolDefinition] = &[
@@ -675,7 +682,7 @@ pub struct DispatchParameters<'a> {
 }
 // it's clear after migrate to use dedicated content block type in this signature
 // errors returned as contentblock is going to return to model errors returned in Err is unexpected error
-pub async fn dispatch(parameters: DispatchParameters<'_>) -> Result<ToolResultContentBlock> {
+pub async fn dispatch(parameters: DispatchParameters<'_>) -> Result<Option<ToolResultContentBlock>> {
     macro_rules! dispatch { ($($name:literal => $handle:expr,)+) => {
         match parameters.block.name.as_str() {
             $(
@@ -684,10 +691,10 @@ pub async fn dispatch(parameters: DispatchParameters<'_>) -> Result<ToolResultCo
                     // normal result is here
                     Ok(output) => output,
                     // let-else don't have e if you think that looks better
-                    Err(e) => format!("Error: {}", e),
+                    Err(e) => Some(format!("Error: {}", e)),
                 },
                 // let-else don't have e if you think that looks better
-                Err(e) => format!("Error: failed to parse input: {}", e),
+                Err(e) => Some(format!("Error: failed to parse input: {}", e)),
             },
             )+
             other => bail!("you seems forget to add {} into dispatch function", other),
@@ -701,7 +708,7 @@ pub async fn dispatch(parameters: DispatchParameters<'_>) -> Result<ToolResultCo
         "web-search" => handle_web_search,
         "web-fetch" => handle_web_fetch,
     };
-    Ok(ToolResultContentBlock{ id: parameters.block.id.clone(), value: output, metadata: Vec::new() })
+    Ok(output.map(|value| ToolResultContentBlock{ id: parameters.block.id.clone(), value, metadata: Vec::new() }))
 }
 
 #[cfg(test)]
@@ -718,19 +725,19 @@ mod tests {
         let result = handle_read_file(
             &make_workspace_context!("/tmp/huan-test"),
             ReadFileInput { path: "test.txt".to_string(), limit: None, offset: None },
-        ).await.expect("call failed");
+        ).await.expect("call failed").expect("call failed");
         assert_eq!(result, "---\nRead /tmp/huan-test/test.txt lines 1 to 5, end of file.\n---\nline 1\nline 2\nline 3\nline 4\nline 5");
 
         let result = handle_read_file(
             &make_workspace_context!("/tmp/huan-test"),
             ReadFileInput { path: "test.txt".to_string(), limit: Some(3), offset: None },
-        ).await.expect("call failed");
+        ).await.expect("call failed").expect("call failed");
         assert_eq!(result, "---\nRead /tmp/huan-test/test.txt lines 1 to 3, did not reach end of file.\n---\nline 1\nline 2\nline 3");
 
         let result = handle_read_file(
             &make_workspace_context!("/tmp/huan-test"),
             ReadFileInput { path: "test.txt".to_string(), limit: Some(1), offset: Some(4) },
-        ).await.expect("call failed");
+        ).await.expect("call failed").expect("call failed");
         // TODO this should reach
         assert_eq!(result, "---\nRead /tmp/huan-test/test.txt lines 5 to 5, did not reach end of file.\n---\nline 5");
     }
@@ -740,14 +747,14 @@ mod tests {
         let result = handle_write_file(
             &make_workspace_context!("/tmp/huan-test"),
             WriteFileInput { path: "new.txt".to_string(), content: "hello\nworld\n".to_string() },
-        ).await.expect("call failed");
+        ).await.expect("call failed").expect("call failed");
         assert_eq!(result, "Write to /tmp/huan-test/new.txt with 12 bytes of content.");
         assert_eq!(fs::read_to_string("/tmp/huan-test/new.txt").expect("read failed"), "hello\nworld\n");
 
         let result = handle_write_file(
             &make_workspace_context!("/tmp/huan-test"),
             WriteFileInput { path: "sub/other.txt".to_string(), content: "abc".to_string() },
-        ).await.expect("call failed");
+        ).await.expect("call failed").expect("call failed");
         assert_eq!(result, "Write to /tmp/huan-test/sub/other.txt with 3 bytes of content.");
         assert_eq!(fs::read_to_string("/tmp/huan-test/sub/other.txt").expect("read failed"), "abc");
 
@@ -772,7 +779,7 @@ mod tests {
         let result = handle_edit_file(
             &make_workspace_context!("/tmp/huan-test"),
             EditFileInput { path: "edit.txt".to_string(), old_content: "banana".to_string(), new_content: "durian".to_string() },
-        ).await.expect("call failed");
+        ).await.expect("call failed").expect("call failed");
         assert!(result.contains("Edit /tmp/huan-test/edit.txt"));
         assert!(result.contains("6 bytes"));
         assert!(result.contains("6 bytes"));
@@ -803,7 +810,7 @@ mod tests {
         let result = handle_run_command(
             &make_workspace_context!("/tmp/huan-test"),
             RunShellInput { command: "echo hello".to_string(), description: "test".to_string() },
-        ).await.expect("call failed");
+        ).await.expect("call failed").expect("call failed");
         assert!(result.contains("exit status: 0"));
         assert!(result.contains("stdout"));
         assert!(result.contains("hello"));
@@ -811,14 +818,14 @@ mod tests {
         let result = handle_run_command(
             &make_workspace_context!("/tmp/huan-test"),
             RunShellInput { command: "echo warn >&2".to_string(), description: "test".to_string() },
-        ).await.expect("call failed");
+        ).await.expect("call failed").expect("call failed");
         assert!(result.contains("STDERR"));
         assert!(result.contains("warn"));
 
         let err = handle_run_command(
             &make_workspace_context!("/tmp/huan-test"),
             RunShellInput { command: "false".to_string(), description: "test".to_string() },
-        ).await.expect("call failed");
+        ).await.expect("call failed").expect("call failed");
         assert!(err.contains("exit status: 1"));
     }
 }

@@ -9,6 +9,7 @@ base64 = "0.23"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
+futures = "0.3.34"
 futures-util = "0.3"
 infer = "0.22"
 reqwest = { version = "0.13", features = ["json", "stream"] }

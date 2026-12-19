@@ -28,8 +28,8 @@ pub struct ToolUseContentBlock {
     pub name: String,
     // the value types in serde_json and serde_yaml_anything are just flexible objects,
     // it's ok to serialize and deserialize between serde_json value type and yaml text,
-    // but actually currently it is serializing and deserializing between json text as
-    // yaml string to avoid occupying too many lines with minor values
+    // but the actual serializing implementation is converting between json text and this
+    // value object, to aovid occupying too many short lines and decrease information density
     pub input: serde_json::Value,
 }
 #[derive(Debug)]
@@ -41,13 +41,26 @@ pub struct ToolResultContentBlock {
 }
 
 #[derive(Debug)]
+pub struct FileUploadConfig {
+    pub purpose: String,
+    pub expire_time: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug)]
+pub enum FileContentBlock {
+    ImageFileId(String),
+    DocumentFileId(String),
+    ImageUrl(String),
+    InlineImage{ path: String, upload_config: Option<FileUploadConfig> },
+    InlineDocument{ path: String, upload_config: Option<FileUploadConfig> },
+}
+
+#[derive(Debug)]
 pub enum ContentBlock {
     Text{
         // use this to wrap text chunks in xml tag: <name>value</name>
         name: Option<String>,
         value: String,
-        // currently designed for different versions of system message, default to true
-        active: bool,
     },
     // - if you have learned that thinking content don't need to be sent in message history in
     //   following conversation rounds, it is different in tool call scenario, it is required
@@ -61,15 +74,11 @@ pub enum ContentBlock {
         value: String,
         signature: String,
     },
-    File {
-        // name from session.files
-        name: String,
-    },
+    File(FileContentBlock),
     ToolUse(ToolUseContentBlock),
     ToolResult(ToolResultContentBlock),
 }
 impl ContentBlock {
-    pub fn new_text(value: String) -> Self { Self::Text{ name: None, value, active: true } }
     pub fn is_tool_use(&self) -> bool { matches!(self, Self::ToolUse{..}) }
     pub fn is_tool_result(&self) -> bool { matches!(self, Self::ToolResult{..}) }
 }
@@ -87,6 +96,9 @@ impl Default for Thinking {
     }
 }
 impl Thinking {
+    pub fn enabled(&self) -> bool {
+        matches!(self, Self::Switch(true) | Self::Effort(_))
+    }
     fn display(&self) -> &'static str {
         match self {
             Self::Switch(true) => "true",
@@ -98,14 +110,10 @@ impl Thinking {
 
 #[derive(Debug)]
 pub struct RequestConfig {
-    // step level config, feel free to change model in the middle of a conversation
     pub model: Option<String>,
-    // turn level config, only allowed in turn starting message
     pub thinking: Option<Thinking>,
-    // thread level config, only allowed in no parent message
-    pub tool_names: Vec<String>,
-    // step level config, let llm api suggest a title by the way
-    // only allowed in no parent user message
+    // option: need to distinguish omitted key and explicit empty list
+    pub tool_names: Option<Vec<String>>,
     pub title: bool,
     // - traditional parameters, temperature, top_p, top_k, presence_penalty and frequency_penalty
     //   don't work with thinking mode, actually they are not that useful or respected in nowadays
@@ -127,7 +135,7 @@ pub struct ResponseMetadata {
     pub provider_message_id: String,
     pub stop_reason: String,
     // save json text here, currently no need to parse them precisely, actually
-    // you can use postgresql's rich json functionality to query values if need
+    // you can use postgresql's rich json functionality to query values in future if need
     pub usage: String,
     // additional information if need
     pub additional: Vec<(String, serde_json::Value)>,
@@ -135,13 +143,14 @@ pub struct ResponseMetadata {
 
 #[derive(Debug)]
 pub struct Message {
+    // TODO if not very inconvenient, change to nonzero
     pub id: usize,
     pub parent_id: Option<usize>,
     pub role: Role,
     pub content: Vec<ContentBlock>,
-    // only in user message, define request config for this turn or this thread
+    // in user or system message, additional properties in llm request
     pub request_config: Option<RequestConfig>,
-    // only in assistant message, the response metadata of the response to create this message
+    // only in assistant message, additional properties from the response to create this message
     pub response_metadata: Option<ResponseMetadata>,
 }
 impl Message {
@@ -151,40 +160,10 @@ impl Message {
 }
 
 #[derive(Debug)]
-#[allow(dead_code)] // TODO use in files api invocation
-pub struct FileServiceFile {
-    // llm provider's files api id
-    pub id: String,
-    pub purpose: Option<String>,
-    pub expire_time: Option<DateTime<Utc>>,
-}
-
-// TODO consider change to a shared local storage and session id folders
-#[derive(Debug)]
-pub struct File {
-    // use a short id as real file's name to prevent long complex or random file name appear beside session file
-    // local file is stored beside session file in name {session-id}-{file-local-id}.{ext}
-    pub id: String,
-    // local only, conversation api and files api all don't require a name
-    // message content reference file by this name, use id is not clear for read
-    pub name: String,
-    // record this if file comes from an url
-    pub url: Option<String>,
-    // file service serviced file
-    pub serviced: Option<FileServiceFile>,
-    #[allow(dead_code)]
-    pub metadata: Vec<(String, serde_json::Value)>,
-    // files api need media-type for inline image datauri or inline text content,
-    // but as file content is always validated so no need to require this property
-    // pub media_type: String,
-}
-
-#[derive(Debug)]
 pub struct Session {
     pub name: String,
     pub workspace: Option<PathBuf>,
-    pub files: Vec<File>,
-    // this is a flattened array of message tree structure, items reference parent node by id and parent id
+    // TODO change to sparse array
     pub messages: Vec<Message>,
 }
 
@@ -226,8 +205,8 @@ impl fmt::Display for ContentBlock {
                 write!(f, "   text:\n   {}", LongText(value)),
             ContentBlock::Thinking{ value, .. } =>
                 write!(f, "   think:\n   {}", LongText(value)),
-            ContentBlock::File{ name } =>
-                write!(f, "   file: {}", name),
+            ContentBlock::File(_) =>
+                write!(f, "   file: TODO display something"),
             ContentBlock::ToolUse(ToolUseContentBlock{ id, name, input }) =>
                 write!(f, "   tool-use: {}:\n   {}({})", id, name, input),
             ContentBlock::ToolResult(ToolResultContentBlock{ id, value, .. }) =>
@@ -237,7 +216,7 @@ impl fmt::Display for ContentBlock {
 }
 impl fmt::Display for Message {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "\n{} {}", self.role.display(), self.id)?;
+        write!(f, "{} {}", self.role.display(), self.id)?;
         if let Some(parent_id) = self.parent_id { write!(f, ">{}", parent_id)?; }
         write!(f, ":")?;
         for block in &self.content { write!(f, "\n{}", block)?; }
@@ -245,7 +224,7 @@ impl fmt::Display for Message {
             if let Some(model) = &request_config.model { write!(f, "\n   model: {}", model)?; }
             if request_config.title { write!(f, "\n   title: true")?; }
             if let Some(thinking) = request_config.thinking { write!(f, "\n   thinking: {}", thinking.display())?; }
-            if !request_config.tool_names.is_empty() { write!(f, "\n   tool names: [{}]", request_config.tool_names.join(","))?; }
+            if let Some(tool_names) = &request_config.tool_names { write!(f, "\n   tool names: [{}]", tool_names.join(","))?; }
         }
         Ok(())
     }

@@ -9,7 +9,7 @@ use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Unexpected};
 use serde::de::{Error as DeserializeError, Visitor as DeserializeVisitor};
 use serde::ser::{Error as SerializeError, SerializeMap as _, SerializeSeq as _};
 use crate::session::{Message, RequestConfig, ResponseMetadata, Session, ToolUseContentBlock};
-use crate::session::{Thinking, Role, ContentBlock, File, FileServiceFile, ToolResultContentBlock};
+use crate::session::{Thinking, Role, ContentBlock, FileUploadConfig, ToolResultContentBlock, FileContentBlock};
 
 // text representation, serializing and deserializing
 
@@ -69,6 +69,45 @@ impl<'de> DeserializeSeed<'de> for CowStrDeserializeSeed {
     }
 }
 
+struct FileUploadConfigDeserializeVisitor;
+
+impl<'de> DeserializeVisitor<'de> for FileUploadConfigDeserializeVisitor {
+    type Value = FileUploadConfig;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("file upload config")
+    }
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error> where A: MapAccess<'de> {
+        let mut purpose = None;
+        let mut expire_time = None;
+        while let Some(key) = map.next_key::<&str>()? {
+            match key {
+                "purpose" => {
+                    let value = map.next_value::<&str>()?;
+                    if matches!(value, "user-data" | "text-recognition" | "rich-layout-recognition") {
+                        purpose = Some(value.to_string());
+                    } else {
+                        return Err(DeserializeError::invalid_value(
+                            Unexpected::Str(value), &"user-data, text-recognition, rich-layout-recognition"));
+                    }
+                },
+                "expire-time" => expire_time = Some(map.next_value()?),
+                other => return Err(DeserializeError::unknown_field(other, &["purpose", "expire-time"])),
+            }
+        }
+        let Some(purpose) = purpose else { return Err(DeserializeError::missing_field("purpose")) };
+        if let Some(expire_time) = expire_time && expire_time > Utc::now() {
+            return Err(DeserializeError::custom("file upload config expired, for now I decide this to be an error"));
+        }
+        Ok(FileUploadConfig { purpose, expire_time })
+    }
+}
+
+impl<'de> Deserialize<'de> for FileUploadConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error> where D: Deserializer<'de> {
+        deserializer.deserialize_map(FileUploadConfigDeserializeVisitor)   
+    }
+}
+
 // to collect value from value+whitespace multiple keys, you must custom deserialize
 // include some validations here by the way to improve source location reporting compare to later validation function
 struct ContentBlockDeserializeVisitor(Role);
@@ -82,8 +121,11 @@ impl<'de> DeserializeVisitor<'de> for ContentBlockDeserializeVisitor {
         let mut kind: Option<&'static str> = None;
         let mut name = None;
         let mut value = None;
-        let mut active = None;
         let mut whitespace = None;
+        let mut file_id = None;
+        let mut file_url = None;
+        let mut file_path = None;
+        let mut upload_config = None;
         let mut signature = None;
         let mut tool_use_id = None;
         let mut tool_use_input = None;
@@ -92,31 +134,32 @@ impl<'de> DeserializeVisitor<'de> for ContentBlockDeserializeVisitor {
                 "kind" => {
                     kind = match (map.next_value::<&str>()?, self.0) {
                         ("text", _) => Some("text"),
-                        ("file", Role::User) => Some("file"),
+                        ("image", Role::User) => Some("image"),
+                        ("document", Role::User) => Some("document"),
                         ("think", Role::Assistant) => Some("think"),
                         ("tool-use", Role::Assistant) => Some("tool-use"),
                         ("tool-result", Role::User) => Some("tool-result"),
                         (other, _) => return Err(DeserializeError::unknown_variant(other, match self.0 {
                             Role::System => &["text"], // system
-                            Role::User => &["text", "file", "tool-result"],
+                            Role::User => &["text", "image", "document", "tool-result"],
                             Role::Assistant => &["text", "think", "tool-use"],
                         })),
                     };
                 },
                 other if kind.is_none() => return Err(DeserializeError::unknown_field(other, &["kind before other fields"])),
-                "name" if matches!((kind, self.0),
-                    | (Some("file" | "tool-use"), _)
-                    | (Some("text"), Role::System | Role::User) // not allow name in assistant content block kind=text
-                ) => name = Some(map.next_value()?),
+                "name" if matches!(kind, Some("text" | "tool-use")) => name = Some(map.next_value()?),
                 // this also need cowstr similar to tool use input
                 "value" if matches!(kind, Some("text" | "think" | "tool-result")) =>
                     value = Some(map.next_value_seed(CowStrDeserializeSeed)?),
-                "active" if matches!(kind, Some("text")) => active = Some(map.next_value()?),
                 // whitespace records is inline json
                 "whitespace" if matches!(kind, Some("text" | "think" | "tool-result")) =>
                     whitespace = Some(serde_json::from_str::<Vec<(usize, String)>>(map.next_value::<&str>()?)
                         .map_err(|e| DeserializeError::invalid_value(Unexpected::Str(&format!("{}", e)), &"valid json value"))?),
                 "signature" if kind == Some("think") => signature = Some(map.next_value()?),
+                "id" if matches!(kind, Some("image" | "document")) => file_id = Some(map.next_value()?),
+                "url" if kind == Some("image") => file_url = Some(map.next_value()?),
+                "path" if matches!(kind, Some("image" | "document")) => file_path = Some(map.next_value()?),
+                "upload" if matches!(kind, Some("image" | "document")) => upload_config = Some(map.next_value()?),
                 "id" if matches!(kind, Some("tool-use" | "tool-result")) => tool_use_id = Some(map.next_value()?),
                 // tool use input is inline json
                 "input" if kind == Some("tool-use") =>
@@ -136,7 +179,8 @@ impl<'de> DeserializeVisitor<'de> for ContentBlockDeserializeVisitor {
                 other => return Err(DeserializeError::unknown_field(other, match kind {
                     None => unreachable!(),
                     Some("text") => &["name", "value", "whitespace"],
-                    Some("file") => &["name"],
+                    Some("image") => &["id", "url", "path", "upload"],
+                    Some("document") => &["id", "path", "upload"],
                     Some("think") => &["value", "signature", "whitespace"],
                     Some("tool-use") => &["id", "name", "input"],
                     Some("tool-result") => &["id", "value", "whitespace", "metadata"],
@@ -152,11 +196,41 @@ impl<'de> DeserializeVisitor<'de> for ContentBlockDeserializeVisitor {
             let Some(name) = name else { return Err(DeserializeError::missing_field("name")) };
             let Some(input) = tool_use_input else { return Err(DeserializeError::missing_field("input")) };
             return Ok(ContentBlock::ToolUse(ToolUseContentBlock{ id, name, input }));
-
         // file don't use value, process first, too
-        } else if kind == "file" {
-            let Some(name) = name else { return Err(DeserializeError::missing_field("name")) };
-            return Ok(ContentBlock::File{ name });
+        } else if kind == "image" {
+            if let Some(file_id) = file_id {
+                if file_url.is_some() || file_path.is_some() || upload_config.is_some() {
+                    return Err(DeserializeError::custom(concat!("oh to make type definition simple, ",
+                        "url, path and upload config is not preserved if file id is provided, ",
+                        "to avoid forget when this value really supports write back, an error is thrown here, ",
+                        "you can move them to comments for now")));
+                }
+                return Ok(ContentBlock::File(FileContentBlock::ImageFileId(file_id)));
+            } else if let Some(file_url) = file_url {
+                if file_path.is_some() || upload_config.is_some() {
+                    return Err(DeserializeError::custom(concat!("oh to make type definition simple, ",
+                        "path and upload config is not preserved if file url is provided, ",
+                        "to avoid forget when this value really supports write back, an error is thrown here, ",
+                        "you can move them to comments for now")));
+                }
+                return Ok(ContentBlock::File(FileContentBlock::ImageUrl(file_url)));
+            } else {
+                let Some(file_path) = file_path else { return Err(DeserializeError::missing_field("path")) };
+                return Ok(ContentBlock::File(FileContentBlock::InlineImage{ path: file_path, upload_config }));
+            }
+        } else if kind == "dpcument" {
+            if let Some(file_id) = file_id {
+                if file_url.is_some() || file_path.is_some() || upload_config.is_some() {
+                    return Err(DeserializeError::custom(concat!("oh to make type definition simple, ",
+                        "url, path and upload config is not preserved if file id is provided, ",
+                        "to avoid forget when this value really supports write back, an error is thrown here, ",
+                        "you can move them to comments for now")));
+                }
+                return Ok(ContentBlock::File(FileContentBlock::DocumentFileId(file_id)));
+            } else {
+                let Some(file_path) = file_path else { return Err(DeserializeError::missing_field("path")) };
+                return Ok(ContentBlock::File(FileContentBlock::InlineDocument{ path: file_path, upload_config }));
+            }
         }
 
         // check value before whitespace don't have trailing whitespaces
@@ -173,7 +247,7 @@ impl<'de> DeserializeVisitor<'de> for ContentBlockDeserializeVisitor {
         } else { value.to_string() };
 
         match kind {
-            "text" => Ok(ContentBlock::Text{ name, value, active: active.unwrap_or(true) }),
+            "text" => Ok(ContentBlock::Text{ name, value }),
             "think" => Ok(ContentBlock::Thinking{
                 value,
                 // signature is not important in compatible api, no need to be too strict
@@ -204,7 +278,7 @@ impl<'de> DeserializeVisitor<'de> for ContentDeserializeVisitor {
         f.write_str("message content")
     }
     fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> where E: DeserializeError {
-        Ok(vec![ContentBlock::new_text(v.to_string())])
+        Ok(vec![ContentBlock::Text{ name: None, value: v.to_string() }])
     }
     fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error> where A: SeqAccess<'de> {
         let mut results = Vec::new();
@@ -250,6 +324,19 @@ fn side_load_trailing_whitespaces(original_value: &str) -> (String, Vec<(usize, 
     (b, records)
 }
 
+struct FileUploadConfigSerializeHelper<'a>(&'a FileUploadConfig);
+
+impl<'a> Serialize for FileUploadConfigSerializeHelper<'a> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("purpose", &self.0.purpose)?;
+        if let Some(expire_time) = &self.0.expire_time {
+            map.serialize_entry("expire-time", expire_time)?;
+        }
+        map.end()
+    }
+}
+
 // to map value into value+whitespace 2 map keys, you must use a custom serialize
 struct ContentBlockSerializeHelper<'a>(&'a ContentBlock);
 
@@ -257,7 +344,7 @@ impl<'a> Serialize for ContentBlockSerializeHelper<'a> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
         let mut map = serializer.serialize_map(None)?;
         match self.0 {
-            ContentBlock::Text{ name, value, active } => {
+            ContentBlock::Text{ name, value } => {
                 map.serialize_entry("kind", "text")?;
                 if let Some(name) = name { map.serialize_entry("name", name)?; }
                 let (trimmed_value, whitespace) = side_load_trailing_whitespaces(value);
@@ -267,13 +354,34 @@ impl<'a> Serialize for ContentBlockSerializeHelper<'a> {
                     map.serialize_entry("value", &trimmed_value)?;
                     map.serialize_entry("whitespace", &serde_json::to_string(&whitespace).map_err(SerializeError::custom)?)?;
                 }
-                if !*active {
-                    map.serialize_entry("active", &false)?;
-                }
             },
-            ContentBlock::File{ name } => {
-                map.serialize_entry("kind", "file")?;
-                map.serialize_entry("name", name)?;
+            ContentBlock::File(block) => match block {
+                FileContentBlock::ImageFileId(file_id) => {
+                    map.serialize_entry("kind", "image")?;
+                    map.serialize_entry("id", file_id)?;
+                },
+                FileContentBlock::DocumentFileId(file_id) => {
+                    map.serialize_entry("kind", "document")?;
+                    map.serialize_entry("id", file_id)?;
+                },
+                FileContentBlock::ImageUrl(url) => {
+                    map.serialize_entry("kind", "image")?;
+                    map.serialize_entry("url", url)?;
+                },
+                FileContentBlock::InlineImage{ path, upload_config } => {
+                    map.serialize_entry("kind", "image")?;
+                    map.serialize_entry("path", path)?;
+                    if let Some(upload_config) = upload_config {
+                        map.serialize_entry("upload", &FileUploadConfigSerializeHelper(upload_config))?;
+                    }
+                },
+                FileContentBlock::InlineDocument{ path, upload_config } => {
+                    map.serialize_entry("kind", "document")?;
+                    map.serialize_entry("path", path)?;
+                    if let Some(upload_config) = upload_config {
+                        map.serialize_entry("upload", &FileUploadConfigSerializeHelper(upload_config))?;
+                    }
+                },
             },
             ContentBlock::Thinking{ value, signature } => {
                 map.serialize_entry("kind", "think")?;
@@ -346,7 +454,7 @@ impl<'de> Deserialize<'de> for Thinking {
     }
 }
 
-struct RequestConfigDeserializeVisitor(MessageDeserializeSeed);
+struct RequestConfigDeserializeVisitor;
 
 impl<'de> DeserializeVisitor<'de> for RequestConfigDeserializeVisitor {
     type Value = RequestConfig;
@@ -364,38 +472,28 @@ impl<'de> DeserializeVisitor<'de> for RequestConfigDeserializeVisitor {
                 "title" => title = Some(map.next_value()?),
                 "think" => thinking = Some(map.next_value()?),
                 // can vec string be here? yes
+                // can option vec string be here?
                 "tools" => tool_names = Some(map.next_value()?),
                 other => return Err(DeserializeError::unknown_field(other,
                     &["model", "title", "think", "tools"])),
             }
         }
-        // do not pretend this key not exist, that's too strict
-        if title.is_some() && (!self.0.role.is_user() || self.0.parent_id.is_some()) {
-            return Err(DeserializeError::invalid_value(Unexpected::Str("has value"),
-                &"cannot enable title suggestion for non user message or message with parent"));
-        } else if tool_names.is_some() && self.0.parent_id.is_some() {
-            return Err(DeserializeError::invalid_value(
-                Unexpected::Str("has value"), &"cannot set tool names for non thread root message"));
-        } else if thinking.is_some() && !self.0.role.is_user() {
-            return Err(DeserializeError::invalid_value(
-                Unexpected::Str("has value"), &"cannot set thinking switch for non user message"));
-        }
         Ok(RequestConfig {
             model: model.map(|m| m.to_string()),
             title: title.unwrap_or(false),
             thinking,
-            tool_names: tool_names.unwrap_or_default(),
+            tool_names,
         })
     }
 }
-struct RequestConfigDeserializeSeed(MessageDeserializeSeed);
 
-impl<'de> DeserializeSeed<'de> for RequestConfigDeserializeSeed {
-    type Value = RequestConfig;
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error> where D: Deserializer<'de> {
-        deserializer.deserialize_map(RequestConfigDeserializeVisitor(self.0))
+impl<'de> Deserialize<'de> for RequestConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error> where D: Deserializer<'de> {
+        deserializer.deserialize_map(RequestConfigDeserializeVisitor)
     }
 }
+
+// this is not used currently if you notice
 impl Serialize for RequestConfig {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
         let mut map = serializer.serialize_map(None)?;
@@ -407,7 +505,7 @@ impl Serialize for RequestConfig {
             Some(Thinking::Effort(effort)) => { map.serialize_entry("think", effort)?; },
         }
         if self.title { map.serialize_entry("title", &true)?; }
-        if !self.tool_names.is_empty() { map.serialize_entry("tools", &self.tool_names)?; }
+        if let Some(tool_names) = &self.tool_names { map.serialize_entry("tools", tool_names)?; }
         map.end()
     }
 }
@@ -449,7 +547,7 @@ impl<'de> DeserializeVisitor<'de> for MessageDeserializeVisitor {
             match key {
                 "content" => content = Some(map.next_value_seed(ContentDeserializeSeed(self.0.role))?),
                 "request" if self.0.role.is_user() || self.0.role.is_system() =>
-                    request_config = Some(map.next_value_seed(RequestConfigDeserializeSeed(self.0.clone()))?),
+                    request_config = Some(map.next_value()?),
                 // no need to deserialize additional information of completed messages
                 "metadata" => { map.next_value::<IgnoredAny>()?; }
                 other => return Err(DeserializeError::unknown_field(other, match self.0.role {
@@ -515,7 +613,13 @@ impl<'a> Serialize for MessageSerializeHelper<'a> {
         let mut map = serializer.serialize_map(Some(size))?;
         map.serialize_entry("content", &ContentSerializeHelper(&self.0.content))?;
         if let Some(request_config) = &self.0.request_config {
-            map.serialize_entry("request", request_config)?;
+            if request_config.model.is_some()
+                || request_config.thinking.is_some()
+                || request_config.tool_names.is_some()
+                || request_config.title
+            {
+                map.serialize_entry("request", request_config)?;
+            }
         }
         if let Some(response_metadata) = &self.0.response_metadata {
             map.serialize_entry("metadata", response_metadata)?;
@@ -535,86 +639,11 @@ impl Serialize for Message {
         map.end()
     }
 }
-// create a document with proper key to message body, mainly for new assistant message
-pub fn to_string(message: &Message) -> Result<String> {
-    Ok(serde_yaml_ng::to_string(message)?)
-}
-
-struct FileDeserializeVisitor;
-
-impl<'de> DeserializeVisitor<'de> for FileDeserializeVisitor {
-    type Value = File;
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("file")
-    }
-    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error> where A: MapAccess<'de> {
-        let mut id = None;
-        let mut name = None;
-        let mut url = None;
-        let mut api_id = None;
-        let mut purpose = None;
-        let mut expire_time = None;
-        while let Some(key) = map.next_key::<&str>()? {
-            match key {
-                "id" => id = Some(map.next_value()?),
-                "name" => name = Some(map.next_value()?),
-                "url" => url = Some(map.next_value::<&str>()?),
-                "files-api-id" => api_id = Some(map.next_value()?),
-                "files-api-purpose" => purpose = Some(map.next_value()?),
-                "files-api-expire-time" => expire_time = Some(map.next_value()?),
-                "metadata" => { map.next_value::<IgnoredAny>()?; },
-                other => return Err(DeserializeError::unknown_field(other,
-                    &["id", "name", "url", "files-api-id", "files-api-purpose", "files-api-expire-time"])),
-            }
-        }
-        let Some(id) = id else { return Err(DeserializeError::missing_field("id")); };
-        let Some(name) = name else { return Err(DeserializeError::missing_field("name")); };
-        if let Some(url) = &url && let Err(error) = reqwest::Url::parse(url) {
-            return Err(DeserializeError::invalid_value(Unexpected::Str(&format!("{:?}", error)), &"valid url"));
-        }
-        let serviced = if let Some(api_id) = api_id {
-            if let Some(purpose) = purpose && !matches!(purpose, "user_data" | "text_recognition" | "rich_layout_recognition") {
-                return Err(DeserializeError::invalid_value(Unexpected::Str(purpose), &"user_data, text_recognition, rich_layout_recognition"));
-            } else if let Some(expire_time) = expire_time && expire_time > Utc::now() {
-                return Err(DeserializeError::custom("file-service-id expired, for now I decide this to be an error"));
-            }
-            Some(FileServiceFile{ id: api_id, purpose: purpose.map(|p| p.to_string()), expire_time })
-        } else {
-            if purpose.is_some() { return Err(DeserializeError::custom("cannot provide files-api properties without files-api-id")); }
-            if expire_time.is_some() { return Err(DeserializeError::custom("cannot provide files-api properties without files-api-id")); }
-            None
-        };
-        Ok(File { id, name, url: url.map(|v| v.to_string()), serviced, metadata: Vec::new() })
-    }
-}
-impl<'de> Deserialize<'de> for File {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error> where D: Deserializer<'de> {
-        deserializer.deserialize_map(FileDeserializeVisitor)
-    }
-}
-
-struct FilesDeserializeVisitor;
-
-impl<'de> DeserializeVisitor<'de> for FilesDeserializeVisitor {
-    type Value = Vec<File>;
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("files")
-    }
-    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error> where A: SeqAccess<'de> {
-        let mut result = Vec::new();
-        while let Some(element) = seq.next_element()? {
-            result.push(element);
-        }
-        Ok(result)
-    }
-}
-
-struct FilesDeserializeSeed;
-
-impl<'de> DeserializeSeed<'de> for FilesDeserializeSeed {
-    type Value = Vec<File>;
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error> where D: Deserializer<'de> {
-        deserializer.deserialize_seq(FilesDeserializeVisitor)
+impl Message {
+    // create a document with a message key to this value,
+    // which is the current solution that yaml file cannot write back
+    pub fn to_string(&self) -> Result<String> {
+        Ok(serde_yaml_ng::to_string(self)?)
     }
 }
 
@@ -628,7 +657,6 @@ impl<'de> DeserializeVisitor<'de> for SessionDeserializeVisitor {
     fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error> where A: MapAccess<'de> {
         let mut name = None;
         let mut workspace = None;
-        let mut files = Vec::new();
         let mut messages = Vec::new();
         while let Some(key) = map.next_key::<&str>()? {
             match key {
@@ -636,7 +664,6 @@ impl<'de> DeserializeVisitor<'de> for SessionDeserializeVisitor {
                 "workspace" => workspace = Some(map.next_value()?),
                 // metadata key may vary, no need to precisely read them
                 "metadata" => { map.next_value::<IgnoredAny>()?; },
-                "files" => files = map.next_value_seed(FilesDeserializeSeed)?,
                 key => messages.push(map.next_value_seed(MessageDeserializeSeed::from_key(if key.starts_with("system ") {
                     Role::System
                 } else if key.starts_with("user ") {
@@ -650,7 +677,7 @@ impl<'de> DeserializeVisitor<'de> for SessionDeserializeVisitor {
         }
         let name = name.ok_or_else(|| DeserializeError::missing_field("name"))?;
         if messages.is_empty() { return Err(DeserializeError::missing_field("system, user or assistant")); }
-        Ok(Session { name, workspace: workspace.unwrap_or_default(), files, messages })
+        Ok(Session { name, workspace: workspace.unwrap_or_default(), messages })
     }
 }
 // outermost struct cannot seed
@@ -705,30 +732,6 @@ pub fn from_str(original_value: &str) -> Result<Session> {
                 }
                 next_parent_id = parent_message.parent_id;
             } else { break; } // else raised error in previous step
-        }
-
-        // 4. thinking switch only in turn starting messages, or message without tool-result
-        if let Some(request_config) = &message.request_config {
-            if request_config.thinking.is_some() && message.content.iter().any(|c| c.is_tool_result()) {
-                raise!("message[{}]: thinking switch is only allowed in turn starting messages", message.id);
-            }
-        }
-    }
-
-    // 5. file block reference file name
-    // here should not validate use of base64/url/file-id against thread length,
-    // because it's complex and may not be suitable to evaluate every thread here
-    for message in &session.messages {
-        // not allow duplicate file name in single message
-        let mut file_names = HashSet::new();
-        for (block_index, block) in message.content.iter().enumerate() {
-            if let ContentBlock::File{ name } = block {
-                if !session.files.iter().any(|f| &f.name == name) {
-                    raise!("message[{}].content[{}]: file name {} not found", message.id, block_index, name);
-                } else if !file_names.insert(name) {
-                    raise!("message[{}].content[{}]: duplicate file name {}", message.id, block_index, name);
-                }
-            }
         }
     }
 
@@ -850,12 +853,11 @@ fn test_read() {
     // assert!(session.messages[0].request_config.is_none());
     assert!(session.messages[0].response_metadata.is_none());
     assert_eq!(session.messages[0].content.len(), 1);
-    let ContentBlock::Text{ name, value, active } = &session.messages[0].content[0] else {
+    let ContentBlock::Text{ name, value } = &session.messages[0].content[0] else {
         panic!("session.message[0].content[0] is not text");
     };
     assert!(name.is_none());
     assert_eq!(value, "You are a coding agent");
-    assert!(active);
     assert_eq!(session.messages[1].id, 2);
     assert_eq!(session.messages[1].parent_id, Some(1));
     assert_matches!(session.messages[1].role, Role::User);
@@ -863,12 +865,11 @@ fn test_read() {
     // assert!(session.messages[1].request_config.is_none());
     assert!(session.messages[1].response_metadata.is_none());
     assert_eq!(session.messages[1].content.len(), 1);
-    let ContentBlock::Text{ name, value, active } = &session.messages[1].content[0] else {
+    let ContentBlock::Text{ name, value } = &session.messages[1].content[0] else {
         panic!("session.messages[1].content is not plain text");
     };
     assert!(name.is_none());
     assert_eq!(value, "summary source code file src/main.rs");
-    assert!(active);
     assert_eq!(session.messages[2].id, 3);
     assert_eq!(session.messages[2].parent_id, Some(2));
     assert_matches!(session.messages[2].role, Role::Assistant);
@@ -895,8 +896,8 @@ fn test_read() {
     assert_eq!(session.messages[3].parent_id, Some(3));
     assert_matches!(session.messages[3].role, Role::User);
     assert_eq!(session.messages[3].content.len(), 3);
-    assert_matches!(&session.messages[3].content[0], ContentBlock::Text{ value, name, active }
-        if name.as_deref() == Some("additional-manual-description") && value == "additional manual description" && *active);
+    assert_matches!(&session.messages[3].content[0], ContentBlock::Text{ value, name }
+        if name.as_deref() == Some("additional-manual-description") && value == "additional manual description");
     let ContentBlock::ToolResult(ToolResultContentBlock{ id, value, metadata }) = &session.messages[3].content[1] else {
         panic!("session.messages[3].content[1] not toolcall");
     };
@@ -917,32 +918,23 @@ fn test_read() {
         "  - kind: text",
         "    name: additional-manual-description",
         "    value: additional manual description",
-        "  - kind: file",
+        "  - kind: image",
         "    name: test.jpg",
-        "files:",
-        "- id: xxxx",
-        "  name: test.jpg",
-        "  metadata:",
-        "    media-type: image/jpeg",
     ].join("\n")).expect("deserialization failed");
 
     assert_eq!(session.name, "session name");
-    assert_eq!(session.files.len(), 1);
-    assert_eq!(session.files[0].id, "xxxx");
-    assert_eq!(session.files[0].name, "test.jpg");
-    assert!(session.files[0].url.is_none());
-    assert!(session.files[0].serviced.is_none());
     assert_eq!(session.messages.len(), 1);
     assert!(session.messages[0].role.is_user());
     assert_eq!(session.messages[0].id, 1);
     assert!(session.messages[0].parent_id.is_none());
     assert_eq!(session.messages[0].content.len(), 2);
-    assert_matches!(&session.messages[0].content[0], ContentBlock::Text{ value, name, active }
-        if name.as_deref() == Some("additional-manual-description") && value == "additional manual description" && *active);
-    let ContentBlock::File{ name } = &session.messages[0].content[1] else {
+    assert_matches!(&session.messages[0].content[0], ContentBlock::Text{ value, name }
+        if name.as_deref() == Some("additional-manual-description") && value == "additional manual description");
+    let ContentBlock::File(FileContentBlock::InlineImage{ path, upload_config }) = &session.messages[0].content[1] else {
         panic!("messages[0].content[1] is not file");
     };
-    assert_eq!(name, "test.jpg");
+    assert_eq!(path, "test.jpg");
+    assert!(upload_config.is_none());
 }
 
 #[test]
@@ -972,7 +964,6 @@ fn test_write() {
             ContentBlock::Text{
                 value: "let me read the files...".to_string(),
                 name: None,
-                active: true,
             },
             ContentBlock::ToolUse(ToolUseContentBlock{
                 id: "id1".to_string(),
@@ -1029,7 +1020,7 @@ fn test_write() {
         id: 5,
         parent_id: Some(42),
         role: Role::Assistant,
-        content: vec![ContentBlock::new_text("this file contains...\nand this file...".to_string())],
+        content: vec![ContentBlock::Text{ name: None, value: "this file contains...\nand this file...".to_string() }],
         request_config: None,
         response_metadata: None,
     }).expect("failed to serialize"), vec![

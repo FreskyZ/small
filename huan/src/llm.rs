@@ -1,12 +1,11 @@
 use std::collections::HashMap;
 use std::fs;
 use std::fmt;
-use std::io::Read as _;
 use std::path::Path;
 use anyhow::Context as _;
 use anyhow::{Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use chrono::{Timelike as _, Utc};
+use chrono::{DateTime, Timelike as _, Utc};
 use futures_util::StreamExt;
 use serde::{Serialize, Serializer, Deserialize, Deserializer};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess};
@@ -14,40 +13,47 @@ use serde::de::{Error as DeserializeError, Visitor as DeserializeVisitor};
 use serde::ser::{SerializeMap as _, SerializeSeq as _};
 use crate::sse::{EventStreamParser, ServerSentEvent};
 use crate::tools::ALL_TOOLS;
-use crate::session::{File, Role, Thinking, ToolUseContentBlock};
+use crate::session::{FileContentBlock, Role, Thinking, ToolUseContentBlock};
 use crate::session::{ContentBlock, Message, Session, ResponseMetadata, ToolResultContentBlock};
 
 // specific api provider's request type, response type and sse handling, not include sse itself
 
-// - currently always read file to validate media type
-// - also need full file content if the file is not send to file service
-// - also this structure provides full information to render a source object in request.messages[].content[].type=image/document
-// - &File belong to &session lifetime, while content is llm::run function lifetime,
-//   it's ok to unify them to a shorter lifetime to make type definition simpler
-struct RuntimeFile<'a> {
-    file: &'a File,
-    media_type: &'static str,
-    content: &'a [u8],
+pub struct FileContent {
+    pub path: String,
+    pub media_type: &'static str,
+    pub content: Vec<u8>,
 }
-impl<'a> Serialize for RuntimeFile<'a> {
+struct FileContentBlockSerializeHelper<'a> {
+    block: &'a FileContentBlock,
+    file: Option<&'a FileContent>,
+}
+// this renders the inside object of type: image or type: document
+impl<'a> Serialize for FileContentBlockSerializeHelper<'a> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
         let mut map = serializer.serialize_map(None)?;
-        if let Some(serviced) = &self.file.serviced {
-            map.serialize_entry("type", "file")?;
-            map.serialize_entry("file_id", &serviced.id)?;
-        } else if let Some(url) = &self.file.url {
-            map.serialize_entry("type", "url")?;
-            map.serialize_entry("url", url)?;
-        } else if self.media_type == "text/plain" {
-            map.serialize_entry("type", "text")?;
-            map.serialize_entry("media_type", self.media_type)?;
-            // str don't have from_utf8_lossy
-            map.serialize_entry("data", &String::from_utf8_lossy(self.content))?;
-        } else {
-            map.serialize_entry("type", "base64")?;
-            map.serialize_entry("media_type", self.media_type)?;
-            // base64.encode does not fail
-            map.serialize_entry("data", &STANDARD.encode(self.content))?;
+        match self.block {
+            FileContentBlock::ImageFileId(file_id) | FileContentBlock::DocumentFileId(file_id) => {
+                map.serialize_entry("type", "file")?;
+                map.serialize_entry("file_id", file_id)?;
+            },
+            FileContentBlock::ImageUrl(url) => {
+                map.serialize_entry("type", "url")?;
+                map.serialize_entry("url", url)?;
+            },
+            FileContentBlock::InlineImage{..} => {
+                let Some(file) = self.file else { unreachable!(); };
+                map.serialize_entry("type", "base64")?;
+                map.serialize_entry("media_type", file.media_type)?;
+                // base64.encode does not fail
+                map.serialize_entry("data", &STANDARD.encode(&file.content))?;
+            },
+            FileContentBlock::InlineDocument{..} => {
+                let Some(file) = self.file else { unreachable!(); };
+                map.serialize_entry("type", "text")?;
+                map.serialize_entry("media_type", file.media_type)?;
+                // str don't have from_utf8_lossy
+                map.serialize_entry("data", &String::from_utf8_lossy(&file.content))?;
+            },
         }
         map.end()
     }
@@ -55,7 +61,7 @@ impl<'a> Serialize for RuntimeFile<'a> {
 
 struct ContentBlockSerializeHelper<'a>{
     block: &'a ContentBlock,
-    files: &'a [RuntimeFile<'a>],
+    files: &'a [FileContent],
 }
 impl<'a> Serialize for ContentBlockSerializeHelper<'a> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
@@ -69,11 +75,25 @@ impl<'a> Serialize for ContentBlockSerializeHelper<'a> {
                     map.serialize_entry("text", value)?;
                 }
             },
-            ContentBlock::File{ name } => {
-                map.serialize_entry("type", "image")?;
-                let Some(runtime_file) = self.files.iter()
-                    .find(|rf| &rf.file.name == name) else { unreachable!("file not found?") };
-                map.serialize_entry("source", runtime_file)?;
+            ContentBlock::File(block) => match block {
+                FileContentBlock::ImageFileId(_) | FileContentBlock::ImageUrl(_) => {
+                    map.serialize_entry("type", "image")?;
+                    map.serialize_entry("source", &FileContentBlockSerializeHelper{ block, file: None })?;
+                },
+                FileContentBlock::DocumentFileId(_) => {
+                    map.serialize_entry("type", "document")?;
+                    map.serialize_entry("source", &FileContentBlockSerializeHelper{ block, file: None })?;
+                },
+                FileContentBlock::InlineImage{ path, .. } => {
+                    map.serialize_entry("type", "image")?;
+                    let file = self.files.iter().find(|f| &f.path == path);
+                    map.serialize_entry("source", &FileContentBlockSerializeHelper{ block, file })?;
+                },
+                FileContentBlock::InlineDocument{ path, .. } => {
+                    map.serialize_entry("type", "document")?;
+                    let file = self.files.iter().find(|f| &f.path == path);
+                    map.serialize_entry("source", &FileContentBlockSerializeHelper{ block, file })?;
+                },
             },
             ContentBlock::Thinking{ value, signature } => {
                 map.serialize_entry("type", "thinking")?;
@@ -98,15 +118,13 @@ impl<'a> Serialize for ContentBlockSerializeHelper<'a> {
 
 struct ContentSerializeHelper<'a>{
     blocks: &'a [ContentBlock],
-    files: &'a [RuntimeFile<'a>],
+    files: &'a [FileContent],
 }
 impl<'a> Serialize for ContentSerializeHelper<'a> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
         let mut seq = serializer.serialize_seq(Some(self.blocks.len()))?;
         for block in self.blocks {
-            if !matches!(block, ContentBlock::Text{ active: false, .. }) {
-                seq.serialize_element(&ContentBlockSerializeHelper{ block, files: self.files })?;
-            }
+            seq.serialize_element(&ContentBlockSerializeHelper{ block, files: self.files })?;
         }
         seq.end()
     }
@@ -114,7 +132,7 @@ impl<'a> Serialize for ContentSerializeHelper<'a> {
 
 struct MessageSerializeHelper<'a>{
     message: &'a Message,
-    files: &'a [RuntimeFile<'a>],
+    files: &'a [FileContent],
 }
 impl<'a> Serialize for MessageSerializeHelper<'a> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
@@ -140,15 +158,16 @@ struct RequestBody<'a> {
     thread: &'a [&'a Message],
     // &File is &Session lifetime, &referenced_files is llm::run's lifetime,
     // but it's ok to unify them to a shorter lifetime to make type definitions simpler
-    files: &'a [RuntimeFile<'a>],
-    default_model_name: &'a str,
+    files: &'a [FileContent],
+    model: &'a str,
+    thinking: Thinking,
+    tool_names: &'a [String],
+    title_suggestion: bool,
 }
 impl<'a> Serialize for RequestBody<'a> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
         let mut map = serializer.serialize_map(None)?;
-        // unwrap: thread is not empty
-        map.serialize_entry("model", self.thread.last().unwrap()
-            .request_config.as_ref().and_then(|c| c.model.as_deref()).unwrap_or(self.default_model_name))?;
+        map.serialize_entry("model", self.model)?;
         map.serialize_entry("messages", &self.thread.iter()
             .filter(|m| !m.role.is_system())
             .map(|m| MessageSerializeHelper{ message: *m, files: self.files }).collect::<Vec<_>>())?;
@@ -157,25 +176,18 @@ impl<'a> Serialize for RequestBody<'a> {
         }
         map.serialize_entry("stream", &true)?;
 
-        // unwrap: must find a match because validated user message's tool-result id exist in assistant
-        // message's tool-use id, while assistant message cannot have no parent, there must exist a user message
-        // in the thread that not have tool-result
-        let turn_start_message = self.thread.iter()
-            .rfind(|m| m.role.is_user() && !m.content.iter().any(|b| b.is_tool_result())).unwrap();
-
-        match turn_start_message.request_config.as_ref().and_then(|c| c.thinking).unwrap_or_default() {
+        match self.thinking {
             Thinking::Switch(true) => map.serialize_entry("thinking", &MinorSerializeHelper("type", "enabled"))?,
             Thinking::Switch(false) => map.serialize_entry("thinking", &MinorSerializeHelper("type", "disabled"))?,
             Thinking::Effort(effort) => map.serialize_entry("output_config", &MinorSerializeHelper("effort", effort))?,
         }
 
         let tools: Vec<_> = ALL_TOOLS.iter()
-            .filter(|t| self.thread[0].request_config.as_ref()
-            .map(|c| c.tool_names.iter().any(|n| n == t.name)).unwrap_or(false)).copied().collect();
+            .filter(|t| self.tool_names.iter().any(|n| n == t.name)).copied().collect();
         if !tools.is_empty() {
             map.serialize_entry("tools", &tools)?;
         }
-        if self.thread.last().unwrap().request_config.as_ref().map(|c| c.title).unwrap_or(false) {
+        if self.title_suggestion {
             map.serialize_entry("title", &MinorSerializeHelper("enabled", &true))?;
         }
         map.end()
@@ -318,7 +330,7 @@ impl<'de> DeserializeVisitor<'de> for ContentBlockDeserializeVisitor {
         match kind {
             "text" => {
                 let Some(value) = text else { return Err(DeserializeError::missing_field("text")) };
-                Ok((ContentBlock::new_text(value), warnings))
+                Ok((ContentBlock::Text{ name: None, value }, warnings))
             },
             "thinking" => {
                 let Some(value) = thinking else { return Err(DeserializeError::missing_field("thinking")) };
@@ -767,73 +779,65 @@ impl ResponseIntegrator {
 // TODO there is too much lifetime
 pub struct RunParameters<'a> {
     pub session: &'a Session,
-    pub session_file_path: &'a Path,
     pub base_url: &'a str,
-    pub api_key: String,
+    pub api_key: &'a str,
     // should not mut into message.request_config to change .model, so provide a default value here
-    pub default_model_name: String,
+    pub default_model_name: &'a str,
     pub dry: bool,
     pub thread: Vec<&'a Message>,
+    pub files: &'a [FileContent],
 }
-pub async fn run(parameters: RunParameters<'_>) -> Result<Message> {
+// return Ok(Some) for normal result, Ok(None) for dry run
+pub async fn send(parameters: RunParameters<'_>) -> Result<Option<Message>> {
 
-    // read files inside serialize impl is very bad,
-    // read them here is also compatible with future change to promise.all them
+    // only validate going to run message's tool names, don't reject all existing data
+    static EMPTY_TOOL_NAMES: Vec<String> = Vec::new();
+    // unwrap: thread is not empty
+    let thread_start_message = parameters.thread[0];
+    let tool_names = thread_start_message.request_config.as_ref().and_then(|c| c.tool_names.as_ref()).unwrap_or(&EMPTY_TOOL_NAMES);
+    let unknown_tool_names = tool_names.iter().map(|n| n.as_str())
+        .filter(|n| !crate::tools::ALL_TOOLS.iter().any(|e| &e.name == n)).collect::<Vec<_>>();
+    if !unknown_tool_names.is_empty() {
+        bail!("message[{}]: unknown tool names {}", parameters.thread[0].id, unknown_tool_names.join(","));
+    }
+
+    let mut model = parameters.default_model_name;
+    let mut thinking = Thinking::default();
+    let mut title_suggestion = false;
     let mut use_file_service = false;
-    let mut runtime_files = Vec::<(&File, &'static str, Vec<u8>)>::new();
     for &message in &parameters.thread {
-        for (block_index, file_name) in message.content.iter()
-            .enumerate()
-            .filter_map(|(i, b)| match b { ContentBlock::File{ name } => Some((i, name)), _ => None })
-        {
-            let Some(file) = parameters.session.files.iter().find(|f| &f.name == file_name) else {
-                bail!("message[{}].content[{}]: file name {} not found?", message.id, block_index, file_name);
-            };
-            // TODO report recommend use remote id instead of inline base64 or text for not simple threads
-            if file.serviced.is_some() { use_file_service = true; }
-
-            // no need to validate file ext, or provide a warning later, note this generates 'jpg' not '.jpg'
-            let file_ext = Path::new(&file.name).extension().and_then(|v| v.to_str()).unwrap_or("");
-            let file_name_base = parameters.session_file_path.file_stem()
-                .context("session file path don't have a stem?")?.to_str().ok_or_else(|| anyhow::anyhow!("session file name is not utf8?"))?;
-            let mut file_path = parameters.session_file_path.parent().context("session file path don't have a parent?")?.to_owned();
-            file_path.push(format!("{}-{}.{}", file_name_base, file.id, file_ext));
-
-            // if no url and remote id, need read full file
-            let content = if file.url.is_none() && file.serviced.is_none() {
-                fs::read(&file_path).with_context(|| format!("failed to read {}", file_path.display()))?
-            // if have some, need read header and length for validation
-            } else {
-                let mut file = fs::File::open(&file_path).with_context(|| format!("failed to read {}", file_path.display()))?;
-                let mut content = vec![0; 128];
-                let bytes_read = file.read(&mut content)?;
-                if bytes_read < 128 { content.truncate(bytes_read); }
-                content
-            };
-
-            let Some(inferred_type) = infer::get(&content) else {
-                bail!("message[{}].content[{}]: cannot infer file type from content? the file may be corrupted?", message.id, block_index);
-            };
-            let inferred_media_type = inferred_type.mime_type();
-            let media_type_category = inferred_type.matcher_type();
-            if media_type_category != infer::MatcherType::Text
-                && !matches!(inferred_media_type, "image/jpeg" | "image/png" | "image/gif" | "image/webp")
-            {
-                bail!("message[{}].content[{}]: unsupported media type {}", message.id, block_index, inferred_media_type);
+        if let Some(request_config) = &message.request_config {
+            if request_config.tool_names.is_some() && message.id != parameters.thread[0].id {
+                bail!("message[{}]: cannot change tool list in the middle of a thread{}", message.id,
+                    /* TODO if api provider support that */ ", use tool-addition intermediate system message instead");
             }
-            // unify text media types to text/plain because api document requires that
-            let request_media_type = if media_type_category != infer::MatcherType::Text { "text/plain" } else { inferred_media_type };
-            runtime_files.push((file, request_media_type, content));
+            if let Some(modified_model) = &request_config.model {
+                model = modified_model;
+            }
+            if let Some(modified_thinking) = request_config.thinking {
+                if thinking.enabled() != modified_thinking.enabled()
+                    && (!message.role.is_user() || message.content.iter().any(|c| c.is_tool_result()))
+                {
+                    bail!("message[{}]: cannot change thinking switch in the middle of a tool call turn", message.id);
+                }
+                thinking = modified_thinking;
+            }
+            // unwrap: a thread must have a user message
+            let is_first_user_message = message.id == parameters.thread.iter().find(|m| m.role.is_user()).unwrap().id;
+            if is_first_user_message && tool_names.is_empty() && request_config.title {
+                title_suggestion = true;
+            }
+        }
+        if message.content.iter().any(|b| matches!(b, ContentBlock::File(FileContentBlock::ImageFileId(_) | FileContentBlock::DocumentFileId(_)))) {
+            use_file_service = true;
         }
     }
-    let runtime_files_reference = runtime_files.iter()
-        .map(|(f, t, c)| RuntimeFile{ file: f, media_type: t, content: c }).collect::<Vec<_>>();
 
     let current_message_id = parameters.thread.last().unwrap().id;
     let request_body = RequestBody {
         thread: &parameters.thread,
-        files: &runtime_files_reference,
-        default_model_name: &parameters.default_model_name,
+        files: parameters.files,
+        model, thinking, tool_names, title_suggestion,
     };
     // no files changed or request sent at this time, so can directly ?out
     fs::create_dir_all("/var/log/huan").context("failed to create log directory in /var/log?")?;
@@ -844,7 +848,7 @@ pub async fn run(parameters: RunParameters<'_>) -> Result<Message> {
     let path_name = path_name.to_str().ok_or_else(|| anyhow::anyhow!("failed to create request url?"))?;
     url.set_path(path_name);
 
-    if parameters.dry { bail!("this is dry run, use --not-dry to actually run"); }
+    if parameters.dry { return Ok(None); }
 
     let client = reqwest::Client::builder().build()?;
     let request = client
@@ -936,7 +940,7 @@ pub async fn run(parameters: RunParameters<'_>) -> Result<Message> {
         additional.push(("title".to_string(), serde_json::Value::String(title)));
     }
 
-    Ok(Message {
+    Ok(Some(Message {
         id: result_message_id,
         parent_id: Some(current_message_id),
         role: Role::Assistant,
@@ -953,8 +957,55 @@ pub async fn run(parameters: RunParameters<'_>) -> Result<Message> {
             usage: complete_usage,
             additional,
         }),
-    })
+    }))
 }
+
+pub struct FileServiceParameters<'a> {
+    pub api_key: &'a str,
+    pub base_url: &'a str,
+}
+pub struct UploadFileParameters<'a> {
+    pub file_path: &'a Path,
+    pub purpose: &'a str,
+    pub expire_time: Option<DateTime<Utc>>,
+}
+pub struct FileServiceEntry {
+    pub id: String,
+    pub bytes: usize,
+    pub created_at: usize,
+    pub file_name: String,
+    pub purpose: String,
+    pub expires_at: usize,
+}
+pub async fn upload_file(
+    service_parameters: FileServiceParameters<'_>,
+    command_parameters: UploadFileParameters<'_>,
+) -> Result<FileServiceEntry> {
+    unimplemented!()
+}
+pub struct ListFileParameters<'a> {
+    // after specific file id
+    pub after: Option<String>,
+    pub limit: Option<usize>,
+    // asc (default) or desc
+    pub order: &'static str,
+    pub purpose: &'a str,
+}
+pub async fn list_files(
+    service_parameters: FileServiceParameters<'_>,
+    command_parameters: ListFileParameters<'_>,
+) -> Result<Vec<FileServiceEntry>> {
+    unimplemented!()
+}
+
+pub async fn get_file(service_parameters: FileServiceParameters<'_>, file_id: &'_ str) -> Result<FileServiceEntry> {
+    unimplemented!()
+}
+
+pub async fn delete_file(service_parameters: FileServiceParameters<'_>, file_id: &'_ str) -> Result<bool> {
+    unimplemented!()
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -1004,12 +1055,11 @@ mod tests {
         // json parse and serialize make properties reorder TODO change to compare json
         assert_eq!(builder.data.usage.0, serde_json::json!({"input_tokens":12,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0,"service_tier":"standard"}));
         assert_eq!(builder.data.content.len(), 1);
-        let ContentBlock::Text{ value, name, active } = &builder.data.content[0] else {
+        let ContentBlock::Text{ value, name } = &builder.data.content[0] else {
             panic!("content[0] is not text");
         };
         assert!(name.is_none());
         assert_eq!(value, "Hello!");
-        assert!(active);
         assert_eq!(builder.data.stop_reason, "end_turn");
         assert_eq!(builder.data.usage.1, serde_json::json!({"input_tokens":12,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":3,"service_tier":"standard"}));
         assert!(builder.data.title.is_none());
@@ -1340,12 +1390,11 @@ data: {"type":"message_stop"}
         assert_eq!(value, "Now I have ( scalars, all], including `l-empty(n nb- c-byte-order-mark` ( `c-print `s).\n` =ES spaces (`s).\n\nSo — on\"?actly;om-l\\nt than n).) => detectedliteral\" has-white515203.");
         // oh good, signature is same as message id
         assert_eq!(signature, "bdc3");
-        let ContentBlock::Text{ value, name, active } = &builder.data.content[1] else {
+        let ContentBlock::Text{ value, name } = &builder.data.content[1] else {
             panic!("content[1] is not text");
         };
         assert!(name.is_none());
         assert_eq!(value, "## Answerpace(nextra**).");
-        assert!(active);
         let ContentBlock::ToolUse(ToolUseContentBlock{ id, name, input }) = &builder.data.content[2] else {
             panic!("content[2] is not tool-use");
         };

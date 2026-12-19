@@ -100,8 +100,18 @@ Content block type is determined by the `kind` key, include
 - `think`: assistant message reasoning content, keys:
   - `value`: required, reasoning content
   - `signature`: some llm providers require this property, not required by this program
-- `file`: reference a file in user message
-  - `name`: file name TODO file reference to be redesigned
+- `image` or `document`: reference a file in user message
+  - `id`: id from llm provider files api
+  - `url`: image url if the image comes from an url
+  - `path`: file system path, can be absolute path or relative path based on workspace path,
+    comparing to file system tools, this does not restrict access to outside of workspace, because this path
+    is purely edited or provided by user
+  - `upload`: optional, parameters to upload the file to llm provider files api, currently this is an object
+    - `purpose`: required, can be user-data, text-recognition, rich-layout-recognition
+    - `expire-time`: optional, expire time
+  - if id present, file is sent as file-id, and url, path and upload parameters are not used,
+    else if url is present, image file is sent as url, and path and upload parameters are not used
+    else file is read from file system path and may be upload to llm provider files api
 - `tool-use`: assistant message to use a tool
   - `id`: tool use id, generated assistant message will always have this key
   - `name`: tool name, generated assistant message will always have this key
