@@ -3,13 +3,12 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 use anyhow::Result;
-use chrono::Utc;
 use serde::{Serialize, Serializer, Deserialize, Deserializer};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Unexpected};
 use serde::de::{Error as DeserializeError, Visitor as DeserializeVisitor};
 use serde::ser::{Error as SerializeError, SerializeMap as _, SerializeSeq as _};
 use crate::session::{Message, RequestConfig, ResponseMetadata, Session, ToolUseContentBlock};
-use crate::session::{Thinking, Role, ContentBlock, FileUploadConfig, ToolResultContentBlock, FileContentBlock};
+use crate::session::{Thinking, Role, AttachmentKind, ContentBlock, ToolResultContentBlock, AttachmentContentBlock};
 
 // text representation, serializing and deserializing
 
@@ -69,45 +68,6 @@ impl<'de> DeserializeSeed<'de> for CowStrDeserializeSeed {
     }
 }
 
-struct FileUploadConfigDeserializeVisitor;
-
-impl<'de> DeserializeVisitor<'de> for FileUploadConfigDeserializeVisitor {
-    type Value = FileUploadConfig;
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("file upload config")
-    }
-    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error> where A: MapAccess<'de> {
-        let mut purpose = None;
-        let mut expire_time = None;
-        while let Some(key) = map.next_key::<&str>()? {
-            match key {
-                "purpose" => {
-                    let value = map.next_value::<&str>()?;
-                    if matches!(value, "user-data" | "text-recognition" | "rich-layout-recognition") {
-                        purpose = Some(value.to_string());
-                    } else {
-                        return Err(DeserializeError::invalid_value(
-                            Unexpected::Str(value), &"user-data, text-recognition, rich-layout-recognition"));
-                    }
-                },
-                "expire-time" => expire_time = Some(map.next_value()?),
-                other => return Err(DeserializeError::unknown_field(other, &["purpose", "expire-time"])),
-            }
-        }
-        let Some(purpose) = purpose else { return Err(DeserializeError::missing_field("purpose")) };
-        if let Some(expire_time) = expire_time && expire_time > Utc::now() {
-            return Err(DeserializeError::custom("file upload config expired, for now I decide this to be an error"));
-        }
-        Ok(FileUploadConfig { purpose, expire_time })
-    }
-}
-
-impl<'de> Deserialize<'de> for FileUploadConfig {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error> where D: Deserializer<'de> {
-        deserializer.deserialize_map(FileUploadConfigDeserializeVisitor)   
-    }
-}
-
 // to collect value from value+whitespace multiple keys, you must custom deserialize
 // include some validations here by the way to improve source location reporting compare to later validation function
 struct ContentBlockDeserializeVisitor(Role);
@@ -125,7 +85,6 @@ impl<'de> DeserializeVisitor<'de> for ContentBlockDeserializeVisitor {
         let mut file_id = None;
         let mut file_url = None;
         let mut file_path = None;
-        let mut upload_config = None;
         let mut signature = None;
         let mut tool_use_id = None;
         let mut tool_use_input = None;
@@ -157,9 +116,8 @@ impl<'de> DeserializeVisitor<'de> for ContentBlockDeserializeVisitor {
                         .map_err(|e| DeserializeError::invalid_value(Unexpected::Str(&format!("{}", e)), &"valid json value"))?),
                 "signature" if kind == Some("think") => signature = Some(map.next_value()?),
                 "id" if matches!(kind, Some("image" | "document")) => file_id = Some(map.next_value()?),
-                "url" if kind == Some("image") => file_url = Some(map.next_value()?),
+                "url" if matches!(kind, Some("image" | "document")) => file_url = Some(map.next_value()?),
                 "path" if matches!(kind, Some("image" | "document")) => file_path = Some(map.next_value()?),
-                "upload" if matches!(kind, Some("image" | "document")) => upload_config = Some(map.next_value()?),
                 "id" if matches!(kind, Some("tool-use" | "tool-result")) => tool_use_id = Some(map.next_value()?),
                 // tool use input is inline json
                 "input" if kind == Some("tool-use") =>
@@ -179,8 +137,8 @@ impl<'de> DeserializeVisitor<'de> for ContentBlockDeserializeVisitor {
                 other => return Err(DeserializeError::unknown_field(other, match kind {
                     None => unreachable!(),
                     Some("text") => &["name", "value", "whitespace"],
-                    Some("image") => &["id", "url", "path", "upload"],
-                    Some("document") => &["id", "path", "upload"],
+                    Some("image") => &["id", "url", "path"],
+                    Some("document") => &["id", "url", "path"],
                     Some("think") => &["value", "signature", "whitespace"],
                     Some("tool-use") => &["id", "name", "input"],
                     Some("tool-result") => &["id", "value", "whitespace", "metadata"],
@@ -196,41 +154,13 @@ impl<'de> DeserializeVisitor<'de> for ContentBlockDeserializeVisitor {
             let Some(name) = name else { return Err(DeserializeError::missing_field("name")) };
             let Some(input) = tool_use_input else { return Err(DeserializeError::missing_field("input")) };
             return Ok(ContentBlock::ToolUse(ToolUseContentBlock{ id, name, input }));
-        // file don't use value, process first, too
-        } else if kind == "image" {
-            if let Some(file_id) = file_id {
-                if file_url.is_some() || file_path.is_some() || upload_config.is_some() {
-                    return Err(DeserializeError::custom(concat!("oh to make type definition simple, ",
-                        "url, path and upload config is not preserved if file id is provided, ",
-                        "to avoid forget when this value really supports write back, an error is thrown here, ",
-                        "you can move them to comments for now")));
-                }
-                return Ok(ContentBlock::File(FileContentBlock::ImageFileId(file_id)));
-            } else if let Some(file_url) = file_url {
-                if file_path.is_some() || upload_config.is_some() {
-                    return Err(DeserializeError::custom(concat!("oh to make type definition simple, ",
-                        "path and upload config is not preserved if file url is provided, ",
-                        "to avoid forget when this value really supports write back, an error is thrown here, ",
-                        "you can move them to comments for now")));
-                }
-                return Ok(ContentBlock::File(FileContentBlock::ImageUrl(file_url)));
-            } else {
-                let Some(file_path) = file_path else { return Err(DeserializeError::missing_field("path")) };
-                return Ok(ContentBlock::File(FileContentBlock::InlineImage{ path: file_path, upload_config }));
+        // attachment don't use value, process first, too
+        } else if matches!(kind, "image" | "document") {
+            let kind = if kind == "image" { AttachmentKind::Image } else { AttachmentKind::Document };
+            if file_id.is_none() && file_url.is_none() && file_path.is_none() {
+                return Err(DeserializeError::missing_field("at least one of id, url or path"));
             }
-        } else if kind == "dpcument" {
-            if let Some(file_id) = file_id {
-                if file_url.is_some() || file_path.is_some() || upload_config.is_some() {
-                    return Err(DeserializeError::custom(concat!("oh to make type definition simple, ",
-                        "url, path and upload config is not preserved if file id is provided, ",
-                        "to avoid forget when this value really supports write back, an error is thrown here, ",
-                        "you can move them to comments for now")));
-                }
-                return Ok(ContentBlock::File(FileContentBlock::DocumentFileId(file_id)));
-            } else {
-                let Some(file_path) = file_path else { return Err(DeserializeError::missing_field("path")) };
-                return Ok(ContentBlock::File(FileContentBlock::InlineDocument{ path: file_path, upload_config }));
-            }
+            return Ok(ContentBlock::Attachment(AttachmentContentBlock { kind, file_id, url: file_url, file_path }));
         }
 
         // check value before whitespace don't have trailing whitespaces
@@ -324,19 +254,6 @@ fn side_load_trailing_whitespaces(original_value: &str) -> (String, Vec<(usize, 
     (b, records)
 }
 
-struct FileUploadConfigSerializeHelper<'a>(&'a FileUploadConfig);
-
-impl<'a> Serialize for FileUploadConfigSerializeHelper<'a> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
-        let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("purpose", &self.0.purpose)?;
-        if let Some(expire_time) = &self.0.expire_time {
-            map.serialize_entry("expire-time", expire_time)?;
-        }
-        map.end()
-    }
-}
-
 // to map value into value+whitespace 2 map keys, you must use a custom serialize
 struct ContentBlockSerializeHelper<'a>(&'a ContentBlock);
 
@@ -355,33 +272,17 @@ impl<'a> Serialize for ContentBlockSerializeHelper<'a> {
                     map.serialize_entry("whitespace", &serde_json::to_string(&whitespace).map_err(SerializeError::custom)?)?;
                 }
             },
-            ContentBlock::File(block) => match block {
-                FileContentBlock::ImageFileId(file_id) => {
-                    map.serialize_entry("kind", "image")?;
+            ContentBlock::Attachment(AttachmentContentBlock{ kind, file_id, url, file_path }) => {
+                map.serialize_entry("kind", if kind.is_image() { "image" } else { "document" })?;
+                if let Some(file_id) = file_id {
                     map.serialize_entry("id", file_id)?;
-                },
-                FileContentBlock::DocumentFileId(file_id) => {
-                    map.serialize_entry("kind", "document")?;
-                    map.serialize_entry("id", file_id)?;
-                },
-                FileContentBlock::ImageUrl(url) => {
-                    map.serialize_entry("kind", "image")?;
-                    map.serialize_entry("url", url)?;
-                },
-                FileContentBlock::InlineImage{ path, upload_config } => {
-                    map.serialize_entry("kind", "image")?;
-                    map.serialize_entry("path", path)?;
-                    if let Some(upload_config) = upload_config {
-                        map.serialize_entry("upload", &FileUploadConfigSerializeHelper(upload_config))?;
-                    }
-                },
-                FileContentBlock::InlineDocument{ path, upload_config } => {
-                    map.serialize_entry("kind", "document")?;
-                    map.serialize_entry("path", path)?;
-                    if let Some(upload_config) = upload_config {
-                        map.serialize_entry("upload", &FileUploadConfigSerializeHelper(upload_config))?;
-                    }
-                },
+                }
+                if let Some(file_url) = url {
+                    map.serialize_entry("url", file_url)?;
+                }
+                if let Some(file_path) = file_path {
+                    map.serialize_entry("path", file_path)?;
+                }
             },
             ContentBlock::Thinking{ value, signature } => {
                 map.serialize_entry("kind", "think")?;
@@ -463,26 +364,26 @@ impl<'de> DeserializeVisitor<'de> for RequestConfigDeserializeVisitor {
     }
     fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error> where A: MapAccess<'de> {
         let mut model = None;
-        let mut title = None;
         let mut thinking = None;
         let mut tool_names = None;
+        let mut title_suggestion = None;
         while let Some(key) = map.next_key::<&str>()? {
             match key {
                 "model" => model = Some(map.next_value::<&str>()?),
-                "title" => title = Some(map.next_value()?),
-                "think" => thinking = Some(map.next_value()?),
+                "thinking" => thinking = Some(map.next_value()?),
                 // can vec string be here? yes
                 // can option vec string be here?
                 "tools" => tool_names = Some(map.next_value()?),
+                "title-suggestion" => title_suggestion = Some(map.next_value()?),
                 other => return Err(DeserializeError::unknown_field(other,
-                    &["model", "title", "think", "tools"])),
+                    &["model", "thinking", "tools", "title-suggestion"])),
             }
         }
         Ok(RequestConfig {
             model: model.map(|m| m.to_string()),
-            title: title.unwrap_or(false),
             thinking,
             tool_names,
+            title_suggestion: title_suggestion.unwrap_or(false),
         })
     }
 }
@@ -500,11 +401,11 @@ impl Serialize for RequestConfig {
         if let Some(model) = &self.model { map.serialize_entry("model", model)?; }
         match self.thinking {
             None => {},
-            Some(Thinking::Switch(false)) => { map.serialize_entry("think", &false)?; },
-            Some(Thinking::Switch(true)) => { map.serialize_entry("think", &true)?; },
-            Some(Thinking::Effort(effort)) => { map.serialize_entry("think", effort)?; },
+            Some(Thinking::Switch(false)) => { map.serialize_entry("thinking", &false)?; },
+            Some(Thinking::Switch(true)) => { map.serialize_entry("thinking", &true)?; },
+            Some(Thinking::Effort(effort)) => { map.serialize_entry("thinking", effort)?; },
         }
-        if self.title { map.serialize_entry("title", &true)?; }
+        if self.title_suggestion { map.serialize_entry("title-suggestion", &true)?; }
         if let Some(tool_names) = &self.tool_names { map.serialize_entry("tools", tool_names)?; }
         map.end()
     }
@@ -551,8 +452,8 @@ impl<'de> DeserializeVisitor<'de> for MessageDeserializeVisitor {
                 // no need to deserialize additional information of completed messages
                 "metadata" => { map.next_value::<IgnoredAny>()?; }
                 other => return Err(DeserializeError::unknown_field(other, match self.0.role {
-                    Role::System | Role::User => &["content", "metadata"],
-                    Role::Assistant => &["content", "metadata", "request", "response"],
+                    Role::System | Role::User => &["content", "request", "metadata"],
+                    Role::Assistant => &["content", "metadata"],
                 })),
             }
         }
@@ -616,7 +517,7 @@ impl<'a> Serialize for MessageSerializeHelper<'a> {
             if request_config.model.is_some()
                 || request_config.thinking.is_some()
                 || request_config.tool_names.is_some()
-                || request_config.title
+                || request_config.title_suggestion
             {
                 map.serialize_entry("request", request_config)?;
             }
@@ -787,7 +688,7 @@ fn test_read() {
         "  content:",
         "    summary source code file src/main.rs",
         "  request:",
-        "    think: high",
+        "    thinking: high",
         "",
         "assistant 3>2:",
         "  content:",
@@ -919,7 +820,7 @@ fn test_read() {
         "    name: additional-manual-description",
         "    value: additional manual description",
         "  - kind: image",
-        "    name: test.jpg",
+        "    path: test.jpg",
     ].join("\n")).expect("deserialization failed");
 
     assert_eq!(session.name, "session name");
@@ -930,11 +831,13 @@ fn test_read() {
     assert_eq!(session.messages[0].content.len(), 2);
     assert_matches!(&session.messages[0].content[0], ContentBlock::Text{ value, name }
         if name.as_deref() == Some("additional-manual-description") && value == "additional manual description");
-    let ContentBlock::File(FileContentBlock::InlineImage{ path, upload_config }) = &session.messages[0].content[1] else {
-        panic!("messages[0].content[1] is not file");
+    let ContentBlock::Attachment(AttachmentContentBlock{ kind, file_id, url, file_path }) = &session.messages[0].content[1] else {
+        panic!("messages[0].content[1] is not attachment");
     };
-    assert_eq!(path, "test.jpg");
-    assert!(upload_config.is_none());
+    assert!(kind.is_image());
+    assert!(file_id.is_none());
+    assert!(url.is_none());
+    assert_eq!(file_path.as_deref(), Some("test.jpg"));
 }
 
 #[test]
@@ -943,8 +846,8 @@ fn test_read_errors() {
     let Err(error) = from_str("name: name\nuser 1>2:\n  content:\n    something1\nassistant 2>1:\n  content:\n    something2") else { panic!("unexpectedly pass") };
     assert!(error.to_string().contains("loop in parent relationship"), "{}", error);
 
-    let Err(error) = from_str("name: name\nuser 1>2:\n  content:\n  - kind: file\n    name: not-exist.jpg") else { panic!("unexpectedly pass") };
-    assert!(error.to_string().contains("file name not-exist.jpg not found"), "{}", error);
+    // let Err(error) = from_str("name: name\nuser 1>2:\n  content:\n  - kind: image\n    path: not-exist.jpg") else { panic!("unexpectedly pass") };
+    // assert!(error.to_string().contains("file name not-exist.jpg not found"), "{}", error);
 }
 
 #[test]

@@ -41,18 +41,21 @@ pub struct ToolResultContentBlock {
 }
 
 #[derive(Debug)]
-pub struct FileUploadConfig {
-    pub purpose: String,
-    pub expire_time: Option<DateTime<Utc>>,
+pub enum AttachmentKind {
+    Image,
+    Document,
+}
+impl AttachmentKind {
+    pub fn is_image(&self) -> bool { matches!(self, AttachmentKind::Image) }
+    // pub fn is_document(&self) -> bool { matches!(self, AttachmentKind::Document) }
 }
 
 #[derive(Debug)]
-pub enum FileContentBlock {
-    ImageFileId(String),
-    DocumentFileId(String),
-    ImageUrl(String),
-    InlineImage{ path: String, upload_config: Option<FileUploadConfig> },
-    InlineDocument{ path: String, upload_config: Option<FileUploadConfig> },
+pub struct AttachmentContentBlock {
+    pub kind: AttachmentKind,
+    pub file_id: Option<String>,
+    pub url: Option<String>,
+    pub file_path: Option<String>,
 }
 
 #[derive(Debug)]
@@ -74,7 +77,7 @@ pub enum ContentBlock {
         value: String,
         signature: String,
     },
-    File(FileContentBlock),
+    Attachment(AttachmentContentBlock),
     ToolUse(ToolUseContentBlock),
     ToolResult(ToolResultContentBlock),
 }
@@ -114,7 +117,7 @@ pub struct RequestConfig {
     pub thinking: Option<Thinking>,
     // option: need to distinguish omitted key and explicit empty list
     pub tool_names: Option<Vec<String>>,
-    pub title: bool,
+    pub title_suggestion: bool,
     // - traditional parameters, temperature, top_p, top_k, presence_penalty and frequency_penalty
     //   don't work with thinking mode, actually they are not that useful or respected in nowadays
     //   models even without thinking mode, so not include them here
@@ -205,8 +208,8 @@ impl fmt::Display for ContentBlock {
                 write!(f, "   text:\n   {}", LongText(value)),
             ContentBlock::Thinking{ value, .. } =>
                 write!(f, "   think:\n   {}", LongText(value)),
-            ContentBlock::File(_) =>
-                write!(f, "   file: TODO display something"),
+            ContentBlock::Attachment(_) =>
+                write!(f, "   attachment: (some attachment)"),
             ContentBlock::ToolUse(ToolUseContentBlock{ id, name, input }) =>
                 write!(f, "   tool-use: {}:\n   {}({})", id, name, input),
             ContentBlock::ToolResult(ToolResultContentBlock{ id, value, .. }) =>
@@ -222,9 +225,9 @@ impl fmt::Display for Message {
         for block in &self.content { write!(f, "\n{}", block)?; }
         if let Some(request_config) = &self.request_config {
             if let Some(model) = &request_config.model { write!(f, "\n   model: {}", model)?; }
-            if request_config.title { write!(f, "\n   title: true")?; }
+            if request_config.title_suggestion { write!(f, "\n   title-suggestion: true")?; }
             if let Some(thinking) = request_config.thinking { write!(f, "\n   thinking: {}", thinking.display())?; }
-            if let Some(tool_names) = &request_config.tool_names { write!(f, "\n   tool names: [{}]", tool_names.join(","))?; }
+            if let Some(tool_names) = &request_config.tool_names { write!(f, "\n   tools: [{}]", tool_names.join(","))?; }
         }
         Ok(())
     }

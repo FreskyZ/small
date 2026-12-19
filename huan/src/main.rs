@@ -5,7 +5,7 @@ use anyhow::{Context as _, Result, bail};
 use chrono::Utc;
 use clap::Parser as _;
 
-use crate::session::{ContentBlock, FileContentBlock, Message, Session};
+use crate::session::{ContentBlock, Message, Session};
 
 mod session;
 mod text_repr;
@@ -33,22 +33,6 @@ enum Command {
         #[command(flatten)]
         command: RunCommand,
     },
-    // cannot use FileService(FileServiceCommand) for nested subcommand?
-    #[command(name = "files-api", about = "work with llm provider's files api")]
-    FileService{
-        #[command(subcommand)]
-        command: FileServiceCommand,
-    },
-    #[command(about = "search the web for structured result")]
-    WebSearch {
-        #[command(flatten)]
-        command: WebSearchCommand,
-    },
-    #[command(about = "search the web for structured result")]
-    WebFetch {
-        #[arg(help = "url")]
-        url: String,
-    },
     #[command(about = "migrate something")]
     Migrate,
 }
@@ -64,45 +48,6 @@ struct RunCommand {
     #[arg(long, help = "llm conversation api base url", value_name = "URL")]
     base_url: Option<String>,
 }
-#[derive(clap::Subcommand, Debug)]
-enum FileServiceCommand {
-    #[command(about = "upload file")]
-    Upload {
-        #[arg(help = "file path or url")]
-        uri: String,
-        #[arg(short, long, help = "upload purpose")]
-        purpose: String,
-        // TODO can this be chrono datatime
-        #[arg(short, long, help = "expire time")]
-        expires: Option<String>,
-        // TODO can this be reqwest url
-        #[arg(long, help = "file service base url")]
-        base_url: Option<String>,
-    },
-    #[command(about = "list files")]
-    List {
-        #[arg(long, help = "file service base url")]
-        base_url: Option<String>,
-    },
-    #[command(about = "list files")]
-    Remove {
-        #[arg(long, help = "file-id to remove")]
-        id: String,
-        #[arg(long, help = "file service base url")]
-        base_url: Option<String>,
-    },
-}
-#[derive(clap::Args, Debug)]
-struct WebSearchCommand {
-    #[arg(short, long, help = "search query, can use site:, double quoted, negative, before:, after: syntax")]
-    query: String,
-    #[arg(short = 'n', long, help = "result count")]
-    count: Option<usize>,
-    #[arg(short, long, help = "original question to help improve search result")]
-    original_question: Option<String>,
-    #[arg(short = 'c', long, help = "include content")]
-    include_content: bool,
-}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -110,32 +55,9 @@ async fn main() -> Result<()> {
     match command.command {
         Command::New{ file_path } => handle_new_session_file(file_path)?,
         Command::Run{ file_path, command } => run(file_path, command).await?,
-        Command::FileService{ command } => handle_file_service_command(command),
-        Command::WebSearch { command } => handle_web_search_command(command),
-        Command::WebFetch { url } => handle_web_fetch_command(url),
         Command::Migrate => migrate()?,
     }
     Ok(())
-}
-
-fn handle_new_session_file(file_path: Option<String>) -> Result<()> {
-    let file_path = file_path.unwrap_or_else(|| format!("{}.yml", Utc::now().format("%Y%m%d-%H%M%S")));
-    println!("create {}", file_path);
-    fs::write(file_path, "name: session name\n\nuser 1:\n  content: >-\n    TODO\n")?;
-    Ok(())
-}
-
-fn handle_file_service_command(command: FileServiceCommand) {
-    // TODO do not actually print a Debug display
-    println!("file service {:?}", command);
-}
-fn handle_web_search_command(command: WebSearchCommand) {
-    // TODO do not actually print a Debug display
-    println!("web search {:?}", command);
-}
-fn handle_web_fetch_command(url: String) {
-    // TODO do not actually print a Debug display
-    println!("web fetch {}", url);
 }
 
 fn migrate() -> Result<()> {
@@ -172,6 +94,13 @@ fn migrate() -> Result<()> {
     // }
     // println!("{} {} {}", session_count, message_count, character_count);
 
+    Ok(())
+}
+
+fn handle_new_session_file(file_path: Option<String>) -> Result<()> {
+    let file_path = file_path.unwrap_or_else(|| format!("{}.yml", Utc::now().format("%Y%m%d-%H%M%S")));
+    println!("create {}", file_path);
+    fs::write(file_path, "name: session name\n\nuser 1:\n  content: |-\n    TODO\n")?;
     Ok(())
 }
 
@@ -255,30 +184,26 @@ fn find_thread(session: &Session, thread_indicator: Option<usize>) -> Result<Vec
     Ok(incomplete_threads.pop().unwrap())
 }
 
-fn prepare_file_blocks(session: &Session, workspace: &Path, thread: &[usize]) -> Result<Vec<llm::FileContent>> {
+fn prepare_attachment_blocks(session: &Session, workspace: &Path, thread: &[usize]) -> Result<Vec<llm::FileContent>> {
     let mut results = Vec::<llm::FileContent>::new();
     for &message_id in thread {
         let message = session.get(message_id);
         for (block_index, block) in message.content.iter().enumerate() {
-            let ContentBlock::File(block) = block else { continue };
+            let ContentBlock::Attachment(block) = block else { continue };
             // skip file id and url
-            let (FileContentBlock::InlineImage{ path: input_path, upload_config: _ }
-                | FileContentBlock::InlineDocument { path: input_path, upload_config: _ }) = block else { continue };
-            let is_image = matches!(block, FileContentBlock::InlineImage{..});
-
-            // TODO upload files
-            // if let Some(upload_config) = &block.upload_config {}
+            if block.file_id.is_some() || block.url.is_some() { continue };
+            let Some(input_path) = &block.file_path else { bail!("all fields are empty?") };
 
             // not allow duplicate path in a thread, not care different literal value point to the same item
             if results.iter().any(|r| &r.path == input_path) {
                 bail!("message[{}].content[{}]: duplicate path {} in thread", message.id, block_index, input_path);
             }
-            let file_path = workspace.join(&input_path);
+            let file_path = workspace.join(input_path);
             let content = fs::read(&file_path).with_context(|| format!("failed to read {}", file_path.display()))?;
             let Some(inferred_type) = infer::get(&content) else {
                 bail!("message[{}].content[{}]: cannot infer file type from content? the file may be corrupted?", message.id, block_index);
             };
-            if is_image {
+            if block.kind.is_image() {
                 let inferred_media_type = inferred_type.mime_type();
                 if !matches!(inferred_media_type, "image/jpeg" | "image/png" | "image/gif" | "image/webp") {
                     bail!("message[{}].content[{}]: unsupported media type {}", message.id, block_index, inferred_media_type);
@@ -326,7 +251,7 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
     let workspace = fs::canonicalize(workspace)?;
 
     // this is currently immutable, will not add new file content block in the middle of a turn
-    let files = prepare_file_blocks(&session, &workspace, &thread)?;
+    let files = prepare_attachment_blocks(&session, &workspace, &thread)?;
 
     /* THE LOOP */ loop {
         // unwrap: thread is not empty

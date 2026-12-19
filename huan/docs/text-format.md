@@ -84,10 +84,10 @@ A message object is a map with these keys,
 - `request`: optional request config object in system or user message, affects additional properties in request
   object sent to llm conversation api, keys include
   - `model`: model name, currently default to deepseek-flash
-  - `think`: use true/false for thinking switch, and low/high/max for thinking effort, default to false, more
+  - `thinking`: use true/false for thinking switch, and low/high/max for thinking effort, default to false, more
     effort terms may be supported in future
   - `tools`: a list of tool names, e.g. `tools: [read, write, shell]`
-  - `title`: a minor deepseek api extension to suggest a title for current conversation
+  - `title-suggestion`: a minor deepseek api extension to suggest a title for current conversation
 - `metadata`: arbitrary metadata, this program writes some response information to generated assistant message,
   like actually used model, create time, token usage and stop reason, while don't read the key for all existing
   messages
@@ -100,18 +100,15 @@ Content block type is determined by the `kind` key, include
 - `think`: assistant message reasoning content, keys:
   - `value`: required, reasoning content
   - `signature`: some llm providers require this property, not required by this program
-- `image` or `document`: reference a file in user message
+- `image` or `document`: attach a file in user message, keys can be:
   - `id`: id from llm provider files api
-  - `url`: image url if the image comes from an url
+  - `url`: url to the file
   - `path`: file system path, can be absolute path or relative path based on workspace path,
     comparing to file system tools, this does not restrict access to outside of workspace, because this path
     is purely edited or provided by user
-  - `upload`: optional, parameters to upload the file to llm provider files api, currently this is an object
-    - `purpose`: required, can be user-data, text-recognition, rich-layout-recognition
-    - `expire-time`: optional, expire time
   - if id present, file is sent as file-id, and url, path and upload parameters are not used,
-    else if url is present, image file is sent as url, and path and upload parameters are not used
-    else file is read from file system path and may be upload to llm provider files api
+    else if url is present, file is sent as url, and path and upload parameters are not used,
+    else path is required and file is read from file system path
 - `tool-use`: assistant message to use a tool
   - `id`: tool use id, generated assistant message will always have this key
   - `name`: tool name, generated assistant message will always have this key
@@ -124,11 +121,13 @@ Content block type is determined by the `kind` key, include
 
 The actual request config is determined by the first message in a thread, if it does not have a request config
 object or missing some properties, default value is selected, later messages can overwrite the default values,
-currently,
+this may be inconvenient to track request config value for specific user message while casually reading, but it's
+better than requiring manually maintaining an explicit request config object for all user messages. currently,
 
 - `model` can be overwritten
-- not allow changing `think` switch in the middle of a turn (using thinking effort implies enable of thinking),
+- not allow changing `thinking` switch in the middle of a turn (using thinking effort implies enable of thinking),
 - not allow changing `tools` in the middle of a thread
-- `title` is only applied to the first user message of a thread without any tools configured.
+- `title-suggestion` is only applied if there is only user message or with 1 more system message in the thread
+  and don't have tool calls (chitchat session)
 
 The detailed keys, values and requirements are subject to change in this development stage of the program.
