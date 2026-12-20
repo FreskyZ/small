@@ -200,10 +200,10 @@ fn prepare_attachment_blocks(session: &Session, workspace: &Path, thread: &[usiz
             }
             let file_path = workspace.join(input_path);
             let content = fs::read(&file_path).with_context(|| format!("failed to read {}", file_path.display()))?;
-            let Some(inferred_type) = infer::get(&content) else {
-                bail!("message[{}].content[{}]: cannot infer file type from content? the file may be corrupted?", message.id, block_index);
-            };
             if block.kind.is_image() {
+                let Some(inferred_type) = infer::get(&content) else {
+                    bail!("message[{}].content[{}]: cannot infer file type from content? the file may be corrupted?", message.id, block_index);
+                };
                 let inferred_media_type = inferred_type.mime_type();
                 if !matches!(inferred_media_type, "image/jpeg" | "image/png" | "image/gif" | "image/webp") {
                     bail!("message[{}].content[{}]: unsupported media type {}", message.id, block_index, inferred_media_type);
@@ -216,12 +216,10 @@ fn prepare_attachment_blocks(session: &Session, workspace: &Path, thread: &[usiz
                 }
                 results.push(llm::FileContent { path: input_path.clone(), media_type: inferred_media_type, content });
             } else {
-                let inferred_category = inferred_type.matcher_type();
-                let inferred_media_type = inferred_type.mime_type();
-                if inferred_category != infer::MatcherType::Text {
-                    bail!("message[{}].content[{}]: unsupported media type {}", message.id, block_index, inferred_media_type);
+                // the crate called infer don't work with generic plain text, it only checks text files with special headers, like <DOCTYPE, <?xml and #!
+                if str::from_utf8(&content).is_err() {
+                    bail!("message[{}].content[{}]: currently require valid utf8 for inline document files", message.id, block_index);
                 }
-                // unify text media types to text/plain according to api schema
                 results.push(llm::FileContent { path: input_path.clone(), media_type: "text/plain", content });
             }
         }
