@@ -10,9 +10,9 @@ major files and directories
 - `src/session.rs`: in memory session data types
 - `src/text_repr.rs`: serialize and deserialize for session text format
 - `src/llm.rs`: interact with llm conversation api
-- `src/tools.rs`: builtin tool call definitions and handlers
-- `docs`: project documents
-- `script`: utility scripts
+- `src/tools/`: builtin tool call definitions and handlers
+- `docs/`: project documents
+- `script/`: utility scripts
 
 exclude these files and directories
 
