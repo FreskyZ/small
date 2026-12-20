@@ -101,14 +101,17 @@ Content block type is determined by the `kind` key, include
   - `value`: required, reasoning content
   - `signature`: some llm providers require this property, not required by this program
 - `image` or `document`: attach a file in user message, keys can be:
-  - `id`: id from llm provider files api
+  - `id`: id from llm provider files api. To get one, upload the file with the builtin
+    `deepseek-files-upload` tool (recorded as a tool-use and tool-result pair), then copy the returned id
+    here, see `docs/files-api.md`
   - `url`: url to the file
   - `path`: file system path, can be absolute path or relative path based on workspace path,
     comparing to file system tools, this does not restrict access to outside of workspace, because this path
     is purely edited or provided by user
-  - if id present, file is sent as file-id, and url, path and upload parameters are not used,
-    else if url is present, file is sent as url, and path and upload parameters are not used,
-    else path is required and file is read from file system path
+  - if id present, file is sent as file-id, and url and path are not used,
+    else if url is present, file is sent as url, and path is not used,
+    else path is required and file is read from file system path: an `image` is sent inline as base64,
+    a `document` is sent inline as plain text
 - `tool-use`: assistant message to use a tool
   - `id`: tool use id, generated assistant message will always have this key
   - `name`: tool name, generated assistant message will always have this key
