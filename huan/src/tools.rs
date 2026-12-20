@@ -1,7 +1,6 @@
-#![allow(dead_code)]
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{BufReader, BufRead as _, Write as _};
+use std::io::{Read as _, Write as _, BufRead as _, BufReader};
 use std::path::Path;
 use std::time::Duration;
 use anyhow::{bail, Result, Context as _};
@@ -48,7 +47,6 @@ enum JsonSchema {
     },
 }
 
-#[allow(dead_code)] // many variants not used
 #[derive(Debug, Serialize)]
 #[serde(tag = "type")]
 enum JsonSchemaBase {
@@ -149,13 +147,30 @@ impl JsonSchema {
 }
 
 // oh, you can attach everything about a tool into a trait
+
+struct ToolRunContext<'a> {
+    workspace: &'a Path,
+    // currently all these web services use api key
+    api_key: Option<&'a str>,
+    dry: bool,
+}
+#[derive(Debug)]
+struct ToolRunResult {
+    // none for dry run return value
+    value: Option<String>,
+    metadata: Vec<(String, serde_json::Value)>,
+}
+impl ToolRunResult {
+    fn dry() -> Self { Self { value: None, metadata: Vec::new() } }
+    fn from_value(value: String) -> Self { Self { value: Some(value), metadata: Vec::new() } }
+}
+
 trait Tool {
     const NAME: &str;
     const DEFINITION: &ToolDefinition;
 
     type Input;
-    // return Ok(Some) for normal result, Ok(None) for dry, Err for expected error, panic for unexpected error
-    async fn handle(ctx: &DispatchParameters<'_>, input: Self::Input) -> Result<Option<String>>;
+    async fn handle(ctx: ToolRunContext<'_>, input: Self::Input) -> Result<ToolRunResult>;
 }
 
 // arbitrary 100k length limit to read, write and edit
@@ -184,7 +199,7 @@ impl Tool for ReadFileTool {
 
     type Input = ReadFileInput;
     // TODO change fs operations to async
-    async fn handle(ctx: &DispatchParameters<'_>, input: ReadFileInput) -> Result<Option<String>> {
+    async fn handle(ctx: ToolRunContext<'_>, input: ReadFileInput) -> Result<ToolRunResult> {
 
         if input.path.is_empty() {
             bail!("path cannot be empty");
@@ -238,6 +253,17 @@ impl Tool for ReadFileTool {
             }
         }
 
+        // if it exactly read last line, should report as reach end of file
+        // I guess this may be encountered when ai run some commands to get line count and read exactly to end
+        if !read_to_end {
+            let mut remaining_buffer = [0];
+            match reader.read(&mut remaining_buffer) {
+                Err(e) => bail!("failed to read file {}: {}", file_path.display(), e),
+                Ok(0) => read_to_end = true,
+                Ok(_) => {} // really have something more
+            }
+        }
+
         let mut front_matter = String::new();
         front_matter.push_str("---\n");
         writeln!(&mut front_matter, "Read {} lines {} to {}{}.",
@@ -251,7 +277,7 @@ impl Tool for ReadFileTool {
         }
         front_matter.push_str("---\n");
 
-        Ok(Some(format!("{}{}", front_matter, read_result.trim_ascii())))
+        Ok(ToolRunResult::from_value(format!("{}{}", front_matter, read_result.trim_ascii())))
         // read file don't dry if you have searched for it until here
     }
 }
@@ -277,7 +303,7 @@ impl Tool for WriteFileTool {
 
     type Input = WriteFileInput;
     // TODO change fs operations to async
-    async fn handle(ctx: &DispatchParameters<'_>, input: WriteFileInput) -> Result<Option<String>> {
+    async fn handle(ctx: ToolRunContext<'_>, input: WriteFileInput) -> Result<ToolRunResult> {
 
         if input.path.is_empty() {
             bail!("path cannot be empty");
@@ -303,7 +329,7 @@ impl Tool for WriteFileTool {
 
         if ctx.dry {
             println!("will write file {}\n{}", file_path.display(), input.content);
-            return Ok(None);
+            return Ok(ToolRunResult::dry());
         }
         let mut file = fs::File::create(&file_path)?;
         file.write_all(input.content.as_bytes())
@@ -315,7 +341,7 @@ impl Tool for WriteFileTool {
             bail!("how do you achieve this?"); // by TOCTOU, create symlink after validation before write
         }
 
-        Ok(Some(format!("Write to {} with {} bytes of content.", result_file_path.display(), input.content.len())))
+        Ok(ToolRunResult::from_value(format!("Write to {} with {} bytes of content.", result_file_path.display(), input.content.len())))
     }
 }
 
@@ -331,7 +357,7 @@ struct EditFileInput {
 struct EditFileTool;
 impl Tool for EditFileTool {
 
-    const NAME: &str = "edit";
+    const NAME: &str = "single-edit";
     const DEFINITION: &ToolDefinition = &ToolDefinition {
         name: Self::NAME,
         description: "Replace content in a file.",
@@ -344,10 +370,8 @@ impl Tool for EditFileTool {
     };
 
     type Input = EditFileInput;
-    // TODO change to batch edits
     // TODO change fs operations to async
-    // Ok(Some) for normal result, Ok(None) for dry, Err for expected error, panic for unexpected error
-    async fn handle(ctx: &DispatchParameters<'_>, input: EditFileInput) -> Result<Option<String>> {
+    async fn handle(ctx: ToolRunContext<'_>, input: EditFileInput) -> Result<ToolRunResult> {
 
         if input.path.is_empty() {
             bail!("path cannot be empty");
@@ -398,12 +422,134 @@ impl Tool for EditFileTool {
             println!("will edit file {path}\n{old}{sep}{new}",
                 sep="---------------\nOLD ^^^ vvv NEW\n---------------\n",
                 path=file_path.display(), old=input.old_content, new=input.new_content);
-            return Ok(None)
+            return Ok(ToolRunResult::dry())
         }
         fs::write(&file_path, &new_content)
             .with_context(|| format!("failed to write file {}", file_path.display()))?;
-        Ok(Some(format!("Edit {} replace {} bytes of content with {} bytes of content.",
+        Ok(ToolRunResult::from_value(format!(
+            "Edit {} replace {} bytes of content with {} bytes of content.",
             file_path.display(), input.old_content.len(), input.new_content.len())))
+    }
+}
+
+// edit file replace content in an existing file
+// TODO if this work good, replace the single edit tool
+#[derive(Deserialize)]
+struct Replacement {
+    old: String,
+    new: String,
+}
+#[derive(Deserialize)]
+struct BatchEditFileInput {
+    path: String,
+    edits: Vec<Replacement>,
+}
+struct BatchEditFileTool;
+impl Tool for BatchEditFileTool {
+
+    const NAME: &str = "edit";
+    const DEFINITION: &ToolDefinition = &ToolDefinition {
+        name: Self::NAME,
+        description: concat!(
+            "Edit a single file using exact text replacement. Every edits[].old must match a unique, non-overlapping region of the original file.",
+            "If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.",
+        ),
+        input_schema: JsonSchema::object(&[
+            ("path", JsonSchema::string("The path of the file to edit.")),
+            ("edits", JsonSchema::array(
+                "Sequence of edits.",
+                &JsonSchema::object(&[
+                    ("old", JsonSchema::string("The exact content to replace.")),
+                    ("new", JsonSchema::string("The content to write.")),
+                ], &["old", "new"]))),
+        ], &["path", "edits"]),
+    };
+
+    type Input = BatchEditFileInput;
+    // TODO change fs operations to async
+    async fn handle(ctx: ToolRunContext<'_>, input: BatchEditFileInput) -> Result<ToolRunResult> {
+
+        if input.path.is_empty() {
+            bail!("path cannot be empty");
+        }
+        let file_path = ctx.workspace.join(input.path);
+
+        // canonicalize ., .. and symlinks, checks file exist by the way
+        let file_path = fs::canonicalize(&file_path)
+            .with_context(|| format!("failed to resolve path {}", file_path.display()))?;
+        if !file_path.starts_with(&ctx.workspace) {
+            bail!("cannot read file out of workspace");
+        }
+        let file_metadata = fs::metadata(&file_path)
+            .with_context(|| format!("failed to stat file {}", file_path.display()))?;
+        if !file_metadata.is_file() {
+            bail!("{} is not a regular file", file_path.display())
+        }
+
+        for (edit_index, edit) in input.edits.iter().enumerate() {
+            if edit.old.is_empty() {
+                bail!("edits[{}].old cannot be empty", edit_index);
+            } else if edit.old.len() > MAX_CONTENT_BYTES {
+                bail!("original text too long, how do you construct such length in a tool call?");
+            } else if edit.new.is_empty() {
+                bail!("edits[{}].new cannot be empty", edit_index);
+            } else if edit.new.len() > MAX_CONTENT_BYTES {
+                bail!("replacement text too long, how do you construct such length in a tool call?");
+            }
+        }
+
+        // you can in theory work with file object when old content and new content have same length
+        // but that's too rare I guess, so normally you always need to read all
+        let original_content = fs::read_to_string(&file_path)
+            .with_context(|| format!("failed to read file {}", file_path.display()))?;
+
+        // collect regions against the original content, since edits never touch each other
+        let mut regions: Vec<(usize, usize, &str)> = Vec::with_capacity(input.edits.len());
+        for (edit_index, edit) in input.edits.iter().enumerate() {
+            let Some(first_position) = original_content.find(&edit.old) else {
+                bail!("edits[{}].old not found in current content of file {}", edit_index, file_path.display());
+            };
+            // unwrap:
+            // returned first_position is at code point boundary, and the following content
+            // is exactly same as old content, so add them still result in a code point boundary
+            let last_position = first_position + edit.old.len();
+            if original_content[last_position..].find(&edit.old).is_some() {
+                bail!("edits[{}].old appear multiple times in current content of file {}", edit_index, file_path.display());
+            }
+            regions.push((first_position, last_position, &edit.new));
+        }
+
+        // sorted by start, check consecutive regions do not overlap: end must be <= next start
+        regions.sort_by_key(|region| region.0);
+        if regions.windows(2).any(|w| w[0].1 > w[1].0) {
+            bail!("edits overlap in current content of file {}, merge overlapping edits into one", file_path.display());
+        }
+
+        // validation complete, end dry run here
+        if ctx.dry {
+            println!("will edit file {}", file_path.display());
+            for edit in &input.edits {
+                println!("----- OLD -----\n{old}\n---------------\nOLD ^^^ vvv NEW\n---------------\n{new}\n----- NEW -----",
+                    old=edit.old, new=edit.new);
+            }
+            return Ok(ToolRunResult::dry());
+        }
+
+        // concat segments in one batch: reserve once, append slices and replacements, no per-iteration allocation
+        let new_total_length = input.edits.iter().map(|edit| edit.new.len()).sum::<usize>();
+        let old_total_length = input.edits.iter().map(|edit| edit.old.len()).sum::<usize>();
+        let mut new_content = String::with_capacity(original_content.len() + new_total_length - old_total_length);
+        let mut position = 0;
+        for (first_position, last_position, new_text) in regions {
+            new_content.push_str(&original_content[position..first_position]);
+            new_content.push_str(new_text);
+            position = last_position;
+        }
+        new_content.push_str(&original_content[position..]);
+
+        fs::write(&file_path, &new_content)
+            .with_context(|| format!("failed to write file {}", file_path.display()))?;
+        Ok(ToolRunResult::from_value(format!("Edit {} replace {} batches of content.", file_path.display(), input.edits.len())))
     }
 }
 
@@ -428,15 +574,14 @@ impl Tool for RunShellTool {
 
     type Input = RunShellInput;
     // TODO change process operations to async and add timeout
-    async fn handle(ctx: &DispatchParameters<'_>, input: RunShellInput) -> Result<Option<String>> {
+    async fn handle(ctx: ToolRunContext<'_>, input: RunShellInput) -> Result<ToolRunResult> {
         // agent shell can be as complex as 100 crates or 100 programs,
         // and is very different between linux and windows, but the simplest version is like this
 
         if ctx.dry {
             println!("run command {} cwd {}", input.command, ctx.workspace.display());
-            return Ok(None);
+            return Ok(ToolRunResult::dry());
         }
-
         let mut command = std::process::Command::new("zsh");
         command.args(["-c", &input.command]);
         command.env_clear(); // is env clear ok for start a shell?
@@ -458,7 +603,7 @@ impl Tool for RunShellTool {
         }
         // trim inplace
         result.truncate(result.trim_ascii_end().len());
-        Ok(Some(result))
+        Ok(ToolRunResult::from_value(result))
     }
 }
 
@@ -540,7 +685,7 @@ impl Tool for WebSearchTool {
     };
 
     type Input = WebSearchInput;
-    async fn handle(ctx: &DispatchParameters<'_>, input: WebSearchInput) -> Result<Option<String>> {
+    async fn handle(ctx: ToolRunContext<'_>, input: WebSearchInput) -> Result<ToolRunResult> {
 
         if input.query.trim().is_empty() {
             bail!("query cannot be empty");
@@ -565,7 +710,7 @@ impl Tool for WebSearchTool {
             println!("web search {}", input.query);
             bail!("missing api key for web search service");
         };
-        if ctx.dry { return Ok(None); }
+        if ctx.dry { return Ok(ToolRunResult::dry()); }
 
         let url = reqwest::Url::parse("https://api.deepseek.com/v1/tools/search")?;
         // unwrap: the new() include builder().build().unwrap()
@@ -594,7 +739,8 @@ impl Tool for WebSearchTool {
         }
         // no need to be strict on result shape, return raw text if failed to parse
         let Ok(search_results) = serde_json::from_str::<WebSearchResults>(&response_body) else {
-            return Ok(Some(format!("---\nWeb search returned results with unexpected format.\n---\n{}", response_body.trim())));
+            return Ok(ToolRunResult::from_value(
+                format!("---\nWeb search returned results with unexpected format.\n---\n{}", response_body.trim())));
         };
 
         let mut text_result = String::new();
@@ -628,7 +774,7 @@ impl Tool for WebSearchTool {
             text_result.push_str("---\n");
         }
         text_result.truncate(text_result.trim_ascii_end().len());
-        Ok(Some(text_result))
+        Ok(ToolRunResult::from_value(text_result))
     }
 }
 
@@ -654,7 +800,7 @@ impl Tool for WebFetchTool {
     };
 
     type Input = WebFetchInput;
-    async fn handle(ctx: &DispatchParameters<'_>, input: WebFetchInput) -> Result<Option<String>> {
+    async fn handle(ctx: ToolRunContext<'_>, input: WebFetchInput) -> Result<ToolRunResult> {
 
         if input.url.is_empty() {
             bail!("url cannot be empty");
@@ -668,7 +814,7 @@ impl Tool for WebFetchTool {
         };
         if ctx.dry {
             println!("web fetch {}", input.url);
-            return Ok(None);
+            return Ok(ToolRunResult::dry());
         }
 
         let url = reqwest::Url::parse("https://api.deepseek.com/v1/tools/fetch")?;
@@ -699,7 +845,8 @@ impl Tool for WebFetchTool {
         }
         // no need to be strict on result shape, return raw text if failed to parse
         let Ok(fetch_result) = serde_json::from_str::<WebFetchResult>(&response_body) else {
-            return Ok(Some(format!("---\nWeb fetch returned results with unexpected format.\n---\n{}", response_body.trim())));
+            return Ok(ToolRunResult::from_value(
+                format!("---\nWeb fetch returned results with unexpected format.\n---\n{}", response_body.trim())));
         };
         let mut text_result = String::new();
         text_result.push_str("---\n");
@@ -715,7 +862,7 @@ impl Tool for WebFetchTool {
         writeln!(&mut text_result, "content: {}", normalize_text!(fetch_content))?;
 
         text_result.truncate(text_result.trim_ascii_end().len());
-        Ok(Some(text_result))
+        Ok(ToolRunResult::from_value(text_result))
     }
 }
 
@@ -777,7 +924,8 @@ impl Tool for DeepseekFileUploadTool {
     const NAME: &str = "deepseek-files-upload";
     const DEFINITION: &ToolDefinition = &ToolDefinition {
         name: Self::NAME,
-        description: "Upload a file. Use user_data for images, plain text, spreadsheets and ebooks; use text_recognition or rich_layout_recognition to parse documents such as PDF, Word and PowerPoint files.",
+        description: concat!("Upload a file. Use user_data for images, plain text, spreadsheets and ebooks; ",
+            "use text_recognition or rich_layout_recognition to parse documents such as PDF, Word and PowerPoint files."),
         input_schema: JsonSchema::object(&[
             ("path", JsonSchema::string("The path of the file to upload.")),
             ("purpose", JsonSchema::Base(JsonSchemaBase::StringLiteral {
@@ -792,7 +940,7 @@ impl Tool for DeepseekFileUploadTool {
     };
 
     type Input = DeepseekFileUploadInput;
-    async fn handle(ctx: &DispatchParameters<'_>, input: DeepseekFileUploadInput) -> Result<Option<String>> {
+    async fn handle(ctx: ToolRunContext<'_>, input: DeepseekFileUploadInput) -> Result<ToolRunResult> {
 
         if input.path.is_empty() {
             bail!("path cannot be empty");
@@ -826,7 +974,7 @@ impl Tool for DeepseekFileUploadTool {
 
         if ctx.dry {
             println!("will upload file {}, purpose {:?}, max-age {:?}", file_path.display(), input.purpose, input.max_age);
-            return Ok(None);
+            return Ok(ToolRunResult::dry());
         }
 
         let mut form = reqwest::multipart::Form::new();
@@ -849,7 +997,8 @@ impl Tool for DeepseekFileUploadTool {
         let response_body = send_files_request(request, "upload file").await?;
 
         let Ok(file) = serde_json::from_str::<DeepseekFileEntry>(&response_body) else {
-            return Ok(Some(format!("---\nDeepseek Files API returned unexpected format.\n---\n{}", response_body.trim())));
+            return Ok(ToolRunResult::from_value(
+                format!("---\nDeepseek Files API returned unexpected format.\n---\n{}", response_body.trim())));
         };
         let mut text_result = String::new();
         text_result.push_str("---\nFile uploaded\n---\n");
@@ -857,7 +1006,7 @@ impl Tool for DeepseekFileUploadTool {
 
         // trim end inplace
         text_result.truncate(text_result.trim_ascii_end().len());
-        Ok(Some(text_result))
+        Ok(ToolRunResult::from_value(text_result))
     }
 }
 
@@ -897,7 +1046,7 @@ impl Tool for DeepseekFilesListTool {
     };
 
     type Input = DeepseekFilesListInput;
-    async fn handle(ctx: &DispatchParameters<'_>, input: DeepseekFilesListInput) -> Result<Option<String>> {
+    async fn handle(ctx: ToolRunContext<'_>, input: DeepseekFilesListInput) -> Result<ToolRunResult> {
 
         if input.after.as_deref().is_some_and(|v| v.is_empty()) {
             bail!("after cannot be empty");
@@ -914,7 +1063,7 @@ impl Tool for DeepseekFilesListTool {
         };
         if ctx.dry {
             println!("list files {:?}", input);
-            return Ok(None);
+            return Ok(ToolRunResult::dry());
         }
 
         let mut query = Vec::<(&str, String)>::new();
@@ -932,7 +1081,8 @@ impl Tool for DeepseekFilesListTool {
         let response_body = send_files_request(request, "list files").await?;
 
         let Ok(file_list) = serde_json::from_str::<DeepseekFilesListResult>(&response_body) else {
-            return Ok(Some(format!("---\nDeepseek Files API returned unexpected format.\n---\n{}", response_body.trim())));
+            return Ok(ToolRunResult::from_value(
+                format!("---\nDeepseek Files API returned unexpected format.\n---\n{}", response_body.trim())));
         };
         let mut text_result = String::new();
         text_result.push_str("---\n");
@@ -945,7 +1095,7 @@ impl Tool for DeepseekFilesListTool {
             text_result.push_str("---\n");
         }
         text_result.truncate(text_result.trim_ascii_end().len());
-        Ok(Some(text_result))
+        Ok(ToolRunResult::from_value(text_result))
     }
 }
 
@@ -967,7 +1117,7 @@ impl Tool for DeepseekFileInfoTool {
     };
 
     type Input = DeepseekFileIdInput;
-    async fn handle(ctx: &DispatchParameters<'_>, input: DeepseekFileIdInput) -> Result<Option<String>> {
+    async fn handle(ctx: ToolRunContext<'_>, input: DeepseekFileIdInput) -> Result<ToolRunResult> {
 
         if input.file_id.is_empty() {
             bail!("file-id cannot be empty");
@@ -977,7 +1127,7 @@ impl Tool for DeepseekFileInfoTool {
         };
         if ctx.dry {
             println!("retrieve file info {}", input.file_id);
-            return Ok(None);
+            return Ok(ToolRunResult::dry());
         }
 
         let client = reqwest::Client::new();
@@ -989,14 +1139,15 @@ impl Tool for DeepseekFileInfoTool {
         let response_body = send_files_request(request, "retrieve file info").await?;
 
         let Ok(file) = serde_json::from_str::<DeepseekFileEntry>(&response_body) else {
-            return Ok(Some(format!("---\nDeepseek Files API returned unexpected format.\n---\n{}", response_body.trim())));
+            return Ok(ToolRunResult::from_value(
+                format!("---\nDeepseek Files API returned unexpected format.\n---\n{}", response_body.trim())));
         };
         let mut text_result = String::new();
         text_result.push_str("---\nFile info\n---\n");
         write_deepseek_files_entry(&mut text_result, &file)?;
 
         text_result.truncate(text_result.trim_ascii_end().len());
-        Ok(Some(text_result))
+        Ok(ToolRunResult::from_value(text_result))
     }
 }
 
@@ -1019,7 +1170,7 @@ impl Tool for DeepseekFileDeleteTool {
     };
 
     type Input = DeepseekFileIdInput;
-    async fn handle(ctx: &DispatchParameters<'_>, input: DeepseekFileIdInput) -> Result<Option<String>> {
+    async fn handle(ctx: ToolRunContext<'_>, input: DeepseekFileIdInput) -> Result<ToolRunResult> {
 
         if input.file_id.is_empty() {
             bail!("file-id cannot be empty");
@@ -1029,7 +1180,7 @@ impl Tool for DeepseekFileDeleteTool {
         };
         if ctx.dry {
             println!("delete file {}", input.file_id);
-            return Ok(None);
+            return Ok(ToolRunResult::dry());
         }
 
         let client = reqwest::Client::new();
@@ -1041,12 +1192,13 @@ impl Tool for DeepseekFileDeleteTool {
         let response_body = send_files_request(request, "delete file").await?;
 
         let Ok(result) = serde_json::from_str::<DeepseekFileDeleteResult>(&response_body) else {
-            return Ok(Some(format!("---\nDeepseek Files API returned unexpected format.\n---\n{}", response_body.trim())));
+            return Ok(ToolRunResult::from_value(
+                format!("---\nDeepseek Files API returned unexpected format.\n---\n{}", response_body.trim())));
         };
         if result.deleted {
-            Ok(Some(format!("Deleted file {}.", result.id)))
+            Ok(ToolRunResult::from_value(format!("Deleted file {}.", result.id)))
         } else {
-            Ok(Some(format!("File {} was not deleted: {}", result.id, response_body.trim())))
+            Ok(ToolRunResult::from_value(format!("File {} was not deleted: {}", result.id, response_body.trim())))
         }
     }
 }
@@ -1078,22 +1230,27 @@ macro_rules! declare_tools {
         ];
         // errors returned as contentblock is going to return to model, errors returned in Err is unexpected error
         pub async fn dispatch(parameters: DispatchParameters<'_>) -> Result<Option<ToolResultContentBlock>> {
-            let output = match parameters.block.name.as_str() {
+            let runcx = ToolRunContext{
+                workspace: parameters.workspace,
+                api_key: parameters.api_key,
+                dry: parameters.dry,
+            };
+            let result = match parameters.block.name.as_str() {
                 $(
                 <$tool>::NAME => match serde_json::from_value(parameters.block.input.clone()) {
-                    Ok(input) => match <$tool>::handle(&parameters, input).await {
+                    Ok(input) => match <$tool>::handle(runcx, input).await {
                         // normal result is here
-                        Ok(output) => output,
+                        Ok(result) => result,
                         // let-else don't have e if you think that looks better
-                        Err(e) => Some(format!("Error: {}", e)),
+                        Err(e) => ToolRunResult::from_value(format!("Error: {}", e)),
                     },
                     // let-else don't have e if you think that looks better
-                    Err(e) => Some(format!("Error: failed to parse input: {}", e)),
+                    Err(e) => ToolRunResult::from_value(format!("Error: failed to parse input: {}", e)),
                 },
                 )+
                 other => bail!("you seems forget to add {} into dispatch function", other),
             };
-            Ok(output.map(|value| ToolResultContentBlock{ id: parameters.block.id.clone(), value, metadata: Vec::new() }))
+            Ok(result.value.map(|value| ToolResultContentBlock{ id: parameters.block.id.clone(), value, metadata: result.metadata }))
         }
     }
 }
@@ -1101,9 +1258,10 @@ declare_tools!{
     ReadFileTool,
     WriteFileTool,
     EditFileTool,
+    BatchEditFileTool,
     RunShellTool,
     WebSearchTool,
-    WebFetchTool, 
+    WebFetchTool,
     DeepseekFileUploadTool,
     DeepseekFilesListTool,
     DeepseekFileInfoTool,
@@ -1114,117 +1272,626 @@ declare_tools!{
 mod tests {
     use super::*;
 
-    static DUMMY_BLOCK: ToolUseContentBlock = ToolUseContentBlock{ id: String::new(), name: String::new(), input: serde_json::Value::Null };
-    macro_rules! make_workspace_context { ($value:expr) => { DispatchParameters { workspace: Path::new($value), api_key: None, dry: false, block: &DUMMY_BLOCK } } }
+    use std::io::ErrorKind;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Temporary workspace with automatic teardown when the test finishes.
+    struct TestWorkspace {
+        path: PathBuf,
+    }
+
+    impl TestWorkspace {
+        fn new(name: &str) -> Self {
+            static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "huan-tools-test-{}-{}-{}",
+                std::process::id(),
+                id,
+                name,
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("failed to create test workspace");
+            let path = fs::canonicalize(&path).expect("failed to canonicalize test workspace");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+        fn join(&self, relative: &str) -> PathBuf {
+            self.path.join(relative)
+        }
+
+        fn ctx(&self) -> ToolRunContext<'_> {
+            ToolRunContext { workspace: self.path(), api_key: None, dry: false }
+        }
+        fn dry_ctx(&self) -> ToolRunContext<'_> {
+            ToolRunContext { workspace: self.path(), api_key: None, dry: true }
+        }
+
+        fn write(&self, relative: &str, content: &str) {
+            let path = self.join(relative);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("failed to create test file parent");
+            }
+            fs::write(&path, content).expect("failed to write test file");
+        }
+        fn read(&self, relative: &str) -> String {
+            fs::read_to_string(self.join(relative)).expect("failed to read test file")
+        }
+        fn exists(&self, relative: &str) -> bool {
+            self.join(relative).exists()
+        }
+    }
+
+    impl Drop for TestWorkspace {
+        fn drop(&mut self) {
+            if let Err(e) = fs::remove_dir_all(&self.path)
+                && e.kind() != ErrorKind::NotFound
+            {
+                eprintln!("failed to remove test workspace {}: {}", self.path.display(), e);
+            }
+        }
+    }
+
+    fn expect_value(result: ToolRunResult) -> String {
+        result.value.expect("expected tool call to return a value")
+    }
+    fn assert_tool_error(result: Result<ToolRunResult>, expected: &str) {
+        let actual = result.expect_err("expected tool call to fail").to_string();
+        assert_eq!(actual, expected);
+    }
+
+    async fn run_read(
+        ctx: ToolRunContext<'_>,
+        path: &str,
+        limit: Option<usize>,
+        offset: Option<usize>,
+    ) -> Result<ToolRunResult> {
+        ReadFileTool::handle(ctx, ReadFileInput {
+            path: path.to_string(),
+            limit,
+            offset,
+        }).await
+    }
+
+    async fn run_write(
+        ctx: ToolRunContext<'_>,
+        path: &str,
+        content: &str,
+    ) -> Result<ToolRunResult> {
+        WriteFileTool::handle(ctx, WriteFileInput {
+            path: path.to_string(),
+            content: content.to_string(),
+        }).await
+    }
+
+    async fn run_edit(
+        ctx: ToolRunContext<'_>,
+        path: &str,
+        old_content: &str,
+        new_content: &str,
+    ) -> Result<ToolRunResult> {
+        EditFileTool::handle(ctx, EditFileInput {
+            path: path.to_string(),
+            old_content: old_content.to_string(),
+            new_content: new_content.to_string(),
+        }).await
+    }
+
+    async fn run_batch_edit(
+        ctx: ToolRunContext<'_>,
+        path: &str,
+        edits: &[(&str, &str)],
+    ) -> Result<ToolRunResult> {
+        let edits = edits.iter()
+            .map(|(old, new)| Replacement { old: old.to_string(), new: new.to_string() })
+            .collect();
+        BatchEditFileTool::handle(ctx, BatchEditFileInput {
+            path: path.to_string(),
+            edits,
+        }).await
+    }
+
+    async fn run_shell(ctx: ToolRunContext<'_>, command: &str) -> Result<ToolRunResult> {
+        RunShellTool::handle(ctx, RunShellInput {
+            command: command.to_string(),
+            description: "test".to_string(),
+        }).await
+    }
+
+    // read file
 
     #[tokio::test]
-    async fn test_read_file() {
-        fs::write("/tmp/huan-test/test.txt", "line 1\nline 2\nline 3\nline 4\nline 5\n").expect("failed to write test file");
+    async fn read_file_reads_all_lines() {
+        let ws = TestWorkspace::new("read-all");
+        ws.write("test.txt", "line 1\nline 2\nline 3\nline 4\nline 5\n");
 
-        let result = ReadFileTool::handle(
-            &make_workspace_context!("/tmp/huan-test"),
-            ReadFileInput { path: "test.txt".to_string(), limit: None, offset: None },
-        ).await.expect("call failed").expect("call failed");
-        assert_eq!(result, "---\nRead /tmp/huan-test/test.txt lines 1 to 5, end of file.\n---\nline 1\nline 2\nline 3\nline 4\nline 5");
-
-        let result = ReadFileTool::handle(
-            &make_workspace_context!("/tmp/huan-test"),
-            ReadFileInput { path: "test.txt".to_string(), limit: Some(3), offset: None },
-        ).await.expect("call failed").expect("call failed");
-        assert_eq!(result, "---\nRead /tmp/huan-test/test.txt lines 1 to 3, did not reach end of file.\n---\nline 1\nline 2\nline 3");
-
-        let result = ReadFileTool::handle(
-            &make_workspace_context!("/tmp/huan-test"),
-            ReadFileInput { path: "test.txt".to_string(), limit: Some(1), offset: Some(4) },
-        ).await.expect("call failed").expect("call failed");
-        // TODO this should reach
-        assert_eq!(result, "---\nRead /tmp/huan-test/test.txt lines 5 to 5, did not reach end of file.\n---\nline 5");
+        let value = expect_value(run_read(ws.ctx(), "test.txt", None, None).await.expect("read should succeed"));
+        assert_eq!(
+            value,
+            format!(
+                "---\nRead {} lines 1 to 5, end of file.\n---\nline 1\nline 2\nline 3\nline 4\nline 5",
+                ws.join("test.txt").display(),
+            ),
+        );
     }
 
     #[tokio::test]
-    async fn test_write_file() {
-        let result = WriteFileTool::handle(
-            &make_workspace_context!("/tmp/huan-test"),
-            WriteFileInput { path: "new.txt".to_string(), content: "hello\nworld\n".to_string() },
-        ).await.expect("call failed").expect("call failed");
-        assert_eq!(result, "Write to /tmp/huan-test/new.txt with 12 bytes of content.");
-        assert_eq!(fs::read_to_string("/tmp/huan-test/new.txt").expect("read failed"), "hello\nworld\n");
+    async fn read_file_respects_limit() {
+        let ws = TestWorkspace::new("read-limit");
+        ws.write("test.txt", "line 1\nline 2\nline 3\nline 4\nline 5\n");
 
-        let result = WriteFileTool::handle(
-            &make_workspace_context!("/tmp/huan-test"),
-            WriteFileInput { path: "sub/other.txt".to_string(), content: "abc".to_string() },
-        ).await.expect("call failed").expect("call failed");
-        assert_eq!(result, "Write to /tmp/huan-test/sub/other.txt with 3 bytes of content.");
-        assert_eq!(fs::read_to_string("/tmp/huan-test/sub/other.txt").expect("read failed"), "abc");
-
-        let err = WriteFileTool::handle(
-            &make_workspace_context!("/tmp/huan-test"),
-            WriteFileInput { path: "".to_string(), content: "x".to_string() },
-        ).await.unwrap_err();
-        assert_eq!(err.to_string(), "path cannot be empty");
-
-        let err = WriteFileTool::handle(
-            &make_workspace_context!("/tmp/huan-test"),
-            WriteFileInput { path: "../escape.txt".to_string(), content: "x".to_string() },
-        ).await.unwrap_err();
-        assert!(err.to_string().contains("not allow parent path component '..'"));
-    }
-
-    // basic tests of edit tool is written by edit tool!
-    #[tokio::test]
-    async fn test_edit_file() {
-        fs::write("/tmp/huan-test/edit.txt", "apple\nbanana\ncherry\n").expect("failed to write test file");
-
-        let result = EditFileTool::handle(
-            &make_workspace_context!("/tmp/huan-test"),
-            EditFileInput { path: "edit.txt".to_string(), old_content: "banana".to_string(), new_content: "durian".to_string() },
-        ).await.expect("call failed").expect("call failed");
-        assert!(result.contains("Edit /tmp/huan-test/edit.txt"));
-        assert!(result.contains("6 bytes"));
-        assert!(result.contains("6 bytes"));
-        assert_eq!(fs::read_to_string("/tmp/huan-test/edit.txt").expect("read failed"), "apple\ndurian\ncherry\n");
-
-        let err = EditFileTool::handle(
-            &make_workspace_context!("/tmp/huan-test"),
-            EditFileInput { path: "edit.txt".to_string(), old_content: "missing".to_string(), new_content: "x".to_string() },
-        ).await.unwrap_err();
-        assert!(err.to_string().contains("old-content not found"));
-
-        fs::write("/tmp/huan-test/dup.txt", "a\nb\na\n").expect("failed to write test file");
-        let err = EditFileTool::handle(
-            &make_workspace_context!("/tmp/huan-test"),
-            EditFileInput { path: "dup.txt".to_string(), old_content: "a".to_string(), new_content: "x".to_string() },
-        ).await.unwrap_err();
-        assert!(err.to_string().contains("appear multiple times"));
-
-        let err = EditFileTool::handle(
-            &make_workspace_context!("/tmp/huan-test"),
-            EditFileInput { path: "edit.txt".to_string(), old_content: "".to_string(), new_content: "x".to_string() },
-        ).await.unwrap_err();
-        assert_eq!(err.to_string(), "old-content cannot be empty");
+        let value = expect_value(run_read(ws.ctx(), "test.txt", Some(3), None).await.expect("read should succeed"));
+        assert_eq!(
+            value,
+            format!(
+                "---\nRead {} lines 1 to 3, did not reach end of file.\n---\nline 1\nline 2\nline 3",
+                ws.join("test.txt").display(),
+            ),
+        );
     }
 
     #[tokio::test]
-    async fn test_run_command() {
-        let result = RunShellTool::handle(
-            &make_workspace_context!("/tmp/huan-test"),
-            RunShellInput { command: "echo hello".to_string(), description: "test".to_string() },
-        ).await.expect("call failed").expect("call failed");
-        assert!(result.contains("exit status: 0"));
-        assert!(result.contains("stdout"));
-        assert!(result.contains("hello"));
+    async fn read_file_respects_offset() {
+        let ws = TestWorkspace::new("read-offset");
+        ws.write("test.txt", "line 1\nline 2\nline 3\nline 4\nline 5\n");
 
-        let result = RunShellTool::handle(
-            &make_workspace_context!("/tmp/huan-test"),
-            RunShellInput { command: "echo warn >&2".to_string(), description: "test".to_string() },
-        ).await.expect("call failed").expect("call failed");
-        assert!(result.contains("STDERR"));
-        assert!(result.contains("warn"));
+        let value = expect_value(run_read(ws.ctx(), "test.txt", None, Some(4)).await.expect("read should succeed"));
+        assert_eq!(
+            value,
+            format!(
+                "---\nRead {} lines 5 to 5, end of file.\n---\nline 5",
+                ws.join("test.txt").display(),
+            ),
+        );
+    }
 
-        let err = RunShellTool::handle(
-            &make_workspace_context!("/tmp/huan-test"),
-            RunShellInput { command: "false".to_string(), description: "test".to_string() },
-        ).await.expect("call failed").expect("call failed");
-        assert!(err.contains("exit status: 1"));
+    #[tokio::test]
+    async fn read_file_reports_end_of_file_at_exact_limit() {
+        let ws = TestWorkspace::new("read-exact-limit");
+        ws.write("test.txt", "line 1\nline 2\nline 3\nline 4\nline 5\n");
+
+        // Reading the last line should report that end of file was reached, even when
+        // the line limit is exhausted at the same time.
+        let value = expect_value(run_read(ws.ctx(), "test.txt", Some(1), Some(4)).await.expect("read should succeed"));
+        assert_eq!(
+            value,
+            format!(
+                "---\nRead {} lines 5 to 5, end of file.\n---\nline 5",
+                ws.join("test.txt").display(),
+            ),
+        );
+    }
+
+    #[tokio::test]
+    async fn read_file_truncates_content_over_limit() {
+        let ws = TestWorkspace::new("read-truncate");
+        ws.write("long.txt", &"a".repeat(MAX_CONTENT_BYTES + 1));
+
+        let value = expect_value(run_read(ws.ctx(), "long.txt", None, None).await.expect("read should succeed"));
+        let prefix = format!(
+            "---\nRead {} lines 1 to 1, end of file.\nTruncate content at 100kb boundary.\n---\n",
+            ws.join("long.txt").display(),
+        );
+        assert!(value.starts_with(&prefix), "unexpected header: {:?}", value.get(..prefix.len()));
+        let content = &value[prefix.len()..];
+        assert_eq!(content.len(), MAX_CONTENT_BYTES);
+        assert!(content.bytes().all(|byte| byte == b'a'));
+    }
+
+    #[tokio::test]
+    async fn read_file_errors_on_invalid_path() {
+        let ws = TestWorkspace::new("read-path-errors");
+
+        assert_tool_error(run_read(ws.ctx(), "", None, None).await, "path cannot be empty");
+        assert_tool_error(
+            run_read(ws.ctx(), "missing.txt", None, None).await,
+            &format!("failed to resolve path {}", ws.join("missing.txt").display()),
+        );
+
+        fs::create_dir(ws.join("dir")).expect("failed to create test directory");
+        assert_tool_error(
+            run_read(ws.ctx(), "dir", None, None).await,
+            &format!("{} is not a regular file", ws.join("dir").display()),
+        );
+
+        let outside = TestWorkspace::new("read-outside");
+        outside.write("secret.txt", "secret");
+        let outside_path = outside.join("secret.txt");
+        let outside_path = outside_path.to_str().expect("test path should be valid utf8");
+        assert_tool_error(
+            run_read(ws.ctx(), outside_path, None, None).await,
+            "cannot read file out of workspace",
+        );
+    }
+
+    #[tokio::test]
+    async fn read_file_errors_on_invalid_range() {
+        let ws = TestWorkspace::new("read-range-errors");
+        ws.write("test.txt", "line 1\nline 2\nline 3\n");
+
+        assert_tool_error(run_read(ws.ctx(), "test.txt", Some(0), None).await, "limit 0 out of range");
+        assert_tool_error(run_read(ws.ctx(), "test.txt", None, Some(10)).await, "offset 10 out of range");
+    }
+
+    // write file
+
+    #[tokio::test]
+    async fn write_file_creates_file_and_parent_directories() {
+        let ws = TestWorkspace::new("write-create");
+
+        let value = expect_value(run_write(ws.ctx(), "new.txt", "hello\nworld\n").await.expect("write should succeed"));
+        assert_eq!(
+            value,
+            format!("Write to {} with 12 bytes of content.", ws.join("new.txt").display()),
+        );
+        assert_eq!(ws.read("new.txt"), "hello\nworld\n");
+
+        let value = expect_value(run_write(ws.ctx(), "sub/other.txt", "abc").await.expect("write should succeed"));
+        assert_eq!(
+            value,
+            format!("Write to {} with 3 bytes of content.", ws.join("sub/other.txt").display()),
+        );
+        assert_eq!(ws.read("sub/other.txt"), "abc");
+    }
+
+    #[tokio::test]
+    async fn write_file_overwrites_existing_file() {
+        let ws = TestWorkspace::new("write-overwrite");
+        ws.write("existing.txt", "old content that is longer");
+
+        let value = expect_value(run_write(ws.ctx(), "existing.txt", "new").await.expect("write should succeed"));
+        assert_eq!(
+            value,
+            format!("Write to {} with 3 bytes of content.", ws.join("existing.txt").display()),
+        );
+        assert_eq!(ws.read("existing.txt"), "new");
+    }
+
+    #[tokio::test]
+    async fn write_file_dry_run_does_not_write() {
+        let ws = TestWorkspace::new("write-dry-run");
+
+        let result = run_write(ws.dry_ctx(), "dry.txt", "content").await.expect("dry run should succeed");
+        assert!(result.value.is_none());
+        assert!(result.metadata.is_empty());
+        assert!(!ws.exists("dry.txt"));
+    }
+
+    #[tokio::test]
+    async fn write_file_errors_on_invalid_path() {
+        let ws = TestWorkspace::new("write-path-errors");
+
+        assert_tool_error(run_write(ws.ctx(), "", "x").await, "path cannot be empty");
+        assert_tool_error(
+            run_write(ws.ctx(), "../escape.txt", "x").await,
+            "not allow parent path component '..' in provided path",
+        );
+
+        let outside = TestWorkspace::new("write-outside");
+        let outside_path = outside.join("escape.txt");
+        let outside_path = outside_path.to_str().expect("test path should be valid utf8");
+        assert_tool_error(
+            run_write(ws.ctx(), outside_path, "x").await,
+            "cannot write file out of workspace",
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_errors_on_oversized_content() {
+        let ws = TestWorkspace::new("write-content-errors");
+        let content = "x".repeat(MAX_CONTENT_BYTES + 1);
+
+        assert_tool_error(
+            run_write(ws.ctx(), "big.txt", &content).await,
+            "content size exceeds limit 100kb",
+        );
+        assert!(!ws.exists("big.txt"));
+    }
+
+    // single edit file
+
+    #[tokio::test]
+    async fn edit_file_replaces_unique_content() {
+        let ws = TestWorkspace::new("edit-replace");
+        ws.write("edit.txt", "apple\nbanana\ncherry\n");
+
+        let value = expect_value(run_edit(ws.ctx(), "edit.txt", "banana", "kiwi").await.expect("edit should succeed"));
+        assert_eq!(
+            value,
+            format!(
+                "Edit {} replace 6 bytes of content with 4 bytes of content.",
+                ws.join("edit.txt").display(),
+            ),
+        );
+        assert_eq!(ws.read("edit.txt"), "apple\nkiwi\ncherry\n");
+    }
+
+    #[tokio::test]
+    async fn edit_file_dry_run_does_not_modify_file() {
+        let ws = TestWorkspace::new("edit-dry-run");
+        ws.write("edit.txt", "apple\nbanana\ncherry\n");
+
+        let result = run_edit(ws.dry_ctx(), "edit.txt", "banana", "durian").await.expect("dry run should succeed");
+        assert!(result.value.is_none());
+        assert_eq!(ws.read("edit.txt"), "apple\nbanana\ncherry\n");
+    }
+
+    #[tokio::test]
+    async fn edit_file_errors_on_invalid_path() {
+        let ws = TestWorkspace::new("edit-path-errors");
+
+        assert_tool_error(run_edit(ws.ctx(), "", "a", "b").await, "path cannot be empty");
+        assert_tool_error(
+            run_edit(ws.ctx(), "missing.txt", "a", "b").await,
+            &format!("failed to resolve path {}", ws.join("missing.txt").display()),
+        );
+
+        fs::create_dir(ws.join("dir")).expect("failed to create test directory");
+        assert_tool_error(
+            run_edit(ws.ctx(), "dir", "a", "b").await,
+            &format!("{} is not a regular file", ws.join("dir").display()),
+        );
+
+        let outside = TestWorkspace::new("edit-outside");
+        outside.write("secret.txt", "secret");
+        let outside_path = outside.join("secret.txt");
+        let outside_path = outside_path.to_str().expect("test path should be valid utf8");
+        assert_tool_error(
+            run_edit(ws.ctx(), outside_path, "secret", "x").await,
+            "cannot read file out of workspace",
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_file_errors_on_invalid_content() {
+        let ws = TestWorkspace::new("edit-content-errors");
+        ws.write("edit.txt", "apple\nbanana\ncherry\n");
+        let long_content = "x".repeat(MAX_CONTENT_BYTES + 1);
+
+        assert_tool_error(run_edit(ws.ctx(), "edit.txt", "", "x").await, "old-content cannot be empty");
+        assert_tool_error(run_edit(ws.ctx(), "edit.txt", "banana", "").await, "new-content cannot be empty");
+        assert_tool_error(
+            run_edit(ws.ctx(), "edit.txt", &long_content, "x").await,
+            "old-content too long, how do you construct such length in a tool call?",
+        );
+        assert_tool_error(
+            run_edit(ws.ctx(), "edit.txt", "banana", &long_content).await,
+            "new-content too long, how do you construct such length in a tool call?",
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_file_errors_on_match_problems() {
+        let ws = TestWorkspace::new("edit-match-errors");
+        ws.write("edit.txt", "apple\nbanana\ncherry\n");
+
+        assert_tool_error(
+            run_edit(ws.ctx(), "edit.txt", "missing", "x").await,
+            &format!(
+                "provided old-content not found in current content of file {}",
+                ws.join("edit.txt").display(),
+            ),
+        );
+
+        ws.write("dup.txt", "a\nb\na\n");
+        assert_tool_error(
+            run_edit(ws.ctx(), "dup.txt", "a", "x").await,
+            &format!(
+                "provided old-content appear multiple times in current content of file {}",
+                ws.join("dup.txt").display(),
+            ),
+        );
+    }
+
+    // batch edit file
+
+    #[tokio::test]
+    async fn batch_edit_file_applies_non_overlapping_edits() {
+        let ws = TestWorkspace::new("batch-edit");
+        ws.write("batch.txt", "apple\nbanana\ncherry\n");
+
+        let value = expect_value(
+            run_batch_edit(ws.ctx(), "batch.txt", &[("apple", "apricot"), ("cherry", "cranberry")])
+                .await
+                .expect("batch edit should succeed"),
+        );
+        assert_eq!(
+            value,
+            format!("Edit {} replace 2 batches of content.", ws.join("batch.txt").display()),
+        );
+        assert_eq!(ws.read("batch.txt"), "apricot\nbanana\ncranberry\n");
+    }
+
+    #[tokio::test]
+    async fn batch_edit_file_handles_unsorted_edits() {
+        let ws = TestWorkspace::new("batch-edit-unsorted");
+        ws.write("batch.txt", "a\nb\n");
+
+        let value = expect_value(
+            run_batch_edit(ws.ctx(), "batch.txt", &[("b", "c"), ("a", "d")])
+                .await
+                .expect("batch edit should succeed"),
+        );
+        assert_eq!(
+            value,
+            format!("Edit {} replace 2 batches of content.", ws.join("batch.txt").display()),
+        );
+        assert_eq!(ws.read("batch.txt"), "d\nc\n");
+    }
+
+    #[tokio::test]
+    async fn batch_edit_file_dry_run_does_not_modify_file() {
+        let ws = TestWorkspace::new("batch-edit-dry-run");
+        ws.write("batch.txt", "apple\nbanana\ncherry\n");
+
+        let result = run_batch_edit(ws.dry_ctx(), "batch.txt", &[("apple", "apricot")])
+            .await
+            .expect("dry run should succeed");
+        assert!(result.value.is_none());
+        assert_eq!(ws.read("batch.txt"), "apple\nbanana\ncherry\n");
+    }
+
+    #[tokio::test]
+    async fn batch_edit_file_errors_on_invalid_path() {
+        let ws = TestWorkspace::new("batch-edit-path-errors");
+
+        assert_tool_error(run_batch_edit(ws.ctx(), "", &[("a", "b")]).await, "path cannot be empty");
+        assert_tool_error(
+            run_batch_edit(ws.ctx(), "missing.txt", &[("a", "b")]).await,
+            &format!("failed to resolve path {}", ws.join("missing.txt").display()),
+        );
+
+        fs::create_dir(ws.join("dir")).expect("failed to create test directory");
+        assert_tool_error(
+            run_batch_edit(ws.ctx(), "dir", &[("a", "b")]).await,
+            &format!("{} is not a regular file", ws.join("dir").display()),
+        );
+
+        let outside = TestWorkspace::new("batch-edit-outside");
+        outside.write("secret.txt", "secret");
+        let outside_path = outside.join("secret.txt");
+        let outside_path = outside_path.to_str().expect("test path should be valid utf8");
+        assert_tool_error(
+            run_batch_edit(ws.ctx(), outside_path, &[("secret", "x")]).await,
+            "cannot read file out of workspace",
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_edit_file_errors_on_invalid_edits() {
+        let ws = TestWorkspace::new("batch-edit-content-errors");
+        ws.write("batch.txt", "a\nb\n");
+        let long_content = "x".repeat(MAX_CONTENT_BYTES + 1);
+
+        assert_tool_error(
+            run_batch_edit(ws.ctx(), "batch.txt", &[("", "x")]).await,
+            "edits[0].old cannot be empty",
+        );
+        assert_tool_error(
+            run_batch_edit(ws.ctx(), "batch.txt", &[("a", "")]).await,
+            "edits[0].new cannot be empty",
+        );
+        assert_tool_error(
+            run_batch_edit(ws.ctx(), "batch.txt", &[(&long_content, "x")]).await,
+            "original text too long, how do you construct such length in a tool call?",
+        );
+        assert_tool_error(
+            run_batch_edit(ws.ctx(), "batch.txt", &[("a", &long_content)]).await,
+            "replacement text too long, how do you construct such length in a tool call?",
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_edit_file_errors_on_match_and_overlap_problems() {
+        let ws = TestWorkspace::new("batch-edit-match-errors");
+        ws.write("batch.txt", "apple\nbanana\ncherry\n");
+
+        assert_tool_error(
+            run_batch_edit(ws.ctx(), "batch.txt", &[("apple", "x"), ("missing", "y")]).await,
+            &format!(
+                "edits[1].old not found in current content of file {}",
+                ws.join("batch.txt").display(),
+            ),
+        );
+
+        ws.write("dup.txt", "z\nz\n");
+        assert_tool_error(
+            run_batch_edit(ws.ctx(), "dup.txt", &[("z", "y")]).await,
+            &format!(
+                "edits[0].old appear multiple times in current content of file {}",
+                ws.join("dup.txt").display(),
+            ),
+        );
+
+        ws.write("overlap.txt", "d\nc\n");
+        assert_tool_error(
+            run_batch_edit(ws.ctx(), "overlap.txt", &[("d\nc\n", "e"), ("c", "f")]).await,
+            &format!(
+                "edits overlap in current content of file {}, merge overlapping edits into one",
+                ws.join("overlap.txt").display(),
+            ),
+        );
+    }
+
+    // run shell command
+
+    #[tokio::test]
+    async fn run_shell_captures_stdout() {
+        let ws = TestWorkspace::new("shell-stdout");
+
+        let value = expect_value(run_shell(ws.ctx(), "echo hello").await.expect("shell should run"));
+        assert_eq!(
+            value,
+            "---\nRun command completed with exit status: 0, stdout 6 bytes of content\n---\nhello",
+        );
+    }
+
+    #[tokio::test]
+    async fn run_shell_captures_stderr() {
+        let ws = TestWorkspace::new("shell-stderr");
+
+        let value = expect_value(run_shell(ws.ctx(), "echo warn >&2").await.expect("shell should run"));
+        assert_eq!(
+            value,
+            concat!(
+                "---\nRun command completed with exit status: 0, stdout 0 bytes of content, ",
+                "stderr 5 bytes of content\n---\n------\nSTDERR\n------\nwarn",
+            ),
+        );
+    }
+
+    #[tokio::test]
+    async fn run_shell_captures_both_stdout_and_stderr() {
+        let ws = TestWorkspace::new("shell-both");
+
+        let value = expect_value(run_shell(ws.ctx(), "echo out; echo err >&2").await.expect("shell should run"));
+        assert_eq!(
+            value,
+            concat!(
+                "---\nRun command completed with exit status: 0, stdout 4 bytes of content, ",
+                "stderr 4 bytes of content\n---\nout\n------\nSTDERR\n------\nerr",
+            ),
+        );
+    }
+
+    #[tokio::test]
+    async fn run_shell_reports_nonzero_exit_status() {
+        let ws = TestWorkspace::new("shell-nonzero");
+
+        let value = expect_value(run_shell(ws.ctx(), "false").await.expect("shell should run"));
+        assert_eq!(
+            value,
+            "---\nRun command completed with exit status: 1, stdout 0 bytes of content\n---",
+        );
+    }
+
+    #[tokio::test]
+    async fn run_shell_runs_in_workspace_directory() {
+        let ws = TestWorkspace::new("shell-cwd");
+        let workspace = ws.path().display().to_string();
+
+        let value = expect_value(run_shell(ws.ctx(), "pwd").await.expect("shell should run"));
+        assert_eq!(
+            value,
+            format!(
+                "---\nRun command completed with exit status: 0, stdout {} bytes of content\n---\n{}",
+                workspace.len() + 1,
+                workspace,
+            ),
+        );
+    }
+
+    #[tokio::test]
+    async fn run_shell_dry_run_does_not_execute_command() {
+        let ws = TestWorkspace::new("shell-dry-run");
+
+        let result = run_shell(ws.dry_ctx(), "touch created.txt").await.expect("dry run should succeed");
+        assert!(result.value.is_none());
+        assert!(result.metadata.is_empty());
+        assert!(!ws.exists("created.txt"));
     }
 }
