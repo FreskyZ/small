@@ -34,7 +34,7 @@ There are 4 tools for upload, list, info and delete actions:
   - `file-id`: required file id
 
 Tool inputs are written as a JSON string in the `input` key of a `tool-use` content block, matching the
-builtin tools in `src/tools.rs`. The keys in the examples below use the kebab-case names advertised in the
+builtin tools in `src/tools/upload.rs`. The keys in the examples below use the kebab-case names advertised in the
 tool schema.
 
 ## Upload a File
