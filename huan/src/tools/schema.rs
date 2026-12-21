@@ -159,7 +159,6 @@ impl ToolRunResult {
 pub trait Tool {
     const NAME: &str;
     const DEFINITION: &ToolDefinition;
-
     type Input;
-    async fn handle(ctx: ToolRunContext<'_>, input: Self::Input) -> Result<ToolRunResult>;
+    async fn run(ctx: ToolRunContext<'_>, input: Self::Input) -> Result<ToolRunResult>;
 }

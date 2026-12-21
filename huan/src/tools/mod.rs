@@ -9,7 +9,7 @@ mod schema;
 mod fs;
 mod shell;
 mod web_access;
-mod upload;
+mod more_fs;
 
 #[cfg(test)]
 mod tests;
@@ -25,9 +25,14 @@ pub struct DispatchParameters<'a> {
     pub block: &'a ToolUseContentBlock,
 }
 
-// cannot dyn Tool without <Input=...>
+// // cannot dyn Tool because they have different associate type and have associate const
 // pub static ALL_TOOLS: &[&dyn Tool] = &[&ReadFileTool as &dyn Tool];
 // pub static ALL_TOOLS: &[Box<dyn Tool>] = &[Box::new(ReadFileTool)];
+
+// // to store implementations into type erased collection you need:
+// // box<dyn fn>, pin<box<dyn future>> return type, *some* send and sync, for<'a> higher ranked lifetime, and a lazylock for static collection type
+// pub static ALL_IMPLEMENTATIONS: LazyLock<HashMap<&str, Box<dyn for<'a> Fn(ToolRunContext<'a>, serde_json::Value) -> Pin<Box<dyn Future<Output = Result<ToolRunResult>> + Send>> + Send + Sync>>> = {};
+// // so the good-old look-like-sync-code explicit match based dynamic dispatch is really easy to write and understand
 
 macro_rules! declare_tools {
     ($($tool:ty,)+) => {
@@ -45,7 +50,7 @@ macro_rules! declare_tools {
         ];
         // errors returned as contentblock is going to return to model, errors returned in Err is unexpected error
         pub async fn dispatch(parameters: DispatchParameters<'_>) -> Result<Option<ToolResultContentBlock>> {
-            let runcx = schema::ToolRunContext{
+            let runcx = schema::ToolRunContext {
                 workspace: parameters.workspace,
                 api_key: parameters.api_key,
                 dry: parameters.dry,
@@ -53,7 +58,7 @@ macro_rules! declare_tools {
             let result = match parameters.block.name.as_str() {
                 $(
                 <$tool>::NAME => match serde_json::from_value(parameters.block.input.clone()) {
-                    Ok(input) => match <$tool>::handle(runcx, input).await {
+                    Ok(input) => match <$tool>::run(runcx, input).await {
                         // normal result is here
                         Ok(result) => result,
                         // let-else don't have e if you think that looks better
@@ -77,8 +82,8 @@ declare_tools!{
     shell::RunShellTool,
     web_access::WebSearchTool,
     web_access::WebFetchTool,
-    upload::DeepseekFileUploadTool,
-    upload::DeepseekFilesListTool,
-    upload::DeepseekFileInfoTool,
-    upload::DeepseekFileDeleteTool,
+    more_fs::DeepseekFileUploadTool,
+    more_fs::DeepseekFilesListTool,
+    more_fs::DeepseekFileInfoTool,
+    more_fs::DeepseekFileDeleteTool,
 }

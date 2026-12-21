@@ -8,8 +8,8 @@ use serde::Deserialize;
 use super::schema::{ToolDefinition, JsonSchema, JsonSchemaBase};
 use super::schema::{ToolRunContext, ToolRunResult, Tool};
 
-// files-api is a confusing name, so to make it distinguishable with super::fs, call this...
-// ...more fs! not really, call this upload because upload is the core tool and others are related management tools
+// files-api is a confusing name, so to make it distinguishable with tools::fs, call this...
+// ...more fs!
 // see docs/files-api.md for usage of tools defined in this module
 
 // request.send -> response text boilerplates
@@ -86,7 +86,7 @@ impl Tool for DeepseekFileUploadTool {
     };
 
     type Input = DeepseekFileUploadInput;
-    async fn handle(ctx: ToolRunContext<'_>, input: DeepseekFileUploadInput) -> Result<ToolRunResult> {
+    async fn run(ctx: ToolRunContext<'_>, input: DeepseekFileUploadInput) -> Result<ToolRunResult> {
 
         if input.path.is_empty() {
             bail!("path cannot be empty");
@@ -192,7 +192,7 @@ impl Tool for DeepseekFilesListTool {
     };
 
     type Input = DeepseekFilesListInput;
-    async fn handle(ctx: ToolRunContext<'_>, input: DeepseekFilesListInput) -> Result<ToolRunResult> {
+    async fn run(ctx: ToolRunContext<'_>, input: DeepseekFilesListInput) -> Result<ToolRunResult> {
 
         if input.after.as_deref().is_some_and(|v| v.is_empty()) {
             bail!("after cannot be empty");
@@ -246,7 +246,6 @@ impl Tool for DeepseekFilesListTool {
 }
 
 #[derive(Deserialize)]
-// TODO if you see this line and the following type without pub and the code compiles, remove redundent pub
 pub struct DeepseekFileIdInput {
     #[serde(alias = "file-id", alias = "fileId")]
     file_id: String,
@@ -264,7 +263,7 @@ impl Tool for DeepseekFileInfoTool {
     };
 
     type Input = DeepseekFileIdInput;
-    async fn handle(ctx: ToolRunContext<'_>, input: DeepseekFileIdInput) -> Result<ToolRunResult> {
+    async fn run(ctx: ToolRunContext<'_>, input: DeepseekFileIdInput) -> Result<ToolRunResult> {
 
         if input.file_id.is_empty() {
             bail!("file-id cannot be empty");
@@ -317,7 +316,7 @@ impl Tool for DeepseekFileDeleteTool {
     };
 
     type Input = DeepseekFileIdInput;
-    async fn handle(ctx: ToolRunContext<'_>, input: DeepseekFileIdInput) -> Result<ToolRunResult> {
+    async fn run(ctx: ToolRunContext<'_>, input: DeepseekFileIdInput) -> Result<ToolRunResult> {
 
         if input.file_id.is_empty() {
             bail!("file-id cannot be empty");

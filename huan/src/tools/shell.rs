@@ -29,7 +29,7 @@ impl Tool for RunShellTool {
 
     type Input = RunShellInput;
     // TODO change process operations to async and add timeout
-    async fn handle(ctx: ToolRunContext<'_>, input: RunShellInput) -> Result<ToolRunResult> {
+    async fn run(ctx: ToolRunContext<'_>, input: RunShellInput) -> Result<ToolRunResult> {
         // agent shell can be as complex as 100 crates or 100 programs,
         // and is very different between linux and windows, but the simplest version is like this
 

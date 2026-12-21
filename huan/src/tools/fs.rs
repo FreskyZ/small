@@ -31,7 +31,7 @@ impl Tool for ReadFileTool {
 
     type Input = ReadFileInput;
     // TODO change fs operations to async
-    async fn handle(ctx: ToolRunContext<'_>, input: ReadFileInput) -> Result<ToolRunResult> {
+    async fn run(ctx: ToolRunContext<'_>, input: ReadFileInput) -> Result<ToolRunResult> {
 
         if input.path.is_empty() {
             bail!("path cannot be empty");
@@ -66,8 +66,10 @@ impl Tool for ReadFileTool {
         while skipped_lines < offset {
             skipped_buffer.clear();
             match reader.read_line(&mut skipped_buffer) {
-                // unexpected early EOF
-                Ok(0) => bail!("offset {} out of range", offset),
+                // offset out of range
+                Ok(0) => return Ok(ToolRunResult::from_value(format!(
+                    "---\nRead {} out of range, file contains {} lines of content.\n---",
+                    file_path.display(), skipped_lines))),
                 Ok(_) => skipped_lines += 1,
                 // this may happen when e.g. invalid utf8
                 Err(e) => bail!("failed to read file {}: {}", file_path.display(), e),
@@ -98,16 +100,20 @@ impl Tool for ReadFileTool {
 
         let mut front_matter = String::new();
         front_matter.push_str("---\n");
-        writeln!(&mut front_matter, "Read {} lines {} to {}{}.",
-            file_path.display(), skipped_lines + 1, skipped_lines + read_lines,
-            if read_to_end { ", end of file" } else { ", did not reach end of file" })?;
-        // A, forget code point boundary
+        // do not display "read lines 1 to 0" for empty file
+        if skipped_lines + read_lines == 0 {
+            writeln!(&mut front_matter, "Read {}, file is empty.", file_path.display())?;
+        } else {
+            writeln!(&mut front_matter, "Read {} lines {} to {}{}.",
+                file_path.display(), skipped_lines + 1, skipped_lines + read_lines,
+                if read_to_end { ", end of file" } else { ", did not reach end of file" })?;
+        }
         if read_result.len() > MAX_CONTENT_BYTES {
             // don't forget code point boundary!
             read_result.truncate(read_result.floor_char_boundary(MAX_CONTENT_BYTES));
             front_matter.push_str("Truncate content at 100kb boundary.\n");
         }
-        front_matter.push_str("---\n");
+        front_matter.push_str(if skipped_lines + read_lines == 0 { "---" } else { "---\n" });
 
         Ok(ToolRunResult::from_value(format!("{}{}", front_matter, read_result.trim_ascii())))
         // read file don't dry if you have searched for it until here
@@ -135,7 +141,7 @@ impl Tool for WriteFileTool {
 
     type Input = WriteFileInput;
     // TODO change fs operations to async
-    async fn handle(ctx: ToolRunContext<'_>, input: WriteFileInput) -> Result<ToolRunResult> {
+    async fn run(ctx: ToolRunContext<'_>, input: WriteFileInput) -> Result<ToolRunResult> {
 
         if input.path.is_empty() {
             bail!("path cannot be empty");
@@ -203,7 +209,7 @@ impl Tool for EditFileTool {
 
     type Input = EditFileInput;
     // TODO change fs operations to async
-    async fn handle(ctx: ToolRunContext<'_>, input: EditFileInput) -> Result<ToolRunResult> {
+    async fn run(ctx: ToolRunContext<'_>, input: EditFileInput) -> Result<ToolRunResult> {
 
         if input.path.is_empty() {
             bail!("path cannot be empty");
@@ -237,13 +243,13 @@ impl Tool for EditFileTool {
         let original_content = fs::read_to_string(&file_path)
             .with_context(|| format!("failed to read file {}", file_path.display()))?;
         let Some(first_position) = original_content.find(&input.old_content) else {
-            bail!("provided old-content not found in current content of file {}", file_path.display());
+            bail!("provided old-content not found in original content of file {}", file_path.display());
         };
         // unwrap:
         // returned first_position is at code point boundary, and the following content
         // is exactly same as old-content, so add them still result in a code point boundary
         if original_content[first_position + input.old_content.len()..].find(&input.old_content).is_some() {
-            bail!("provided old-content appear multiple times in current content of file {}", file_path.display());
+            bail!("provided old-content appear multiple times in original content of file {}", file_path.display());
         }
 
         let mut new_content = original_content[..first_position].to_string();
@@ -299,10 +305,12 @@ impl Tool for BatchEditFileTool {
 
     type Input = BatchEditFileInput;
     // TODO change fs operations to async
-    async fn handle(ctx: ToolRunContext<'_>, input: BatchEditFileInput) -> Result<ToolRunResult> {
+    async fn run(ctx: ToolRunContext<'_>, input: BatchEditFileInput) -> Result<ToolRunResult> {
 
         if input.path.is_empty() {
             bail!("path cannot be empty");
+        } else if input.edits.is_empty() {
+            bail!("edits cannot be empty");
         }
         let file_path = ctx.workspace.join(input.path);
 
@@ -310,7 +318,7 @@ impl Tool for BatchEditFileTool {
         let file_path = fs::canonicalize(&file_path)
             .with_context(|| format!("failed to resolve path {}", file_path.display()))?;
         if !file_path.starts_with(&ctx.workspace) {
-            bail!("cannot read file out of workspace");
+            bail!("cannot edit file out of workspace");
         }
         let file_metadata = fs::metadata(&file_path)
             .with_context(|| format!("failed to stat file {}", file_path.display()))?;
@@ -330,31 +338,31 @@ impl Tool for BatchEditFileTool {
             }
         }
 
-        // you can in theory work with file object when old content and new content have same length
-        // but that's too rare I guess, so normally you always need to read all
         let original_content = fs::read_to_string(&file_path)
             .with_context(|| format!("failed to read file {}", file_path.display()))?;
 
         // collect regions against the original content, since edits never touch each other
+        // (match begin position, match end position, new content)[]
         let mut regions: Vec<(usize, usize, &str)> = Vec::with_capacity(input.edits.len());
         for (edit_index, edit) in input.edits.iter().enumerate() {
-            let Some(first_position) = original_content.find(&edit.old) else {
-                bail!("edits[{}].old not found in current content of file {}", edit_index, file_path.display());
+            let Some(match_start_position) = original_content.find(&edit.old) else {
+                bail!("edits[{}].old not found in original content of file {}", edit_index, file_path.display());
             };
+            let match_end_position = match_start_position + edit.old.len();
             // unwrap:
-            // returned first_position is at code point boundary, and the following content
-            // is exactly same as old content, so add them still result in a code point boundary
-            let last_position = first_position + edit.old.len();
-            if original_content[last_position..].find(&edit.old).is_some() {
-                bail!("edits[{}].old appear multiple times in current content of file {}", edit_index, file_path.display());
+            // returned first_position is at char boundary, and the following content
+            // is exactly same as old content, so add them still result in a char boundary
+            if original_content[match_end_position..].find(&edit.old).is_some() {
+                bail!("edits[{}].old appear multiple times in original content of file {}", edit_index, file_path.display());
             }
-            regions.push((first_position, last_position, &edit.new));
+            regions.push((match_start_position, match_end_position, &edit.new));
         }
 
         // sorted by start, check consecutive regions do not overlap: end must be <= next start
         regions.sort_by_key(|region| region.0);
+        // windows is a slice function, cannot .enumerate().windows()
         if regions.windows(2).any(|w| w[0].1 > w[1].0) {
-            bail!("edits overlap in current content of file {}, merge overlapping edits into one", file_path.display());
+            bail!("edits overlap in original content of file {}, merge overlapping edits into one", file_path.display());
         }
 
         // validation complete, end dry run here
@@ -371,13 +379,13 @@ impl Tool for BatchEditFileTool {
         let new_total_length = input.edits.iter().map(|edit| edit.new.len()).sum::<usize>();
         let old_total_length = input.edits.iter().map(|edit| edit.old.len()).sum::<usize>();
         let mut new_content = String::with_capacity(original_content.len() + new_total_length - old_total_length);
-        let mut position = 0;
-        for (first_position, last_position, new_text) in regions {
-            new_content.push_str(&original_content[position..first_position]);
+        let mut last_end_position = 0;
+        for (match_start_position, match_end_position, new_text) in regions {
+            new_content.push_str(&original_content[last_end_position..match_start_position]);
             new_content.push_str(new_text);
-            position = last_position;
+            last_end_position = match_end_position;
         }
-        new_content.push_str(&original_content[position..]);
+        new_content.push_str(&original_content[last_end_position..]);
 
         fs::write(&file_path, &new_content)
             .with_context(|| format!("failed to write file {}", file_path.display()))?;

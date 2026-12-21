@@ -88,7 +88,7 @@ impl Tool for WebSearchTool {
     };
 
     type Input = WebSearchInput;
-    async fn handle(ctx: ToolRunContext<'_>, input: WebSearchInput) -> Result<ToolRunResult> {
+    async fn run(ctx: ToolRunContext<'_>, input: WebSearchInput) -> Result<ToolRunResult> {
 
         if input.query.trim().is_empty() {
             bail!("query cannot be empty");
@@ -203,7 +203,7 @@ impl Tool for WebFetchTool {
     };
 
     type Input = WebFetchInput;
-    async fn handle(ctx: ToolRunContext<'_>, input: WebFetchInput) -> Result<ToolRunResult> {
+    async fn run(ctx: ToolRunContext<'_>, input: WebFetchInput) -> Result<ToolRunResult> {
 
         if input.url.is_empty() {
             bail!("url cannot be empty");
