@@ -4,8 +4,10 @@ use chrono::{DateTime, Utc};
 
 // in memory session structure
 
-// ATTENTION TODO don't forget to recover this in some future
-// #[cfg(test)] mod tests;
+mod parse;
+
+#[cfg(test)]
+mod tests;
 
 // you need system in role because you need system message in main message array
 // because you need multiple system messages

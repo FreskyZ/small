@@ -12,12 +12,32 @@ use crate::session::{Thinking, Role, AttachmentKind, ContentBlock, ToolResultCon
 
 // text representation, serializing and deserializing
 
-// without serde(rename), you use this
-// while this is not used in text repr, this is used in response data deserialization
-impl Serialize for Role {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
-        serializer.serialize_str(self.display())
+// split trailing whitespaces into a side map, for last line, also include trailing empty lines
+pub fn side_load_trailing_whitespaces(original_value: &str) -> (String, Vec<(usize, String)>) {
+
+    let mut b = String::new();
+    let mut records = Vec::new();
+    // this assignment of 0 will not be used, .split result has at least 1 element
+    let mut last_line_index = 0;
+    let without_last_trailing_whitespace = original_value.trim_ascii_end();
+
+    // ATTENTION not .lines() because that automatically
+    // handles \r\n and if you regard all as \n that is binary change
+    for (line_index, line) in without_last_trailing_whitespace.split('\n').enumerate() {
+        let trimmed = line.trim_ascii_end();
+        if trimmed.len() != line.len() {
+            records.push((line_index, line[trimmed.len()..].to_string()));
+        }
+        b.push_str(trimmed);
+        b.push('\n');
+        last_line_index = line_index;
     }
+    // pop last \n, it must pop something because .split result has at least 1 element
+    b.pop();
+    if without_last_trailing_whitespace.len() != original_value.len() {
+        records.push((last_line_index, original_value[without_last_trailing_whitespace.len()..].to_string()));
+    }
+    (b, records)
 }
 
 // merge trailing whitespace records into trimmed value, the records are created by side_load function
@@ -39,6 +59,14 @@ pub fn merge_trailing_whitespace_records(trimmed_value: &str, records: Vec<(usiz
         return Err(format!("side map line number out of range {:?}", records.into_iter().map(|r| r.0).collect::<Vec<_>>()));
     }
     Ok(b)
+}
+
+// without serde(rename), you use this
+// while this is not used in text repr, this is used in response data deserialization
+impl Serialize for Role {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
+        serializer.serialize_str(self.display())
+    }
 }
 
 struct CowStrDeserializeVisitor;
@@ -224,34 +252,6 @@ impl<'de> DeserializeSeed<'de> for ContentDeserializeSeed {
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error> where D: Deserializer<'de> {
         deserializer.deserialize_any(ContentDeserializeVisitor(self.0))
     }
-}
-
-// split trailing whitespaces into a side map, for last line, also include trailing empty lines
-pub fn side_load_trailing_whitespaces(original_value: &str) -> (String, Vec<(usize, String)>) {
-
-    let mut b = String::new();
-    let mut records = Vec::new();
-    // this assignment of 0 will not be used, .split result has at least 1 element
-    let mut last_line_index = 0;
-    let without_last_trailing_whitespace = original_value.trim_ascii_end();
-
-    // ATTENTION not .lines() because that automatically
-    // handles \r\n and if you regard all as \n that is binary change
-    for (line_index, line) in without_last_trailing_whitespace.split('\n').enumerate() {
-        let trimmed = line.trim_ascii_end();
-        if trimmed.len() != line.len() {
-            records.push((line_index, line[trimmed.len()..].to_string()));
-        }
-        b.push_str(trimmed);
-        b.push('\n');
-        last_line_index = line_index;
-    }
-    // pop last \n, it must pop something because .split result has at least 1 element
-    b.pop();
-    if without_last_trailing_whitespace.len() != original_value.len() {
-        records.push((last_line_index, original_value[without_last_trailing_whitespace.len()..].to_string()));
-    }
-    (b, records)
 }
 
 // to map value into value+whitespace 2 map keys, you must use a custom serialize

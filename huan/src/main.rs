@@ -7,10 +7,9 @@ use clap::Parser as _;
 use crate::session::{Ancestors, ContentBlock, Message, MessageId, Session};
 
 mod session;
-mod text_repr;
 mod sse;
 mod tools;
-mod llm;
+mod cortex;
 
 #[derive(clap::Parser)]
 #[command(name = "huan", about = "huan agent cli")]
@@ -164,8 +163,8 @@ fn get_thread(session: &Session, message_id: Option<usize>, fork_message_id: Opt
     Ok(thread)
 }
 
-fn prepare_attachment_blocks(session: &Session, workspace: &Path, thread: &[MessageId]) -> Result<Vec<llm::FileContent>> {
-    let mut results = Vec::<llm::FileContent>::new();
+fn prepare_attachment_blocks(session: &Session, workspace: &Path, thread: &[MessageId]) -> Result<Vec<cortex::FileContent>> {
+    let mut results = Vec::<cortex::FileContent>::new();
     for &message_id in thread {
         let Some(message) = &session.messages[message_id.get()] else { continue };
         for (block_index, block) in message.content.iter().enumerate() {
@@ -194,14 +193,14 @@ fn prepare_attachment_blocks(session: &Session, workspace: &Path, thread: &[Mess
                     // this is a warning
                     println!("message[{}].content[{}]: inferred ext is not same as actual ext? {} != {}", message.id, block_index, inferred_extension, actual_extension);
                 }
-                results.push(llm::FileContent { path: input_path.clone(), media_type: inferred_media_type, content });
+                results.push(cortex::FileContent { path: input_path.clone(), media_type: inferred_media_type, content });
             } else {
                 // the `infer` crate don't work with generic plain text, it only checks text files with special headers, like <DOCTYPE, <?xml and #!
                 // validate utf8 instead
                 if str::from_utf8(&content).is_err() {
                     bail!("message[{}].content[{}]: currently require valid utf8 for inline document files", message.id, block_index);
                 }
-                results.push(llm::FileContent { path: input_path.clone(), media_type: "text/plain", content });
+                results.push(cortex::FileContent { path: input_path.clone(), media_type: "text/plain", content });
             }
         }
     }
@@ -253,7 +252,7 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
 
         let result_message = if tool_use_blocks.is_empty() { // run llm step            
             let Ok(api_key) = std::env::var("HUAN_API_KEY") else { bail!("missing env var HUAN_API_KEY"); };
-            llm::send(llm::RunParameters {
+            cortex::send(cortex::RunParameters {
                 session: &session,
                 default_model_name: "deepseek-flash",
                 base_url: command.base_url.as_deref().unwrap_or("https://api.deepseek.com/anthropic"),

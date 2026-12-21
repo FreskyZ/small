@@ -1,4 +1,3 @@
-#![allow(dead_code, unused_variables)] // TODO remove
 use std::collections::HashMap;
 use std::fs;
 use std::fmt;
