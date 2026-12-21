@@ -11,6 +11,7 @@ use serde::{Serialize, Serializer, Deserialize, Deserializer};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess};
 use serde::de::{Error as DeserializeError, Visitor as DeserializeVisitor};
 use serde::ser::{SerializeMap as _, SerializeSeq as _};
+use crate::session::MessageId;
 use crate::sse::{EventStreamParser, ServerSentEvent};
 use crate::session::{AttachmentContentBlock, Role, Thinking, ToolUseContentBlock};
 use crate::session::{ContentBlock, Message, Session, ResponseMetadata, ToolResultContentBlock};
@@ -141,7 +142,8 @@ impl<'k, 'v, K, V> Serialize for MinorSerializeHelper<'k, 'v, K, V>
 }
 
 struct RequestBody<'a> {
-    thread: &'a [&'a Message],
+    messages: &'a [Option<Message>],
+    thread: &'a [MessageId],
     // &File is &Session lifetime, &referenced_files is llm::run's lifetime,
     // but it's ok to unify them to a shorter lifetime to make type definitions simpler
     files: &'a [FileContent],
@@ -154,10 +156,31 @@ impl<'a> Serialize for RequestBody<'a> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("model", self.model)?;
-        map.serialize_entry("messages", &self.thread.iter()
-            .filter(|m| !m.role.is_system())
-            .map(|m| MessageSerializeHelper{ message: *m, files: self.files }).collect::<Vec<_>>())?;
-        if let Some(system_message) = &self.thread.iter().find(|m| m.role.is_system()) {
+        // flatten system message out
+        let mut first_system_message = None;
+        let mut rendered_messages = Vec::new();
+        for &message_id in self.thread {
+            let message = self.messages[message_id.get()].as_ref().unwrap();
+            if message.system_message_ids.is_empty() {
+                rendered_messages.push(message);
+            } else {
+                let mut system_messages = message.system_message_ids.iter()
+                    .map(|id| self.messages[id.get()].as_ref().unwrap()).collect::<Vec<_>>();
+                if first_system_message.is_none() {
+                    first_system_message = Some(system_messages.pop().unwrap());
+                }
+                if message.content.iter().any(|b| b.is_tool_result()) {
+                    rendered_messages.push(message);
+                    system_messages.into_iter().for_each(|m| rendered_messages.push(m));
+                } else {
+                    system_messages.into_iter().for_each(|m| rendered_messages.push(m));
+                    rendered_messages.push(message);
+                }
+            }
+        }
+        map.serialize_entry("messages", &rendered_messages.into_iter()
+            .map(|m| MessageSerializeHelper{ message: m, files: self.files }).collect::<Vec<_>>())?;
+        if let Some(system_message) = first_system_message {
             map.serialize_entry("system", &ContentSerializeHelper{ blocks: &system_message.content, files: self.files })?;
         }
         map.serialize_entry("stream", &true)?;
@@ -770,7 +793,7 @@ pub struct RunParameters<'a> {
     // should not mut into message.request_config to change .model, so provide a default value here
     pub default_model_name: &'a str,
     pub dry: bool,
-    pub thread: Vec<&'a Message>,
+    pub thread: &'a [MessageId],
     pub files: &'a [FileContent],
 }
 // return Ok(Some) for normal result, Ok(None) for dry run
@@ -779,21 +802,22 @@ pub async fn send(parameters: RunParameters<'_>) -> Result<Option<Message>> {
     // only validate going to run message's tool names, don't reject all existing data
     static EMPTY_TOOL_NAMES: Vec<String> = Vec::new();
     // unwrap: thread is not empty
-    let thread_start_message = parameters.thread[0];
+    let thread_start_message = parameters.session.messages[parameters.thread[0].get()].as_ref().unwrap();
     let tool_names = thread_start_message.request_config.as_ref().and_then(|c| c.tool_names.as_ref()).unwrap_or(&EMPTY_TOOL_NAMES);
     let unknown_tool_names = tool_names.iter().map(|n| n.as_str())
         .filter(|n| !crate::tools::ALL_NAMES.contains(n)).collect::<Vec<_>>();
     if !unknown_tool_names.is_empty() {
-        bail!("message[{}]: unknown tool names {}", parameters.thread[0].id, unknown_tool_names.join(","));
+        bail!("message[{}]: unknown tool names {}", parameters.thread[0], unknown_tool_names.join(","));
     }
 
     let mut model = parameters.default_model_name;
     let mut thinking = Thinking::default();
     let mut title_suggestion = false;
     let mut use_file_service = false;
-    for &message in &parameters.thread {
+    for &message_id in parameters.thread {
+        let message = parameters.session.messages[message_id.get()].as_ref().unwrap();
         if let Some(request_config) = &message.request_config {
-            if message.id != parameters.thread[0].id
+            if message.id != parameters.thread[0]
                 && let Some(modified_tool_names) = &request_config.tool_names
                 && (modified_tool_names.len() != tool_names.len()
                     || modified_tool_names.iter().any(|m| !tool_names.contains(m))
@@ -806,7 +830,7 @@ pub async fn send(parameters: RunParameters<'_>) -> Result<Option<Message>> {
                 model = modified_model;
             }
             if let Some(modified_thinking) = request_config.thinking {
-                if message.id != parameters.thread[0].id
+                if message.id != parameters.thread[0]
                     && thinking.enabled() != modified_thinking.enabled()
                     && (!message.role.is_user() || message.content.iter().any(|c| c.is_tool_result()))
                 {
@@ -823,15 +847,14 @@ pub async fn send(parameters: RunParameters<'_>) -> Result<Option<Message>> {
     }
 
     // but disable title suggestion if current thread is not end with first user message
-    // unwrap: a thread must have a user message, TODO really?
-    let first_user_message_id = parameters.thread.iter().find(|m| m.role.is_user()).unwrap().id;
-    // unwrap: thread is not empty
-    if parameters.thread.last().unwrap().id != first_user_message_id {
+    // now that system messages removed from thread, this is simply length = 1
+    if parameters.thread.len() != 1 {
         title_suggestion = false;
     }
 
-    let current_message_id = parameters.thread.last().unwrap().id;
+    let current_message_id = *parameters.thread.last().unwrap();
     let request_body = RequestBody {
+        messages: &parameters.session.messages,
         thread: &parameters.thread,
         files: parameters.files,
         model, thinking, tool_names, title_suggestion,
@@ -927,8 +950,8 @@ pub async fn send(parameters: RunParameters<'_>) -> Result<Option<Message>> {
     }
 
     let response_data = integrator.data;
-    // unwrap: session.messages is not empty
-    let result_message_id = parameters.session.messages.iter().map(|m| m.id).max().unwrap() + 1;
+    // if you can always maintain session.messages max index == max message id, use this is enough for new id
+    let result_message_id = MessageId::new(parameters.session.messages.len()).unwrap();
 
     let complete_usage = serde_json::to_string(&response_data.usage.1)?;
     let mut additional = Vec::new();
@@ -940,6 +963,7 @@ pub async fn send(parameters: RunParameters<'_>) -> Result<Option<Message>> {
     Ok(Some(Message {
         id: result_message_id,
         parent_id: Some(current_message_id),
+        system_message_ids: Vec::new(),
         role: Role::Assistant,
         content: response_data.content,
         request_config: None,

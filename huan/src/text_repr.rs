@@ -1,13 +1,13 @@
-#![allow(clippy::absurd_extreme_comparisons)] // it's natural to compare <=0 when you are already validating ==0
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
+use std::path::PathBuf;
 use anyhow::Result;
 use serde::{Serialize, Serializer, Deserialize, Deserializer};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Unexpected};
 use serde::de::{Error as DeserializeError, Visitor as DeserializeVisitor};
 use serde::ser::{Error as SerializeError, SerializeMap as _, SerializeSeq as _};
-use crate::session::{Message, RequestConfig, ResponseMetadata, Session, ToolUseContentBlock};
+use crate::session::{MessageId, Message, RequestConfig, ResponseMetadata, Session, ToolUseContentBlock};
 use crate::session::{Thinking, Role, AttachmentKind, ContentBlock, ToolResultContentBlock, AttachmentContentBlock};
 
 // text representation, serializing and deserializing
@@ -444,30 +444,39 @@ impl<'de> DeserializeVisitor<'de> for MessageDeserializeVisitor {
     fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error> where A: MapAccess<'de> {
         let mut content = None;
         let mut request_config = None;
+        let mut system_message_ids = None;
         while let Some(key) = map.next_key::<&str>()? {
             match key {
                 "content" => content = Some(map.next_value_seed(ContentDeserializeSeed(self.0.role))?),
-                "request" if self.0.role.is_user() || self.0.role.is_system() =>
-                    request_config = Some(map.next_value()?),
-                // no need to deserialize additional information of completed messages
+                "system" if self.0.role.is_user() => system_message_ids = Some(map.next_value::<Vec<usize>>()?),
+                "request" if self.0.role.is_user() => request_config = Some(map.next_value()?),
+                // currently no need to read additional information of existing messages
                 "metadata" => { map.next_value::<IgnoredAny>()?; }
                 other => return Err(DeserializeError::unknown_field(other, match self.0.role {
-                    Role::System | Role::User => &["content", "request", "metadata"],
+                    Role::System => &["content", "metadata"],
+                    Role::User => &["content", "system", "request", "metadata"],
                     Role::Assistant => &["content", "metadata"],
                 })),
             }
         }
-        let Some(content) = content else { return Err(DeserializeError::missing_field("content")); };
+        let Some(content) = content else { return Err(DeserializeError::missing_field("content")) };
+        let system_message_ids = if let Some(ids) = system_message_ids {
+            let input_length = ids.len();
+            let nz_ids = ids.into_iter().filter_map(MessageId::new).collect::<Vec<_>>();
+            if input_length != nz_ids.len() { return Err(DeserializeError::custom("some system message ids are invalid")) }
+            nz_ids
+        } else { Vec::new() };
+
         let MessageDeserializeSeed{ role, id, parent_id } = self.0;
         // cannot spread with different type: ..self.0
-        Ok(Message{ role, id, parent_id, content, request_config, response_metadata: None })
+        Ok(Message{ role, id, parent_id, system_message_ids, content, request_config, response_metadata: None })
     }
 }
 #[derive(Clone)]
 struct MessageDeserializeSeed {
     role: Role,
-    id: usize,
-    parent_id: Option<usize>,
+    id: MessageId,
+    parent_id: Option<MessageId>,
 }
 impl MessageDeserializeSeed {
     // the serde::de::Error is a trait, in deserialize and visitor implementation,
@@ -477,19 +486,26 @@ impl MessageDeserializeSeed {
 
         let mut split = key[role.display().len() + 1..].trim().split('>');
         // unwrap: split have at least 1 element
-        let id = split.next().unwrap().parse().map_err(|_| E::invalid_value(Unexpected::Str(key), &"message id"))?;
-        if id <= 0 { return Err(E::invalid_value(Unexpected::Str(key), &"positive value")) }
+        let id = split.next().unwrap().parse()
+            .map_err(|_| E::invalid_value(Unexpected::Str(key), &"message id"))?;
+        let id = MessageId::new(id)
+            .ok_or_else(|| E::invalid_value(Unexpected::Str(key), &"positive value"))?;
 
         let parent_id = split.next().map(|pid| {
-            let pid = pid.parse::<usize>().map_err(|_| E::invalid_value(Unexpected::Str(key), &"message parent id"))?;
-            if pid <= 0 { return Err(E::invalid_value(Unexpected::Str(key), &"positive value")) }
-            else if id == pid { return Err(E::invalid_value(Unexpected::Str(key), &"parent id not same as message id")) }
+            let pid = pid.parse::<usize>()
+                .map_err(|_| E::invalid_value(Unexpected::Str(key), &"message parent id"))?;
+            let pid = MessageId::new(pid)
+                .ok_or_else(|| E::invalid_value(Unexpected::Str(key), &"positive value"))?;
+            if id == pid {
+                return Err(E::invalid_value(Unexpected::Str(key), &"parent id not same as message id"));
+            }
             Ok(pid)
         }).transpose()?;
 
+        // intermediate system messages (also leading system messages) are not part of
+        // message linked list but referenced by user message, should not have parent message
         if role.is_system() && parent_id.is_some() {
-            // TODO will allow system message in the middle
-            // return Err(E::invalid_value(Unexpected::Str(key), &"system message not have parent id"));
+            return Err(E::invalid_value(Unexpected::Str(key), &"system message not have parent id"));
         } else if role.is_assistant() && parent_id.is_none() {
             return Err(E::invalid_value(Unexpected::Str(key), &"assistant message to have parent id"));
         }
@@ -513,6 +529,11 @@ impl<'a> Serialize for MessageSerializeHelper<'a> {
             + if self.0.response_metadata.is_some() { 1 } else { 0 };
         let mut map = serializer.serialize_map(Some(size))?;
         map.serialize_entry("content", &ContentSerializeHelper(&self.0.content))?;
+        if !self.0.system_message_ids.is_empty() {
+            // this collect seems not efficient, and will result in block style values
+            // but currently nothing is generating such message so ok
+            map.serialize_entry("system", &self.0.system_message_ids.iter().map(|v| v.get()).collect::<Vec<_>>())?;
+        }
         if let Some(request_config) = &self.0.request_config {
             if request_config.model.is_some()
                 || request_config.thinking.is_some()
@@ -548,10 +569,16 @@ impl Message {
     }
 }
 
+struct SessionDeserializeResult {
+    name: String,
+    workspace: Option<PathBuf>,
+    // this is filled array compared to real session object's sparse array
+    messages: Vec<Message>,
+}
 struct SessionDeserializeVisitor;
 
 impl<'de> DeserializeVisitor<'de> for SessionDeserializeVisitor {
-    type Value = Session;
+    type Value = SessionDeserializeResult;
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("session")
     }
@@ -578,17 +605,18 @@ impl<'de> DeserializeVisitor<'de> for SessionDeserializeVisitor {
         }
         let name = name.ok_or_else(|| DeserializeError::missing_field("name"))?;
         if messages.is_empty() { return Err(DeserializeError::missing_field("system, user or assistant")); }
-        Ok(Session { name, workspace: workspace.unwrap_or_default(), messages })
+        Ok(SessionDeserializeResult { name, workspace, messages })
     }
 }
 // outermost struct cannot seed
-impl<'de> Deserialize<'de> for Session {
+impl<'de> Deserialize<'de> for SessionDeserializeResult {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error> where D: Deserializer<'de> {
         deserializer.deserialize_map(SessionDeserializeVisitor)
     }
 }
 
-pub fn from_str(original_value: &str) -> Result<Session> {
+// pure/static validation that only look into session data, return session and error messages
+fn validate(original_value: &str, deserialize_result: SessionDeserializeResult) -> (Session, Vec<String>) {
     let mut errors = Vec::new();
     macro_rules! raise { ($($arg:tt)*) => {{ errors.push(format!($($arg)*)); }} }
 
@@ -598,71 +626,150 @@ pub fn from_str(original_value: &str) -> Result<Session> {
         raise!("unexpected intermediate trailing whitespace, byte index {}", position);
     }
 
-    let session: Session = serde_yaml_ng::from_str(original_value)?;
+    let SessionDeserializeResult{ name, workspace, messages } = deserialize_result;
 
-    let mut message_ids = HashSet::new();
-    for message in &session.messages {
-        // 1. duplicate message id
-        if !message_ids.insert(message.id) {
+    // unwrap: validated messages is not empty
+    let sparse_array_size = messages.iter().map(|m| m.id).max().unwrap().get() + 1;
+    let mut sparse_messages = std::iter::repeat_with(|| None).take(sparse_array_size).collect::<Vec<_>>();
+    // 1. convert to sparse array
+    for message in messages {
+        // and check duplicate message id by the way
+        if sparse_messages[message.id.get()].is_some() {
             raise!("message[{}]: duplicate message id", message.id);
-        }
-
-        // 2. parent id and parent role relationship
-        if let Some(parent_id) = message.parent_id {
-            if let Some(parent_message) = session.try_get(parent_id) {
-                if !matches!((message.role, parent_message.role),
-                    | (Role::User, Role::System) | (Role::User,  Role::Assistant) | (Role::Assistant, Role::User))
-                {
-                    raise!("message[{}]: unexpected parent message role relationship, {}, {}",
-                        message.id, message.role.display(), parent_message.role.display());
-                }
-            } else {
-                raise!("message[{}]: parent-id {} not exist", message.id, parent_id);
-            }
-        }
-
-        // 3. parent id loops
-        let mut path = HashSet::new();
-        path.insert(message.id);
-        let mut next_parent_id = message.parent_id;
-        while let Some(parent_id) = next_parent_id {
-            if let Some(parent_message) = session.try_get(parent_id) {
-                if !path.insert(parent_message.id) {
-                    raise!("loop in parent relationship, path: {:?}", path);
-                    break;
-                }
-                next_parent_id = parent_message.parent_id;
-            } else { break; } // else raised error in previous step
+        } else {
+            // ???
+            // sparse_messages[message.id.get()] = Some(message);
+            let index = message.id.get();
+            sparse_messages[index] = Some(message);
         }
     }
 
-    // 6. tool use id reference
-    for message in session.messages.iter().filter(|m| m.role.is_user()) {
-        let Some(parent_id) = message.parent_id else { continue; };
-        // already raised error
-        let Some(parent_message) = session.try_get(parent_id) else { continue; };
-        // skip parent message is system
-        if parent_message.role.is_system() { continue; }
+    // ordered id of loops, e.g. 6>2>3>5>4>2 (legend: id>pid) results in loop 2,3,5,4,2
+    // then save 2,3,4,5 here for comparison, or else you need to compare 2354 == 3542 == 5423 == 4235
+    let mut reported_loops = Vec::<Vec<MessageId>>::new();
+    // 2. validate parent relationship
+    for message in sparse_messages.iter().filter_map(|m| m.as_ref()) {
+        // following validations not related to root message
+        let Some(parent_id) = message.parent_id else { continue };
 
-        let mut tool_use_ids = parent_message.content.iter().fold(HashSet::new(),
-            |mut acc, block| { if let ContentBlock::ToolUse(b) = block { acc.insert(&b.id); } acc });
+        // 2.1. report once invalid parent id
+        let Some(parent_message) = &sparse_messages[parent_id.get()] else {
+            raise!("message[{}]: parent-id {} not found", message.id, parent_id);
+            continue;
+        };
+        // 2.2. role relationship
+        if parent_message.role.is_system() {
+            raise!("message[{}]: parent message cannot be system message", message.id);
+        }
+        if !matches!((message.role, parent_message.role),
+            (Role::User,  Role::Assistant) | (Role::Assistant, Role::User))
+        {
+            raise!("message[{}]: unexpected parent message role relationship, {}>{}",
+                message.id, message.role.display(), parent_message.role.display());
+        }
+        // 2.3. parent id loop, need to do this for every node,
+        // if you start from root or leaf, may miss pure loop without any root or leaf
+        let mut path = vec![message.id];
+        let mut next_id = message.parent_id;
+        while let Some(current_id) = next_id {
+            if let Some(parent_id_position) = path.iter().position(|v| *v == current_id) {
+                // find a loop
+                // this is super complex, you'd better really have a way to trigger it
+                let r#loop = &path[parent_id_position..];
+                let formatted_loop = format!("{:?}", r#loop);
+                let mut r#loop = r#loop.iter().copied().collect::<Vec<_>>();
+                r#loop.sort_unstable();
+                if !reported_loops.iter().any(|e| e.len() == r#loop.len() && e.iter().zip(r#loop.iter()).all(|(e, n)| e == n)) {
+                    reported_loops.push(r#loop);
+                    raise!("message parent-id loop: {}", formatted_loop);
+                }
+                break;
+            }
+            // ignore invalid parent id because already raised
+            let Some(parent_message) = &sparse_messages[current_id.get()] else { continue };
+            path.push(current_id);
+            next_id = parent_message.parent_id;
+        }
+    }
+
+    // 3. tool use id reference
+    for message in sparse_messages.iter().filter_map(|m| m.as_ref()).filter(|m| m.role.is_user()) {
+
+        // don't directly skip when there is no parent-id, the message may still contain tool-result
+        let mut tool_use_ids = message.parent_id
+            // use option.and_then and unwrap_or_default effectively ignored invalid parent id by regarding as no parent id
+            .and_then(|parent_id| sparse_messages[parent_id.get()].as_ref())
+            .map(|parent_message| parent_message.content.iter().fold(HashSet::new(),
+                |mut acc, block| { if let ContentBlock::ToolUse(b) = block { acc.insert(&b.id); } acc }))
+            .unwrap_or_default();
         for (block_index, block) in message.content.iter().enumerate() {
             if let ContentBlock::ToolResult(ToolResultContentBlock{ id, .. }) = block {
                 // clippy want to use &&, but remove is a major operation and should not hide inside condition
+                // // and this comment effectively disables the warning?
                 if !tool_use_ids.remove(id) {
                     raise!("message[{}].content[{}]: tool use id not found in parent message tool use ids, {}, {:?}",
                         message.id, block_index, id, tool_use_ids);
                 }
             }
         }
-        // allow leaf user message to be incomplete
-        if session.messages.iter().any(|m| m.parent_id == Some(message.id)) && !tool_use_ids.is_empty() {
+        // while allow leaf user message to be incomplete
+        if sparse_messages.iter().filter_map(|x| x.as_ref()).any(|m| m.parent_id == Some(message.id)) && !tool_use_ids.is_empty() {
             raise!("message[{}]: parent message tool use id not fully responded, remaining {:?}", message.id, tool_use_ids);
         }
     }
 
-    if !errors.is_empty() {
-        anyhow::bail!("validation errors:\n  {}", errors.join("\n  "));
+    (Session{ name, workspace, messages: sparse_messages }, errors)
+}
+
+impl std::str::FromStr for Session {
+    type Err = anyhow::Error;
+    fn from_str(original_value: &str) -> Result<Self> {
+        let session = serde_yaml_ng::from_str(original_value)?;
+        let (session, errors) = validate(original_value, session);
+        if !errors.is_empty() {
+            anyhow::bail!("validation errors:\n  {}", errors.join("\n  "));
+        }
+        Ok(session)
     }
-    Ok(session)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_basic_compression() {
+        let input = "hello  \nworld\t\nno_trailing";
+        let (compressed, map) = side_load_trailing_whitespaces(input);
+
+        assert_eq!(compressed, "hello\nworld\nno_trailing");
+        assert_eq!(map.len(), 2);
+        assert_eq!(map[0], (0, "  ".to_string()));
+        assert_eq!(map[1], (1, "\t".to_string()));
+
+        let restored = merge_trailing_whitespace_records(&compressed, map).unwrap();
+        assert_eq!(restored, input);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn test_trailing_newlines() {
+        let input = "line1\n\n\n";
+        let (compressed, map) = side_load_trailing_whitespaces(input);
+
+        println!("compressed: {:?}", compressed);
+        println!("map: {:?}", map);
+
+        let restored = merge_trailing_whitespace_records(&compressed, map).unwrap();
+        assert_eq!(restored, input);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn test_empty_string() {
+        let input = "";
+        let (compressed, map) = side_load_trailing_whitespaces(input);
+        let restored = merge_trailing_whitespace_records(&compressed, map).unwrap();
+        assert_eq!(restored, input);
+    }
 }

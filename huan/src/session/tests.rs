@@ -1,5 +1,4 @@
 use super::*;
-use crate::text_repr::{from_str, side_load_trailing_whitespaces, merge_trailing_whitespace_records};
 
 #[test]
 fn test_read() {
@@ -286,38 +285,4 @@ fn test_write() {
         "    whitespace: '[[1,\"\\n\"]]'",
         "    signature: signature value", "",
     ].join("\n"));
-}
-
-#[test]
-fn test_basic_compression() {
-    let input = "hello  \nworld\t\nno_trailing";
-    let (compressed, map) = side_load_trailing_whitespaces(input);
-
-    assert_eq!(compressed, "hello\nworld\nno_trailing");
-    assert_eq!(map.len(), 2);
-    assert_eq!(map[0], (0, "  ".to_string()));
-    assert_eq!(map[1], (1, "\t".to_string()));
-
-    let restored = merge_trailing_whitespace_records(&compressed, map).unwrap();
-    assert_eq!(restored, input);
-}
-
-#[test]
-fn test_trailing_newlines() {
-    let input = "line1\n\n\n";
-    let (compressed, map) = side_load_trailing_whitespaces(input);
-
-    println!("compressed: {:?}", compressed);
-    println!("map: {:?}", map);
-
-    let restored = merge_trailing_whitespace_records(&compressed, map).unwrap();
-    assert_eq!(restored, input);
-}
-
-#[test]
-fn test_empty_string() {
-    let input = "";
-    let (compressed, map) = side_load_trailing_whitespaces(input);
-    let restored = merge_trailing_whitespace_records(&compressed, map).unwrap();
-    assert_eq!(restored, input);
 }

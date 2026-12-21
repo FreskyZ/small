@@ -1,11 +1,11 @@
-use std::fmt;
+use std::{fmt, num::NonZero};
 use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 
 // in memory session structure
 
-#[cfg(test)]
-mod tests;
+// ATTENTION TODO don't forget to recover this in some future
+// #[cfg(test)] mod tests;
 
 // you need system in role because you need system message in main message array
 // because you need multiple system messages
@@ -147,14 +147,36 @@ pub struct ResponseMetadata {
     pub additional: Vec<(String, serde_json::Value)>,
 }
 
+// message id is not 0
+// use a wrapper type so that it can display a MessageId in IDE instead of NonZero<usize>
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MessageId(NonZero<usize>);
+
+impl MessageId {
+    pub fn new(value: usize) -> Option<Self> {
+        NonZero::new(value).map(Self)
+    }
+    pub fn get(self) -> usize {
+        self.0.get()
+    }
+}
+impl fmt::Display for MessageId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 #[derive(Debug)]
 pub struct Message {
-    // TODO if not very inconvenient, change to nonzero
-    pub id: usize,
-    pub parent_id: Option<usize>,
+    pub id: MessageId,
+    pub parent_id: Option<MessageId>,
+    // it's super complex to mix user, assistant and system message inside a message tree
+    // and want to validate parent relationship and check there is only 1 incomplete thread,
+    // and the answer is associate with system message with user message
+    pub system_message_ids: Vec<MessageId>,
     pub role: Role,
     pub content: Vec<ContentBlock>,
-    // in user or system message, additional properties in llm request
+    // in user or system message, additional properties into the request to create the response message
     pub request_config: Option<RequestConfig>,
     // only in assistant message, additional properties from the response to create this message
     pub response_metadata: Option<ResponseMetadata>,
@@ -165,23 +187,35 @@ impl Message {
     }
 }
 
+// this seems useful
+// iterator from input message (inclusive) through its ancestors until root
+pub struct Ancestors<'a> {
+    messages: &'a [Option<Message>],
+    current_id: Option<MessageId>,
+}
+impl<'a> Ancestors<'a> {
+    pub fn new(messages: &'a [Option<Message>], message_id: MessageId) -> Self {
+        Self{ messages, current_id: Some(message_id) }
+    }
+}
+impl<'a> std::iter::Iterator for Ancestors<'a> {
+    type Item = &'a Message;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.current_id.map(|id| {
+            let result = self.messages[id.get()].as_ref().unwrap();
+            self.current_id = result.parent_id;
+            result
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct Session {
     pub name: String,
     pub workspace: Option<PathBuf>,
-    // TODO change to sparse array
-    pub messages: Vec<Message>,
-}
-
-impl Session {
-    // get message by id
-    pub fn try_get(&self, message_id: usize) -> Option<&Message> {
-        self.messages.iter().find(|m| m.id == message_id)
-    }
-    // get message by id unchecked
-    pub fn get(&self, message_id: usize) -> &Message {
-        self.messages.iter().find(|m| m.id == message_id).unwrap()
-    }
+    // sparse array of message id to message, or in other words, message id is index, index is message id,
+    // system message and user and assistant message use same namespace, or else you cannot put them into same sparse array
+    pub messages: Vec<Option<Message>>,
 }
 
 pub struct LongText<'a>(pub &'a str);

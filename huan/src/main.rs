@@ -4,8 +4,7 @@ use std::path::PathBuf;
 use anyhow::{Context as _, Result, bail};
 use chrono::Utc;
 use clap::Parser as _;
-
-use crate::session::{ContentBlock, Message, Session};
+use crate::session::{Ancestors, ContentBlock, Message, MessageId, Session};
 
 mod session;
 mod text_repr;
@@ -39,10 +38,11 @@ enum Command {
 
 #[derive(clap::Args, Debug)]
 struct RunCommand {
-    #[arg(short, long, help = "select a thread with message id", value_name = "ID")]
+    #[arg(short, long = "message", value_name = "ID",
+        help = "select a thread with message id", conflicts_with = "fork_message_id")]
     message_id: Option<usize>,
-    #[arg(long, help = "fork from exact message id", requires = "message_id")]
-    fork: bool,
+    #[arg(long = "fork", value_name = "ID", help = "fork from message id", conflicts_with = "message_id")]
+    fork_message_id: Option<usize>,
     #[arg(long, help = "default to dry run, stop before any web request or tool")]
     not_dry: bool,
     #[arg(long, help = "llm conversation api base url", value_name = "URL")]
@@ -104,90 +104,70 @@ fn handle_new_session_file(file_path: Option<String>) -> Result<()> {
     Ok(())
 }
 
-fn get_thread_to_fork(session: &Session, message_id: Option<usize>) -> Result<Vec<usize>> {
+fn get_thread(session: &Session, message_id: Option<usize>, fork_message_id: Option<usize>) -> Result<Vec<MessageId>> {
 
-    let Some(message_id) = message_id else {
-        bail!("explicit message id is required to fork");
-    };
-    let Some(message) = session.try_get(message_id) else {
-        bail!("message id {} not found", message_id);
-    };
-    // must be user or incomplete assistant message
-    // condition is not (user or incompelte assistant message)
-    // = !(user || (assistant && has tool use))
-    // = !user && (!assistant || !has tool use)
-    // = (!user && !assistant) || (!user && !has tool use)
-    // = system || ((system || assistant) && !has tool use)
-    // = system || (system && !has tool use) || (assistant && !has tool use), while system always !hastooluse, and the last part is .iscompleteturn
-    // = system || .is_complete_turn
-    if message.role.is_system() || message.is_complete_turn() {
-        bail!("forking message id must be user message or incomplete assistant message")
-    }
-    let mut thread = vec![message.id];
-    let mut cursor = message;
-    while let Some(parent_id) = cursor.parent_id {
-        cursor = session.get(parent_id); // unwrap: validated parent_id exists
-        thread.push(cursor.id);
-    }
-    // don't forget to reverse
-    thread.reverse();
-    Ok(thread)
-}
-fn find_thread(session: &Session, thread_indicator: Option<usize>) -> Result<Vec<usize>> {
-
-    // find single incomplete thread
-    // if no thread indicator, all threads in the session must have exactly 1 incomplete
-    // if have thread indicator, all thread containing the message id must have exactly 1 incomplete
-    let mut incomplete_threads = Vec::new();
-    let starting_messages = if let Some(message_id) = thread_indicator {
-        let indicator = session.try_get(message_id)
-            .ok_or_else(|| anyhow::anyhow!("message id {} not found", message_id))?;
-        vec![indicator]
-    } else {
-        session.messages.iter().filter(|m| m.parent_id.is_none()).collect()
-    };
-    // already validated there is no loop in any parent message relationship
-    // any message have at most 1 parent message, the trees rooted with these messages won't overlap
-    for start_message in starting_messages {
-        // collect path for start message if it is not absolute root
-        let mut start_message_path = vec![start_message.id];
-        let mut cursor = start_message;
-        while let Some(parent_id) = cursor.parent_id {
-            cursor = session.get(parent_id); // unwrap: validated parent_id exists
-            start_message_path.push(cursor.id);
+    let thread_tail = if let Some(message_id) = fork_message_id {
+        let Some(message_id) = MessageId::new(message_id) else { bail!("invalid message id {}", message_id) };
+        let Some(message) = &session.messages[message_id.get()] else { bail!("fork message id {} not found", message_id) };
+        // input message id may be a system message
+        if message.role.is_system() || message.is_complete_turn() {
+            bail!("fork message id must be user message or incomplete assistant message");
         }
-        // don't forget to reverse
-        start_message_path.reverse();
-        // and then bfs without recursion
-        let mut stack = vec![(start_message, start_message_path)];
-        while let Some((current, path)) = stack.pop() {
-            let child_messages = session.messages.iter()
-                .filter(|m| m.parent_id == Some(current.id)).collect::<Vec<_>>();
-            if child_messages.is_empty() {
-                // conditionally push here is easier than filter later
-                if !current.is_complete_turn() { incomplete_threads.push(path); }
-            } else {
-                stack.extend(child_messages.into_iter().map(|m| (m, { let mut p = path.clone(); p.push(m.id); p })));
+        // and the current known segment of thread is the message id
+        vec![message_id]
+    } else {
+        // remainings: (node: message id, path: message id[])[]
+        let mut remainings = if let Some(message_id) = message_id {
+            let Some(message_id) = MessageId::new(message_id) else { bail!("invalid message id {}", message_id) };
+            let Some(message) = &session.messages[message_id.get()] else { bail!("message id {} not found", message_id) };
+            // input message id may be a system message
+            if message.role.is_system() { bail!("cannot select a system message"); }
+            vec![(message_id, vec![message_id])]
+        } else {
+            // don't forget to exclude system message, and assistant message must have parent id, so filter by is user
+            session.messages.iter().filter_map(|m| m.as_ref())
+                .filter(|m| m.role.is_user() && m.parent_id.is_none()).map(|m| (m.id, vec![m.id])).collect()
+        };
+        let mut candidates = Vec::new();
+        while let Some((node, path)) = remainings.pop() {
+            let mut has_child = false;
+            for child in session.messages.iter().filter_map(|m| m.as_ref()).filter(|m| m.parent_id == Some(node)) {
+                has_child = true;
+                let mut child_path = path.clone();
+                child_path.push(child.id);
+                remainings.push((child.id, child_path));
+            }
+            if !has_child {
+                // unwrap: node is always valid
+                let message = session.messages[node.get()].as_ref().unwrap();
+                // walk though message tree start from non-system message will not result in system message
+                if !message.is_complete_turn() { candidates.push(path); }
             }
         }
-    }
-    
-    let given = if thread_indicator.is_some() { " given thread indicator message id" } else { "" };
-    if incomplete_threads.is_empty() {
-        bail!("cannot determine which thread to run{} because all threads are completed", given);
-    } else if incomplete_threads.len() > 1 {
-        println!("incomplete threads:");
-        incomplete_threads.iter().for_each(|t| println!("  {}", t.iter().map(|id| id.to_string()).collect::<Vec<_>>().join("<")));
-        bail!("cannot determine which thread to run{} because multiple threads are incompleted", given);
-    }
-    // unwrap: validated length
-    Ok(incomplete_threads.pop().unwrap())
+        let given = if message_id.is_some() { " given thread indicator message id" } else { "" };
+        if candidates.is_empty() {
+            bail!("cannot determine which thread to run{} because all threads are completed", given);
+        } else if candidates.len() > 1 {
+            println!("candidate threads:");
+            candidates.iter().for_each(|t| println!("  {}", t.iter().map(|id| id.to_string()).collect::<Vec<_>>().join("<")));
+            bail!("cannot determine which thread to run{} because multiple threads are incompleted", given);
+        }
+        candidates.pop().unwrap() // unwrap: validated length
+    };
+
+    // thread_tail is not empty because branch 1 must have 1 element,
+    // branch 2 data get from remainings path, which path start from length 1 and will only append
+    let mut thread = Ancestors::new(&session.messages, thread_tail[0]).map(|m| m.id).collect::<Vec<_>>();
+    thread.reverse();
+    // don't forget ancestors iterator include the input message id
+    thread.extend(thread_tail.into_iter().skip(1));
+    Ok(thread)
 }
 
-fn prepare_attachment_blocks(session: &Session, workspace: &Path, thread: &[usize]) -> Result<Vec<llm::FileContent>> {
+fn prepare_attachment_blocks(session: &Session, workspace: &Path, thread: &[MessageId]) -> Result<Vec<llm::FileContent>> {
     let mut results = Vec::<llm::FileContent>::new();
     for &message_id in thread {
-        let message = session.get(message_id);
+        let Some(message) = &session.messages[message_id.get()] else { continue };
         for (block_index, block) in message.content.iter().enumerate() {
             let ContentBlock::Attachment(block) = block else { continue };
             // skip file id and url
@@ -216,7 +196,8 @@ fn prepare_attachment_blocks(session: &Session, workspace: &Path, thread: &[usiz
                 }
                 results.push(llm::FileContent { path: input_path.clone(), media_type: inferred_media_type, content });
             } else {
-                // the crate called infer don't work with generic plain text, it only checks text files with special headers, like <DOCTYPE, <?xml and #!
+                // the `infer` crate don't work with generic plain text, it only checks text files with special headers, like <DOCTYPE, <?xml and #!
+                // validate utf8 instead
                 if str::from_utf8(&content).is_err() {
                     bail!("message[{}].content[{}]: currently require valid utf8 for inline document files", message.id, block_index);
                 }
@@ -232,14 +213,8 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
     println!("input path {}", session_file_path.display());
 
     let mut session_text = fs::read_to_string(&session_file_path)?;
-    let mut session = text_repr::from_str(&session_text)?;
+    let mut session: Session = session_text.parse()?;
     println!("read session {}", session.name);
-
-    let mut thread = if command.fork {
-        get_thread_to_fork(&session, command.message_id)?
-    } else {
-        find_thread(&session, command.message_id)?
-    };
 
     let mut workspace = session_file_path.parent().unwrap().to_owned();
     // push session.workspace into session file parent directory, works for both
@@ -247,14 +222,18 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
     // or explicit relative path (session file is part of project directory while project directory may move)
     if let Some(explicit_workspace) = &session.workspace { workspace.push(explicit_workspace); }
     let workspace = fs::canonicalize(workspace)?;
+    println!("workspace {}", workspace.display());
+
+    // determine a message linked list to run
+    let mut thread = get_thread(&session, command.message_id, command.fork_message_id)?;
 
     // this is currently immutable, will not add new file content block in the middle of a turn
-    let files = prepare_attachment_blocks(&session, &workspace, &thread)?;
+    let inline_files = prepare_attachment_blocks(&session, &workspace, &thread)?;
 
     /* THE LOOP */ loop {
         // unwrap: thread is not empty
         // unwrap: id in thread all comes from real message object's id
-        let current_message = session.get(*thread.last().unwrap());
+        let current_message = session.messages[thread.last().unwrap().get()].as_ref().unwrap();
         println!("run message {}", current_message);
 
         let tool_use_blocks = if current_message.role.is_assistant() {
@@ -262,7 +241,7 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
                 .filter_map(|b| match b { ContentBlock::ToolUse(r#use) => Some(r#use), _ => None }).collect()
         } else if /* is user && */ let Some(parent_id) = current_message.parent_id {
             // unwrap: validated parent id exist
-            let parent_message = session.get(parent_id);
+            let parent_message = session.messages[parent_id.get()].as_ref().unwrap();
             parent_message.content.iter().filter_map(|b| match b {
                 ContentBlock::ToolUse(r#use) if !current_message.content.iter()
                     .any(|b| matches!(b, ContentBlock::ToolResult(result) if r#use.id == result.id)) => Some(r#use),
@@ -280,12 +259,11 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
                 base_url: command.base_url.as_deref().unwrap_or("https://api.deepseek.com/anthropic"),
                 api_key: &api_key,
                 dry: !command.not_dry,
-                thread: thread.iter().map(|&id| session.get(id)).collect(),
-                files: &files,
+                thread: &thread,
+                files: &inline_files,
             }).await?
         } else { // run tool call step
             let api_key = std::env::var("HUAN_API_KEY").map(|v| v.to_string()).ok();
-            println!("workspace: {}", workspace.display());
 
             let results = futures::future::try_join_all(tool_use_blocks.into_iter().map(|block|
                 tools::dispatch(tools::DispatchParameters { workspace: &workspace, api_key: api_key.as_deref(), dry: !command.not_dry, block })
@@ -299,11 +277,13 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
                     // in text representation which will cause validation error if you forget to manually merge them
                     current_message.id
                 } else {
-                    session.messages.iter().map(|m| m.id).max().unwrap() + 1
+                    // if you can always maintain session.messages max index == max message id, use this is enough for new id
+                    MessageId::new(session.messages.len()).unwrap()
                 };
                 Some(Message {
                     id: result_message_id,
                     parent_id: Some(current_message.id),
+                    system_message_ids: Vec::new(),
                     role: session::Role::User,
                     content: results.into_iter().filter_map(|x| x).map(ContentBlock::ToolResult).collect(),
                     request_config: None,
@@ -317,6 +297,7 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
             return Ok(());
         };
         println!("result message {}", result_message);
+        let end_turn = result_message.is_complete_turn();
         
         let result_message_text = result_message.to_string()?;
         session_text.push('\n');
@@ -329,19 +310,14 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
 
         if current_message.role.is_user() && result_message.role.is_user() {
             println!("this step completes incompleted tool-result message, for now you have to manually merge them");
-            // no update to thread and modify existing message
-            let current_message_id = current_message.id;
-            let current_message = session.messages.iter_mut().find(|m| m.id == current_message_id).unwrap();
-            current_message.content.extend(result_message.content);
+            break;
         } else {
             thread.push(result_message.id);
-            session.messages.push(result_message);
+            // if you can always maintain session.messages max index == max message id, use this is enough for saving new message
+            session.messages.push(Some(result_message));
         }
 
-        // unwrap: just pushed
-        if session.messages.last().unwrap().is_complete_turn() {
-            println!("end turn"); break;
-        }
+        if end_turn { println!("end turn"); break; }
         print!("Continue? ");
         std::io::stdout().flush()?; // don't forget print without newline need flush
         let mut cli_input = String::new();
