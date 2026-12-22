@@ -10,7 +10,7 @@ use serde::ser::{Error as SerializeError, SerializeMap as _, SerializeSeq as _};
 use crate::session::{MessageId, Message, RequestConfig, ResponseMetadata, Session, ToolUseContentBlock};
 use crate::session::{Thinking, Role, AttachmentKind, ContentBlock, ToolResultContentBlock, AttachmentContentBlock};
 
-// text representation, serializing and deserializing
+// session text representation, serializing and deserializing, see also docs/text-format.md
 
 // split trailing whitespaces into a side map, for last line, also include trailing empty lines
 pub fn side_load_trailing_whitespaces(original_value: &str) -> (String, Vec<(usize, String)>) {
@@ -42,8 +42,22 @@ pub fn side_load_trailing_whitespaces(original_value: &str) -> (String, Vec<(usi
 
 // merge trailing whitespace records into trimmed value, the records are created by side_load function
 pub fn merge_trailing_whitespace_records(trimmed_value: &str, records: Vec<(usize, String)>) -> Result<String, String> {
+
+    let mut line_numbers = records.iter().map(|v| v.0).collect::<Vec<_>>();
+    line_numbers.sort_unstable();
+    line_numbers.dedup();
+    if line_numbers.len() != records.len() {
+        return Err("duplicate line number, how do you make that?".to_string());
+    }
+
     let mut b = String::new();
     let mut records = records;
+    // empty trimmed value still represents a single empty line, which .lines() does not yield
+    if trimmed_value.is_empty() {
+        if let Some(record_index) = records.iter().position(|r| r.0 == 0) {
+            b.push_str(&records.remove(record_index).1);
+        }
+    }
     // NOTE this can \n because the content is guaranteed to \n
     for (line_index, line) in trimmed_value.lines().enumerate() {
         b.push_str(line);
@@ -53,10 +67,12 @@ pub fn merge_trailing_whitespace_records(trimmed_value: &str, records: Vec<(usiz
         }
         b.push('\n');
     }
-    // pop last redundent newline
-    b.pop();
+    // pop last redundent newline, only when the loop added one
+    if !trimmed_value.is_empty() {
+        b.pop();
+    }
     if !records.is_empty() {
-        return Err(format!("side map line number out of range {:?}", records.into_iter().map(|r| r.0).collect::<Vec<_>>()));
+        return Err(format!("side map line numbers out of range: {:?}", records.into_iter().map(|r| r.0).collect::<Vec<_>>()));
     }
     Ok(b)
 }
@@ -139,16 +155,18 @@ impl<'de> DeserializeVisitor<'de> for ContentBlockDeserializeVisitor {
                 "value" if matches!(kind, Some("text" | "think" | "tool-result")) =>
                     value = Some(map.next_value_seed(CowStrDeserializeSeed)?),
                 // whitespace records is inline json
-                "whitespace" if matches!(kind, Some("text" | "think" | "tool-result")) =>
-                    whitespace = Some(serde_json::from_str::<Vec<(usize, String)>>(map.next_value::<&str>()?)
-                        .map_err(|e| DeserializeError::invalid_value(Unexpected::Str(&format!("{}", e)), &"valid json value"))?),
+                "whitespace" if matches!(kind, Some("text" | "think" | "tool-result")) => {
+                    let text = map.next_value::<&str>()?;
+                    whitespace = Some(serde_json::from_str::<Vec<(usize, String)>>(text)
+                        .map_err(|e| DeserializeError::custom(format!("invalid json value \"{}\", error: {}", text, e)))?);
+                }
                 "signature" if kind == Some("think") => signature = Some(map.next_value()?),
                 "id" if matches!(kind, Some("image" | "document")) => file_id = Some(map.next_value()?),
                 "url" if matches!(kind, Some("image" | "document")) => file_url = Some(map.next_value()?),
                 "path" if matches!(kind, Some("image" | "document")) => file_path = Some(map.next_value()?),
                 "id" if matches!(kind, Some("tool-use" | "tool-result")) => tool_use_id = Some(map.next_value()?),
                 // tool use input is inline json
-                "input" if kind == Some("tool-use") =>
+                "input" if kind == Some("tool-use") => {
                     // // not this, sometimes underlying deserializer cannot provide a borrowed string,
                     // // like when there is escape in the original text
                     // tool_use_input = Some(serde_json::from_str::<serde_json::Value>(map.next_value::<&str>()?)
@@ -157,9 +175,11 @@ impl<'de> DeserializeVisitor<'de> for ContentBlockDeserializeVisitor {
                     // tool_use_input = Some(serde_json::from_str::<serde_json::Value>(map.next_value::<Cow<str>>()?.as_ref())
                     // // the correct answer is this, serde has impl Deserializer for Cow<str>,
                     // // and has #[serde(borrow)] for Cow<str> struct fields, but don't have this, why?
-                    tool_use_input = Some(serde_json
-                        ::from_str::<serde_json::Value>(map.next_value_seed(CowStrDeserializeSeed)?.as_ref())
-                        .map_err(|e| DeserializeError::invalid_value(Unexpected::Str(&format!("{}", e)), &"valid json value"))?),
+                    let text = map.next_value_seed(CowStrDeserializeSeed)?;
+                    tool_use_input = Some(serde_json::from_str::<serde_json::Value>(text.as_ref())
+                        // invalid json value \"not json\", error: expected ident at line 1 column 2
+                        .map_err(|e| DeserializeError::custom(format!("invalid json value \"{}\", error: {}", text, e)))?);
+                }
                 // no need to precisely read tool execution metadata
                 "metadata" if kind == Some("tool-result") => { map.next_value::<IgnoredAny>()?; },
                 other => return Err(DeserializeError::unknown_field(other, match kind {
@@ -184,19 +204,19 @@ impl<'de> DeserializeVisitor<'de> for ContentBlockDeserializeVisitor {
             return Ok(ContentBlock::ToolUse(ToolUseContentBlock{ id, name, input }));
         // attachment don't use value, process first, too
         } else if matches!(kind, "image" | "document") {
-            let kind = if kind == "image" { AttachmentKind::Image } else { AttachmentKind::Document };
             if file_id.is_none() && file_url.is_none() && file_path.is_none() {
-                return Err(DeserializeError::missing_field("at least one of id, url or path"));
+                return Err(DeserializeError::custom(format!("{} content require at least one of id, url or path", kind)));
             }
+            let kind = if kind == "image" { AttachmentKind::Image } else { AttachmentKind::Document };
             return Ok(ContentBlock::Attachment(AttachmentContentBlock { kind, file_id, url: file_url, file_path }));
         }
 
         // check value before whitespace don't have trailing whitespaces
         let Some(value) = value else { return Err(DeserializeError::missing_field("value")) };
         if value.trim_ascii_end().len() != value.len() {
-            return Err(DeserializeError::invalid_value(Unexpected::Str("trailing whitespaces"), &"none"));
+            return Err(DeserializeError::custom("unexpected trailing whitespace in text content"));
         } else if let Some(position) = value.find(" \n") {
-            return Err(DeserializeError::invalid_value(Unexpected::Str(&format!("intermediate trailing whitespaces, {}", position)), &"none"));
+            return Err(DeserializeError::custom(format!("unexpected intermediate trailing whitespace at byte position {}", position)));
         }
         // then merge whitespace records
         let value = if let Some(whitespace) = whitespace {
@@ -234,6 +254,10 @@ impl<'de> DeserializeVisitor<'de> for ContentDeserializeVisitor {
     type Value = Vec<ContentBlock>;
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("message content")
+    }
+    // accept numbers so that I can write 1 for not important content
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> where E: DeserializeError {
+        Ok(vec![ContentBlock::Text{ name: None, value: v.to_string() }])
     }
     fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> where E: DeserializeError {
         Ok(vec![ContentBlock::Text{ name: None, value: v.to_string() }])
@@ -463,7 +487,7 @@ impl<'de> DeserializeVisitor<'de> for MessageDeserializeVisitor {
         let system_message_ids = if let Some(ids) = system_message_ids {
             let input_length = ids.len();
             let nz_ids = ids.into_iter().filter_map(MessageId::new).collect::<Vec<_>>();
-            if input_length != nz_ids.len() { return Err(DeserializeError::custom("some system message ids are invalid")) }
+            if input_length != nz_ids.len() { return Err(DeserializeError::custom("contains invalid system id")) }
             nz_ids
         } else { Vec::new() };
 
@@ -487,15 +511,15 @@ impl MessageDeserializeSeed {
         let mut split = key[role.display().len() + 1..].trim().split('>');
         // unwrap: split have at least 1 element
         let id = split.next().unwrap().parse()
-            .map_err(|_| E::invalid_value(Unexpected::Str(key), &"message id"))?;
+            .map_err(|_| E::custom("invalid message id, expected positive integer"))?;
         let id = MessageId::new(id)
-            .ok_or_else(|| E::invalid_value(Unexpected::Str(key), &"positive value"))?;
+            .ok_or_else(|| E::custom("invalid message id 0, expected positive value"))?;
 
         let parent_id = split.next().map(|pid| {
             let pid = pid.parse::<usize>()
-                .map_err(|_| E::invalid_value(Unexpected::Str(key), &"message parent id"))?;
+                .map_err(|_| E::custom("invalid message parent id, expected positive integer"))?;
             let pid = MessageId::new(pid)
-                .ok_or_else(|| E::invalid_value(Unexpected::Str(key), &"positive value"))?;
+                .ok_or_else(|| E::custom("invalid parent message id 0, expected positive value"))?;
             if id == pid {
                 return Err(E::invalid_value(Unexpected::Str(key), &"parent id not same as message id"));
             }
@@ -505,9 +529,9 @@ impl MessageDeserializeSeed {
         // intermediate system messages (also leading system messages) are not part of
         // message linked list but referenced by user message, should not have parent message
         if role.is_system() && parent_id.is_some() {
-            return Err(E::invalid_value(Unexpected::Str(key), &"system message not have parent id"));
+            return Err(E::custom("system message can not have parent id"));
         } else if role.is_assistant() && parent_id.is_none() {
-            return Err(E::invalid_value(Unexpected::Str(key), &"assistant message to have parent id"));
+            return Err(E::custom("assistant message must have parent id"));
         }
         Ok(MessageDeserializeSeed{ role, id, parent_id })
     }
@@ -569,11 +593,11 @@ impl Message {
     }
 }
 
-struct SessionDeserializeResult {
-    name: String,
-    workspace: Option<PathBuf>,
+pub struct SessionDeserializeResult {
+    pub name: String,
+    pub workspace: Option<PathBuf>,
     // this is filled array compared to real session object's sparse array
-    messages: Vec<Message>,
+    pub messages: Vec<Message>,
 }
 struct SessionDeserializeVisitor;
 
@@ -599,12 +623,13 @@ impl<'de> DeserializeVisitor<'de> for SessionDeserializeVisitor {
                 } else if key.starts_with("assistant ") {
                     Role::Assistant
                 } else {
-                    return Err(DeserializeError::unknown_field(key, &["name", "system", "user", "assistant"]));
+                    return Err(DeserializeError::unknown_field(key,
+                        &["name", "workspace", "metadata", "system", "user", "assistant"]));
                 }, key)?)?),
             }
         }
         let name = name.ok_or_else(|| DeserializeError::missing_field("name"))?;
-        if messages.is_empty() { return Err(DeserializeError::missing_field("system, user or assistant")); }
+        if messages.is_empty() { return Err(DeserializeError::custom("missing system, user or assistant message")); }
         Ok(SessionDeserializeResult { name, workspace, messages })
     }
 }
@@ -616,7 +641,7 @@ impl<'de> Deserialize<'de> for SessionDeserializeResult {
 }
 
 // pure/static validation that only look into session data, return session and error messages
-fn validate(original_value: &str, deserialize_result: SessionDeserializeResult) -> (Session, Vec<String>) {
+pub fn validate(original_value: &str, deserialize_result: SessionDeserializeResult) -> (Session, Vec<String>) {
     let mut errors = Vec::new();
     macro_rules! raise { ($($arg:tt)*) => {{ errors.push(format!($($arg)*)); }} }
 
@@ -652,16 +677,16 @@ fn validate(original_value: &str, deserialize_result: SessionDeserializeResult) 
         // following validations not related to root message
         let Some(parent_id) = message.parent_id else { continue };
 
-        // 2.1. report once invalid parent id
-        let Some(parent_message) = &sparse_messages[parent_id.get()] else {
+        // 2.1. report once invalid parent id,
+        // use .get because input id may be outside of sparse array
+        let Some(parent_message) = sparse_messages.get(parent_id.get()).and_then(|m| m.as_ref()) else {
             raise!("message[{}]: parent-id {} not found", message.id, parent_id);
             continue;
         };
         // 2.2. role relationship
         if parent_message.role.is_system() {
             raise!("message[{}]: parent message cannot be system message", message.id);
-        }
-        if !matches!((message.role, parent_message.role),
+        } else if !matches!((message.role, parent_message.role),
             (Role::User,  Role::Assistant) | (Role::Assistant, Role::User))
         {
             raise!("message[{}]: unexpected parent message role relationship, {}>{}",
@@ -676,7 +701,10 @@ fn validate(original_value: &str, deserialize_result: SessionDeserializeResult) 
                 // find a loop
                 // this is super complex, you'd better really have a way to trigger it
                 let r#loop = &path[parent_id_position..];
-                let formatted_loop = format!("{:?}", r#loop);
+                // chain the duplicate id to make it visually looped
+                let formatted_loop = format!("{}", r#loop.iter()
+                    .chain(std::iter::once(&r#loop[0]))
+                    .map(|id| id.get().to_string()).collect::<Vec<_>>().join(">"));
                 let mut r#loop = r#loop.iter().copied().collect::<Vec<_>>();
                 r#loop.sort_unstable();
                 if !reported_loops.iter().any(|e| e.len() == r#loop.len() && e.iter().zip(r#loop.iter()).all(|(e, n)| e == n)) {
@@ -686,7 +714,7 @@ fn validate(original_value: &str, deserialize_result: SessionDeserializeResult) 
                 break;
             }
             // ignore invalid parent id because already raised
-            let Some(parent_message) = &sparse_messages[current_id.get()] else { continue };
+            let Some(parent_message) = sparse_messages.get(current_id.get()).and_then(|m| m.as_ref()) else { break };
             path.push(current_id);
             next_id = parent_message.parent_id;
         }
@@ -697,24 +725,28 @@ fn validate(original_value: &str, deserialize_result: SessionDeserializeResult) 
 
         // don't directly skip when there is no parent-id, the message may still contain tool-result
         let mut tool_use_ids = message.parent_id
-            // use option.and_then and unwrap_or_default effectively ignored invalid parent id by regarding as no parent id
-            .and_then(|parent_id| sparse_messages[parent_id.get()].as_ref())
+            // except really no parent id, regard invalid parent id out of range of
+            // sparse array and invalid parent id into gaps in sparse array as no parent id
+            .and_then(|parent_id| sparse_messages.get(parent_id.get()))
+            .and_then(|message| message.as_ref())
             .map(|parent_message| parent_message.content.iter().fold(HashSet::new(),
                 |mut acc, block| { if let ContentBlock::ToolUse(b) = block { acc.insert(&b.id); } acc }))
             .unwrap_or_default();
+        let mut tool_result_ids = HashSet::new();
         for (block_index, block) in message.content.iter().enumerate() {
             if let ContentBlock::ToolResult(ToolResultContentBlock{ id, .. }) = block {
-                // clippy want to use &&, but remove is a major operation and should not hide inside condition
-                // // and this comment effectively disables the warning?
+                if !tool_result_ids.insert(id) {
+                    raise!("message[{}].content[{}]: duplicate tool result id {}", message.id, block_index, id);
+                }
                 if !tool_use_ids.remove(id) {
-                    raise!("message[{}].content[{}]: tool use id not found in parent message tool use ids, {}, {:?}",
-                        message.id, block_index, id, tool_use_ids);
+                    raise!("message[{}].content[{}]: tool result id {} not found in parent message tool use blocks", message.id, block_index, id);
                 }
             }
         }
         // while allow leaf user message to be incomplete
         if sparse_messages.iter().filter_map(|x| x.as_ref()).any(|m| m.parent_id == Some(message.id)) && !tool_use_ids.is_empty() {
-            raise!("message[{}]: parent message tool use id not fully responded, remaining {:?}", message.id, tool_use_ids);
+            let tool_use_ids = tool_use_ids.into_iter().map(|v| v.as_str()).collect::<std::collections::BinaryHeap<_>>().into_sorted_vec();
+            raise!("message[{}]: parent message tool use blocks not fully responded, remaining: {}", message.id, tool_use_ids.join(", "));
         }
     }
 
@@ -730,46 +762,5 @@ impl std::str::FromStr for Session {
             anyhow::bail!("validation errors:\n  {}", errors.join("\n  "));
         }
         Ok(session)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_basic_compression() {
-        let input = "hello  \nworld\t\nno_trailing";
-        let (compressed, map) = side_load_trailing_whitespaces(input);
-
-        assert_eq!(compressed, "hello\nworld\nno_trailing");
-        assert_eq!(map.len(), 2);
-        assert_eq!(map[0], (0, "  ".to_string()));
-        assert_eq!(map[1], (1, "\t".to_string()));
-
-        let restored = merge_trailing_whitespace_records(&compressed, map).unwrap();
-        assert_eq!(restored, input);
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn test_trailing_newlines() {
-        let input = "line1\n\n\n";
-        let (compressed, map) = side_load_trailing_whitespaces(input);
-
-        println!("compressed: {:?}", compressed);
-        println!("map: {:?}", map);
-
-        let restored = merge_trailing_whitespace_records(&compressed, map).unwrap();
-        assert_eq!(restored, input);
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn test_empty_string() {
-        let input = "";
-        let (compressed, map) = side_load_trailing_whitespaces(input);
-        let restored = merge_trailing_whitespace_records(&compressed, map).unwrap();
-        assert_eq!(restored, input);
     }
 }

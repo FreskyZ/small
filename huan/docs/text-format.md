@@ -62,7 +62,10 @@ The session text file is an YAML document, it contains these top level keys,
 - `workspace`: optional, default to session file's directory, can be absolute path, or relative path based on
   session file's directory
 - `metadata`: arbitrary metadata, this program don't read this key
-- messages, key format `ROLE ID ('>' PARENT-ID)?`, role can be system, user or assistant, id is positive number
+- messages, key format `ROLE ID ('>' PARENT-ID)?`, role can be system, user or assistant, id is positive number,
+  assistant message must have a parent id to user message (respond to some user message), user message can have
+  a parent id to assistant message, system message cannot have parent id or be other message's parent id, it is
+  referenced by user message without using parent-id
 
 If you are not familiar with llm conversation conventions, assistant message's parent need to be a user message,
 user message's parent normally is assistant message if have value, the parent relationship forms a tree structure
@@ -81,8 +84,12 @@ A message object is a map with these keys,
 - `content`: required, plain text or a sequence of content blocks, this program always generate content block
   sequences for new assistant message, but don't forbid you to fake an assistant message that uses plain text
   content, but why do you do that?
-- `request`: optional request config object in system or user message, affects additional properties in request
-  object sent to llm conversation api, keys include
+- `system`: optional related system message ids for user message, user message's system messages normally render
+  before the user message, but will render after tool-result user message. this supports system messages in the
+  middle of conversation and multiple continuous system messages without complex definition of "first non-system
+  ancestor message must be user/assistant", "a turn's last non system message is incomplete" etc.
+- `request`: optional request config object in user message, affects additional properties in request object
+  sent to llm conversation api, keys include
   - `model`: model name, currently default to deepseek-flash
   - `thinking`: use true/false for thinking switch, and low/high/max for thinking effort, default to false, more
     effort terms may be supported in future

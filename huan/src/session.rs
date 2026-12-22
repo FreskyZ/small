@@ -11,7 +11,7 @@ mod tests;
 
 // you need system in role because you need system message in main message array
 // because you need multiple system messages
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Role {
     System,
     User,
@@ -27,7 +27,7 @@ impl Role {
 }
 
 // separate tool use types so that tools dispatch function can receive a use block and produce a result block
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct ToolUseContentBlock {
     pub id: String,
     pub name: String,
@@ -37,7 +37,7 @@ pub struct ToolUseContentBlock {
     // value object, to aovid occupying too many short lines and decrease information density
     pub input: serde_json::Value,
 }
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct ToolResultContentBlock {
     pub id: String,
     pub value: String,
@@ -45,7 +45,7 @@ pub struct ToolResultContentBlock {
     pub metadata: Vec<(String, serde_json::Value)>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum AttachmentKind {
     Image,
     Document,
@@ -55,7 +55,7 @@ impl AttachmentKind {
     // pub fn is_document(&self) -> bool { matches!(self, AttachmentKind::Document) }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct AttachmentContentBlock {
     pub kind: AttachmentKind,
     pub file_id: Option<String>,
@@ -63,7 +63,7 @@ pub struct AttachmentContentBlock {
     pub file_path: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum ContentBlock {
     Text{
         // use this to wrap text chunks in xml tag: <name>value</name>
@@ -91,7 +91,7 @@ impl ContentBlock {
     pub fn is_tool_result(&self) -> bool { matches!(self, Self::ToolResult{..}) }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Thinking {
     Switch(bool),
     // can use static str for known limited values
@@ -116,7 +116,7 @@ impl Thinking {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct RequestConfig {
     pub model: Option<String>,
     pub thinking: Option<Thinking>,
@@ -130,7 +130,7 @@ pub struct RequestConfig {
     // - non traditional parameter tool_choice don't work with thinking mode either, so not include
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct ResponseMetadata {
     pub start_time: DateTime<Utc>,
     pub status_code: usize,
@@ -168,7 +168,7 @@ impl fmt::Display for MessageId {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct Message {
     pub id: MessageId,
     pub parent_id: Option<MessageId>,
@@ -211,7 +211,7 @@ impl<'a> std::iter::Iterator for Ancestors<'a> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct Session {
     pub name: String,
     pub workspace: Option<PathBuf>,

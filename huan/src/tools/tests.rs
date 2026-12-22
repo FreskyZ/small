@@ -32,11 +32,6 @@ impl TestWorkspace {
         let path = fs::canonicalize(&path).expect("failed to canonicalize test workspace");
         Self { path, drop }
     }
-
-    #[allow(dead_code)] // seems not used
-    fn path(&self) -> &Path {
-        &self.path
-    }
     fn join(&self, relative: &str) -> PathBuf {
         self.path.join(relative)
     }
@@ -49,17 +44,17 @@ impl TestWorkspace {
     }
 
     fn write(&self, relative: &str, content: &str) {
-        let path = self.join(relative);
+        let path = self.path.join(relative);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).expect("failed to create test file parent");
         }
         fs::write(&path, content).expect("failed to write test file");
     }
     fn read(&self, relative: &str) -> String {
-        fs::read_to_string(self.join(relative)).expect("failed to read test file")
+        fs::read_to_string(self.path.join(relative)).expect("failed to read test file")
     }
     fn exists(&self, relative: &str) -> bool {
-        self.join(relative).exists()
+        self.path.join(relative).exists()
     }
 }
 
@@ -227,26 +222,26 @@ async fn edit_file() {
 
     macro_rules! case {
         ($workspace:expr, expect edit($path:expr, $edits:expr) to be $expect:expr) => {{
-            let result = BatchEditFileTool::run(
+            let result = EditFileTool::run(
                 $workspace.ctx(),
-                BatchEditFileInput{ path: $path.to_string(), edits: $edits.iter()
+                EditFileInput{ path: $path.to_string(), edits: $edits.iter()
                     .map(|(old, new)| Replacement { old: old.to_string(), new: new.to_string() }).collect() },
             ).await.expect("unexpected error");
             let result = result.value.expect("unexpected no result");
             assert_eq!(result, $expect);
         }};
         ($workspace:expr, expect edit($path:expr, $edits:expr) to error $expect:expr) => {{
-            let result = BatchEditFileTool::run(
+            let result = EditFileTool::run(
                 $workspace.ctx(),
-                BatchEditFileInput{ path: $path.to_string(), edits: $edits.iter()
+                EditFileInput{ path: $path.to_string(), edits: $edits.iter()
                     .map(|(old, new)| Replacement { old: old.to_string(), new: new.to_string() }).collect() },
             ).await.expect_err("unexpected not error").to_string();
             assert_eq!(result, $expect);
         }};
         ($workspace:expr, expect dry edit($path:expr, $edits:expr) to be noop) => {{
-            let result = BatchEditFileTool::run(
+            let result = EditFileTool::run(
                 $workspace.dry_ctx(),
-                BatchEditFileInput{ path: $path.to_string(), edits: $edits.iter()
+                EditFileInput{ path: $path.to_string(), edits: $edits.iter()
                     .map(|(old, new)| Replacement { old: old.to_string(), new: new.to_string() }).collect() },
             ).await.expect("unexpected error");
             assert!(result.value.is_none());

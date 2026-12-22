@@ -185,105 +185,17 @@ impl Tool for WriteFileTool {
 
 // edit file replace content in an existing file
 #[derive(Deserialize)]
-pub struct EditFileInput {
-    pub path: String,
-    #[serde(alias = "old-content", alias = "oldContent")]
-    pub old_content: String,
-    #[serde(alias = "new-content", alias = "newContent")]
-    pub new_content: String,
-}
-pub struct EditFileTool;
-impl Tool for EditFileTool {
-
-    const NAME: &str = "single-edit";
-    const DEFINITION: &ToolDefinition = &ToolDefinition {
-        name: Self::NAME,
-        description: "Replace content in a file.",
-        input_schema: JsonSchema::object(&[
-            ("path", JsonSchema::string("The path of the file to edit.")),
-            ("old-content", JsonSchema::string("The exact content to replace.")),
-            ("new-content", JsonSchema::string("The content to write.")),
-            // oh, forget to change this
-        ], &["path", "old-content", "new-content"]),
-    };
-
-    type Input = EditFileInput;
-    // TODO change fs operations to async
-    async fn run(ctx: ToolRunContext<'_>, input: EditFileInput) -> Result<ToolRunResult> {
-
-        if input.path.is_empty() {
-            bail!("path cannot be empty");
-        }
-        let file_path = ctx.workspace.join(input.path);
-
-        // canonicalize ., .. and symlinks, checks file exist by the way
-        let file_path = fs::canonicalize(&file_path)
-            .with_context(|| format!("failed to resolve path {}", file_path.display()))?;
-        if !file_path.starts_with(&ctx.workspace) {
-            bail!("cannot read file out of workspace");
-        }
-        let file_metadata = fs::metadata(&file_path)
-            .with_context(|| format!("failed to stat file {}", file_path.display()))?;
-        if !file_metadata.is_file() {
-            bail!("{} is not a regular file", file_path.display())
-        }
-
-        if input.old_content.is_empty() {
-            bail!("old-content cannot be empty");
-        } else if input.old_content.len() > MAX_CONTENT_BYTES {
-            bail!("old-content too long, how do you construct such length in a tool call?");
-        } else if input.new_content.is_empty() {
-            bail!("new-content cannot be empty");
-        } else if input.new_content.len() > MAX_CONTENT_BYTES {
-            bail!("new-content too long, how do you construct such length in a tool call?");
-        }
-
-        // you can in theory work with file object when old content and new content have same length
-        // but that's too rare I guess, so normally you always need to read all
-        let original_content = fs::read_to_string(&file_path)
-            .with_context(|| format!("failed to read file {}", file_path.display()))?;
-        let Some(first_position) = original_content.find(&input.old_content) else {
-            bail!("provided old-content not found in original content of file {}", file_path.display());
-        };
-        // unwrap:
-        // returned first_position is at code point boundary, and the following content
-        // is exactly same as old-content, so add them still result in a code point boundary
-        if original_content[first_position + input.old_content.len()..].find(&input.old_content).is_some() {
-            bail!("provided old-content appear multiple times in original content of file {}", file_path.display());
-        }
-
-        let mut new_content = original_content[..first_position].to_string();
-        new_content.push_str(&input.new_content);
-        new_content.push_str(&original_content[first_position + input.old_content.len()..]);
-
-        if ctx.dry {
-            println!("will edit file {path}\n{old}{sep}{new}",
-                sep="---------------\nOLD ^^^ vvv NEW\n---------------\n",
-                path=file_path.display(), old=input.old_content, new=input.new_content);
-            return Ok(ToolRunResult::dry())
-        }
-        fs::write(&file_path, &new_content)
-            .with_context(|| format!("failed to write file {}", file_path.display()))?;
-        Ok(ToolRunResult::from_value(format!(
-            "Edit {} replace {} bytes of content with {} bytes of content.",
-            file_path.display(), input.old_content.len(), input.new_content.len())))
-    }
-}
-
-// edit file replace content in an existing file
-// TODO if this work good, replace the single edit tool
-#[derive(Deserialize)]
 pub struct Replacement {
     pub old: String,
     pub new: String,
 }
 #[derive(Deserialize)]
-pub struct BatchEditFileInput {
+pub struct EditFileInput {
     pub path: String,
     pub edits: Vec<Replacement>,
 }
-pub struct BatchEditFileTool;
-impl Tool for BatchEditFileTool {
+pub struct EditFileTool;
+impl Tool for EditFileTool {
 
     const NAME: &str = "edit";
     const DEFINITION: &ToolDefinition = &ToolDefinition {
@@ -303,9 +215,9 @@ impl Tool for BatchEditFileTool {
         ], &["path", "edits"]),
     };
 
-    type Input = BatchEditFileInput;
+    type Input = EditFileInput;
     // TODO change fs operations to async
-    async fn run(ctx: ToolRunContext<'_>, input: BatchEditFileInput) -> Result<ToolRunResult> {
+    async fn run(ctx: ToolRunContext<'_>, input: EditFileInput) -> Result<ToolRunResult> {
 
         if input.path.is_empty() {
             bail!("path cannot be empty");

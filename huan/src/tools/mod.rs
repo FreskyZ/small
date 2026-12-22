@@ -78,7 +78,6 @@ declare_tools!{
     fs::ReadFileTool,
     fs::WriteFileTool,
     fs::EditFileTool,
-    fs::BatchEditFileTool,
     shell::RunShellTool,
     web_access::WebSearchTool,
     web_access::WebFetchTool,

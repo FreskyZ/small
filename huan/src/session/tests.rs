@@ -1,288 +1,1289 @@
+use std::fmt::Write as _;
+use serde_json::json;
+
 use super::*;
 
 #[test]
-fn test_read() {
-    use std::assert_matches;
+fn test_persistent_whitespace() {
 
-    let session = from_str(&vec![
+    macro_rules! case {
+        (trim $input:literal to be $trimmed:literal and $sidemap:expr) => {{
+            let input = $input;
+            let (trimmed, sidemap) = super::parse::side_load_trailing_whitespaces(input);
+            assert_eq!(trimmed, $trimmed);
+            let expect_sidemap: &[(usize, &str)] = &$sidemap;
+            assert_eq!(sidemap.len(), expect_sidemap.len());
+            for (actual, expect) in sidemap.iter().zip(expect_sidemap.into_iter()) {
+                assert_eq!(actual.0, expect.0);
+                assert_eq!(actual.1, expect.1);
+            }
+            let restored = super::parse::merge_trailing_whitespace_records(&trimmed, sidemap).expect("unexpected error");
+            assert_eq!(restored, input);
+            // trimmed value is already stable: side loading again yields no records
+            let (trimmed_again, records_again) = super::parse::side_load_trailing_whitespaces(&trimmed);
+            assert_eq!(trimmed_again, $trimmed);
+            assert!(records_again.is_empty(), "trimmed value still has trailing whitespace records: {:?}", records_again);
+            // merging without records is identity on a trimmed value
+            let merged_empty = super::parse::merge_trailing_whitespace_records(&trimmed, Vec::new()).expect("unexpected error");
+            assert_eq!(merged_empty, $trimmed);
+        }};
+        // in case you edit whitespace map by accident or edit original content without editing whitespace map
+        (merge $trimmed:literal and $sidemap:expr; to be $merged:literal) => {{
+            let trimmed = $trimmed;
+            let sidemap: &[(usize, &str)] = &$sidemap;
+            let sidemap = sidemap.into_iter().map(|e| (e.0, e.1.to_string())).collect();
+            let restored = super::parse::merge_trailing_whitespace_records(trimmed, sidemap).expect("unexpected error");
+            assert_eq!(restored, $merged);
+            // trimmed value is already stable: side loading again yields no records
+            let (trimmed_again, records_again) = super::parse::side_load_trailing_whitespaces(trimmed);
+            assert_eq!(trimmed_again, trimmed);
+            assert!(records_again.is_empty(), "trimmed value still has trailing whitespace records: {:?}", records_again);
+            // merging without records is identity on a trimmed value
+            let merged_empty = super::parse::merge_trailing_whitespace_records(trimmed, Vec::new()).expect("unexpected error");
+            assert_eq!(merged_empty, trimmed);
+        }};
+        (merge $trimmed:literal and $sidemap:expr; to error $error:expr) => {{
+            let trimmed = $trimmed;
+            let sidemap: &[(usize, &str)] = &$sidemap;
+            let sidemap = sidemap.into_iter().map(|e| (e.0, e.1.to_string())).collect();
+            let error = super::parse::merge_trailing_whitespace_records(trimmed, sidemap).expect_err("unexpected not error");
+            assert_eq!(error, $error);
+        }};
+    }
+
+    // normal
+    case!(trim "hello  \nworld\t\nno_trailing" to be "hello\nworld\nno_trailing" and [(0, "  "), (1, "\t")]);
+    // single line, no whitespace at all
+    case!(trim "no_trailing" to be "no_trailing" and []);
+    // single line with trailing spaces only
+    case!(trim "hello   " to be "hello" and [(0, "   ")]);
+    // single line with trailing tab
+    case!(trim "hello\t" to be "hello" and [(0, "\t")]);
+    // interior whitespace is preserved, only line end whitespace is side loaded
+    case!(trim "let x = 1;   \nlet y = a  b;" to be "let x = 1;\nlet y = a  b;" and [(0, "   ")]);
+    // trailing whitespace on last line without newline
+    case!(trim "line1\nline2  \t" to be "line1\nline2" and [(1, "  \t")]);
+    // trailing empty lines
+    case!(trim "line1\n\n\n" to be "line1" and [(0, "\n\n\n")]);
+    // trailing whitespace followed by trailing empty lines collapses into last line record
+    case!(trim "line1  \n\n\n" to be "line1" and [(0, "  \n\n\n")]);
+    // blank lines before content
+    case!(trim "\nleading newline" to be "\nleading newline" and []);
+    // whitespace only lines before content
+    case!(trim "  \n\t\ncontent" to be "\n\ncontent" and [(0, "  "), (1, "\t")]);
+    // interior empty lines are preserved as is
+    case!(trim "a\n\n\nb" to be "a\n\n\nb" and []);
+    // empty string
+    case!(trim "" to be "" and []);
+    // whitespace only values
+    case!(trim "   " to be "" and [(0, "   ")]);
+    case!(trim "\n" to be "" and [(0, "\n")]);
+    case!(trim "\n\n" to be "" and [(0, "\n\n")]);
+    case!(trim " \n\t\n" to be "" and [(0, " \n\t\n")]);
+    // crlf line endings are kept in whitespace records instead of being normalized
+    case!(trim "alpha\r\n\r\nbeta\r\n" to be "alpha\n\nbeta" and [(0, "\r"), (1, "\r"), (2, "\r\n")]);
+    case!(trim "alpha\r\nbeta" to be "alpha\nbeta" and [(0, "\r")]);
+    // lone carriage return at line end and inside line
+    case!(trim "a\rb\r" to be "a\rb" and [(0, "\r")]);
+    case!(trim "a\rb" to be "a\rb" and []);
+    // only ascii whitespace is trimmed, unicode whitespace is content
+    case!(trim "hello\u{00a0}" to be "hello\u{00a0}" and []);
+    case!(trim "hello\u{3000}" to be "hello\u{3000}" and []);
+
+    // empty string
+    case!(merge "" and []; to be "");
+    // not in order
+    case!(merge "a\nb\nc" and [(2, "\t"), (0, "  ")]; to be "a  \nb\nc\t");
+    // out of range
+    case!(merge "line0\nline1" and [(2, "  ")]; to error "side map line numbers out of range: [2]");
+    // empty string
+    case!(merge "" and [(1, " ")]; to error "side map line numbers out of range: [1]");
+    // duplicate records for same line
+    case!(merge "line0\nline1" and [(0, "  "), (0, "  ")]; to error "duplicate line number, how do you make that?");
+}
+
+// convert plain sequence to sparse array
+fn make_session(name: &str, workspace: Option<&str>, messages: Vec<Message>) -> Session {
+    let size = messages.iter().map(|message| message.id.get()).max().map(|id| id + 1).unwrap_or(0);
+    let mut sparse_messages = std::iter::repeat_with(|| None).take(size).collect::<Vec<_>>();
+    for message in messages {
+        let index = message.id.get();
+        assert!(sparse_messages[index].is_none(), "duplicate message id in expected session: {}", index);
+        sparse_messages[index] = Some(message);
+    }
+    Session{ name: name.to_string(), workspace: workspace.map(|v| PathBuf::from(v)), messages: sparse_messages }
+}
+
+fn request_config(model: Option<&str>, thinking: Option<Thinking>, tools: Option<&[&str]>, title_suggestion: bool) -> RequestConfig {
+    RequestConfig {
+        model: model.map(str::to_string),
+        thinking,
+        tool_names: tools.map(|names| names.iter().map(|name| name.to_string()).collect()),
+        title_suggestion,
+    }
+}
+
+macro_rules! make {
+    (id $value:expr) =>
+        (MessageId::new($value).expect("test message id must be positive"));
+    (text $text:literal) =>
+        (ContentBlock::Text{ name: None, value: $text.to_string() });
+    (text $text:literal with name $name:literal) =>
+        (ContentBlock::Text{ name: Some($name.to_string()), value: $text.to_string() });
+    (thinking $thinking:literal) =>
+        (ContentBlock::Thinking{ value: $thinking.to_string(), signature: String::new() });
+    (thinking $thinking:literal with sig $sig:literal) =>
+        (ContentBlock::Thinking{ value: $thinking.to_string(), signature: $sig.to_string() });
+    (use $id:literal: $name:literal $input:expr) =>
+        (ContentBlock::ToolUse(ToolUseContentBlock{ id: $id.to_string(), name: $name.to_string(), input: $input }));
+    (result $id:literal: $value:expr) =>
+        (ContentBlock::ToolResult(ToolResultContentBlock{ id: $id.to_string(), value: $value.to_string(), metadata: Vec::new() }));
+    (image id: $id:expr, url: $url:expr, path: $path:expr) => (ContentBlock::Attachment(AttachmentContentBlock{
+        kind: AttachmentKind::Image,
+        file_id: $id.map(str::to_string),
+        url: $url.map(str::to_string),
+        file_path: $path.map(str::to_string),
+    }));
+    (document id: $id:expr, url: $url:expr, path: $path:expr) => (ContentBlock::Attachment(AttachmentContentBlock{
+        kind: AttachmentKind::Document,
+        file_id: $id.map(str::to_string),
+        url: $url.map(str::to_string),
+        file_path: $path.map(str::to_string),
+    }));
+    (thinking_mode true) => (Some(Thinking::Switch(true)));
+    (thinking_mode high) => (Some(Thinking::Effort("high")));
+    (request model: $model:expr, thinking: $thinking:ident, tools: $tools:expr, title-suggestion: $title_suggestion:expr $(,)?) => (
+        request_config($model, make!(thinking_mode $thinking), $tools, $title_suggestion)
+    );
+    (role user) => (Role::User);
+    (role system) => (Role::System);
+    (role assistant) => (Role::Assistant);
+    (message $role:ident $id:literal, content: [$($block:expr),+$(,)?]) =>
+        (make!(message_allprop $role, $id, None, [$($block),+], None));
+    (message $role:ident $id:literal>$pid:literal, content: [$($block:expr),+$(,)?]) =>
+        (make!(message_allprop $role, $id, Some(make!(id $pid)), [$($block),+], None));
+    (message $role:ident $id:literal, content: [$($block:expr),+$(,)?], request: $request:expr) =>
+        (make!(message_allprop $role, $id, None, [$($block),+], Some($request)));
+    (message $role:ident $id:literal>$pid:literal, content: [$($block:expr),+$(,)?], request: $request:expr) =>
+        (make!(message_allprop $role, $id, Some(make!(id $pid)), [$($block),+], Some($request)));
+    (message $role:ident $id:literal, content: [$($block:expr),+$(,)?], system: [$($sid:literal),*$(,)?]) =>
+        (make!(message_allprop_system $role, $id, None, [$($block),+], vec![$(make!(id $sid)),*]));
+    (message $role:ident $id:literal>$pid:literal, content: [$($block:expr),+$(,)?], system: [$($sid:literal),*$(,)?]) =>
+        (make!(message_allprop_system $role, $id, Some(make!(id $pid)), [$($block),+], vec![$(make!(id $sid)),*]));
+    (message_allprop $role:ident, $id:literal, $pid:expr, [$($block:expr),+$(,)?], $request:expr) => (Message {
+        id: make!(id $id),
+        parent_id: $pid,
+        system_message_ids: Vec::new(),
+        role: make!(role $role),
+        content: vec![$($block),+],
+        request_config: $request,
+        response_metadata: None,
+    });
+    (message_allprop_system $role:ident, $id:literal, $pid:expr, [$($block:expr),+$(,)?], $system:expr) => (Message {
+        id: make!(id $id),
+        parent_id: $pid,
+        system_message_ids: $system,
+        role: make!(role $role),
+        content: vec![$($block),+],
+        request_config: None,
+        response_metadata: None,
+    });
+    (session $name:literal: [$($message:expr,)+]) => (make_session($name, None, vec![$($message,)+]));
+}
+
+static RE_SOURCE_LOCATION: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"at line \d+ column \d+$").unwrap());
+
+macro_rules! read_case {
+    ([$($input:literal,)+] to be $expect:expr) => {{
+        let input = [$($input,)+].join("\n");
+        let actual: Session = input.parse()
+            .unwrap_or_else(|error| panic!("failed to parse session:\ninput:\n{}\nerror: {:#}", input, error));
+        let expect = $expect;
+        if actual != expect {
+            panic!("parsed session mismatch\ninput:\n{}\nactual:\n{:#?}\nexpected:\n{:#?}", input, actual, expect);
+        }
+    }};
+    ([$($input:literal,)+] to error $error:expr) => {{
+        let input = [$($input,)+].join("\n");
+        let error = input.parse::<Session>().expect_err("expected parse to fail").to_string();
+        assert_eq!(RE_SOURCE_LOCATION.replace(&error, "at ..."), $error, "input:\n{}", input);
+    }};
+}
+
+#[test]
+fn test_read_basic() {
+
+    // basic
+    read_case!([
+        "name: relative workspace",
+        "workspace: sessions/data",
+        "user 1:",
+        "  content: hello",
+    ] to be make_session("relative workspace", Some("sessions/data"), vec![
+        make!(message user 1, content: [make!(text "hello")]),
+    ]));
+
+    // basic multiple messages and complex content
+    read_case!([
         "name: session name",
-        "metadata: 2026-10-22T07:59:01Z",
-        "",
         "system 1:",
         "  content: You are a coding agent",
-        "  request:",
-        "    tools: [read, write]",
-        "",
-        "user 2>1:",
-        "  content:",
-        "    summary source code file src/main.rs",
-        "  request:",
-        "    thinking: high",
-        "",
+        "user 2:",
+        "  content: hello",
         "assistant 3>2:",
         "  content:",
         "  - kind: think",
         "    value: reasoning content",
-        "    signature: signature content",
+        "    signature: sig-1",
         "  - kind: text",
-        "    value: normal content",
+        "    value: answer content",
         "  - kind: tool-use",
         "    id: tool-call-id-1",
         "    name: read-file",
-        "    # although you can inline json inside yaml line, there is no need to do that",
-        "    input: '{ \"pathname\": \"src/main.rs\" }'",
-        "  - kind: tool-use",
-        "    # even chat completion api support parallel tool calls if you didn't notice",
-        "    id: tool-call-id-2",
-        "    name: read-file",
-        "    input: '{ \"pathname\": \"src/session.rs\" }'",
-        "  # store some of the response information in case they are useful",
-        "  metadata:",
-        "    create-time: 1",
-        "    status-code: 200",
-        "    header-x-ds-trace-id: x-ds-trace-id1",
-        "    header-date: Sun, 25 Oct 2026 08:47:50 GMT",
-        "    header-eo-log-uuid: eo-log-uuid1",
-        "    model: deepseek-flasher",
-        "    complete-time: 2026-10-23T06:29:10Z",
-        "    token-usage: 42/325/799",
-        "",
+        "    input: '{\"path\":\"src/main.rs\"}'",
         "user 4>3:",
         "  content:",
-        "  - kind: text",
-        "    name: additional-manual-description",
-        "    value: additional manual description",
         "  - kind: tool-result",
         "    id: tool-call-id-1",
-        "    value: |-",
-        "      use std::fs...",
-        "      ...",
-        "      struct Message...",
-        "",
-        "      fn read_session...",
-        "      fn test_read...",
-        "    metadata:",
-        "      create-time: 2",
-        "      complete-time: etc.1",
-        "      file-size: etc.2",
-        "      return-size: etc.3",
-        "      git-version: etc.4",
-        "  - kind: tool-result",
-        "    id: tool-call-id-2",
-        "    value: |-",
-        "      use std::collections::{HashMap, BinaryHeap};...",
-        "      ...",
-    ].join("\n")).expect("deserialization failed");
+        "    value: file content",
+    ] to be make!(session "session name": [
+        make!(message system 1, content: [make!(text "You are a coding agent")]),
+        make!(message user 2, content: [make!(text "hello")]),
+        make!(message assistant 3>2, content: [
+            make!(thinking "reasoning content" with sig "sig-1"),
+            make!(text "answer content"),
+            make!(use "tool-call-id-1": "read-file"(json!({ "path": "src/main.rs" }))),
+        ]),
+        make!(message user 4>3, content: [make!(result "tool-call-id-1": "file content")]),
+    ]));
 
-    assert_eq!(session.name, "session name");
-    assert_eq!(session.messages.len(), 4);
-    assert_eq!(session.messages[0].id, 1);
-    assert_eq!(session.messages[0].parent_id, None);
-    assert_matches!(session.messages[0].role, Role::System);
-    // TODO
-    // assert!(session.messages[0].request_config.is_none());
-    assert!(session.messages[0].response_metadata.is_none());
-    assert_eq!(session.messages[0].content.len(), 1);
-    let ContentBlock::Text{ name, value } = &session.messages[0].content[0] else {
-        panic!("session.message[0].content[0] is not text");
-    };
-    assert!(name.is_none());
-    assert_eq!(value, "You are a coding agent");
-    assert_eq!(session.messages[1].id, 2);
-    assert_eq!(session.messages[1].parent_id, Some(1));
-    assert_matches!(session.messages[1].role, Role::User);
-    // TODO
-    // assert!(session.messages[1].request_config.is_none());
-    assert!(session.messages[1].response_metadata.is_none());
-    assert_eq!(session.messages[1].content.len(), 1);
-    let ContentBlock::Text{ name, value } = &session.messages[1].content[0] else {
-        panic!("session.messages[1].content is not plain text");
-    };
-    assert!(name.is_none());
-    assert_eq!(value, "summary source code file src/main.rs");
-    assert_eq!(session.messages[2].id, 3);
-    assert_eq!(session.messages[2].parent_id, Some(2));
-    assert_matches!(session.messages[2].role, Role::Assistant);
-    assert_eq!(session.messages[2].content.len(), 4);
-    assert_matches!(&session.messages[2].content[0], ContentBlock::Thinking{ value, .. } if value == "reasoning content");
-    assert_matches!(&session.messages[2].content[1], ContentBlock::Text{ value, .. } if value == "normal content");
-    let ContentBlock::ToolUse(ToolUseContentBlock{ id, name, input }) = &session.messages[2].content[2] else {
-        panic!("session.messages[2].content[2] not toolcall");
-    };
-    assert_eq!(id, "tool-call-id-1");
-    assert_eq!(name, "read-file");
-    assert_eq!(input, &serde_json::json!({ "pathname": "src/main.rs" }));
-    let ContentBlock::ToolUse(ToolUseContentBlock{ id, name, input }) = &session.messages[2].content[3] else {
-        panic!("session.messages[2].content[3] not toolcall");
-    };
-    assert_eq!(id, "tool-call-id-2");
-    assert_eq!(name, "read-file");
-    assert_eq!(input, &serde_json::json!({ "pathname": "src/session.rs" }));
-    // TODO
-    // assert!(session.messages[2].request_config.is_none());
-    assert!(session.messages[2].response_metadata.is_none());
-
-    assert_eq!(session.messages[3].id, 4);
-    assert_eq!(session.messages[3].parent_id, Some(3));
-    assert_matches!(session.messages[3].role, Role::User);
-    assert_eq!(session.messages[3].content.len(), 3);
-    assert_matches!(&session.messages[3].content[0], ContentBlock::Text{ value, name }
-        if name.as_deref() == Some("additional-manual-description") && value == "additional manual description");
-    let ContentBlock::ToolResult(ToolResultContentBlock{ id, value, metadata }) = &session.messages[3].content[1] else {
-        panic!("session.messages[3].content[1] not toolcall");
-    };
-    assert_eq!(id, "tool-call-id-1");
-    assert_eq!(value, "use std::fs...\n...\nstruct Message...\n\nfn read_session...\nfn test_read...");
-    assert_eq!(metadata.len(), 0);
-    let ContentBlock::ToolResult(ToolResultContentBlock{ id, value, metadata }) = &session.messages[3].content[2] else {
-        panic!("session.messages[3].content[2] not toolcall");
-    };
-    assert_eq!(id, "tool-call-id-2");
-    assert_eq!(value, "use std::collections::{HashMap, BinaryHeap};...\n...");
-    assert_eq!(metadata.len(), 0);
-
-    let session = from_str(&vec![
-        "name: session name",
+    // accept number as content
+    read_case!([
+        "name: numeric content",
         "user 1:",
+        "  content: 123",
+    ] to be make!(session "numeric content": [
+        make!(message user 1, content: [make!(text "123")]),
+    ]));
+
+    // ignore metadata
+    read_case!([
+        "name: content forms",
+        "system 1:",
+        "  metadata:",
+        "    ignored: true",
+        "  content: |-",
+        "    system line 1",
+        "    system line 2",
+        "user 2:",
+        "  content: streamed text",
+        "  metadata: ignored metadata",
+        "assistant 3>2:",
         "  content:",
         "  - kind: text",
-        "    name: additional-manual-description",
-        "    value: additional manual description",
-        "  - kind: image",
-        "    path: test.jpg",
-    ].join("\n")).expect("deserialization failed");
+        "    value: answer",
+        "  metadata:",
+        "    status-code: 200",
+    ] to be make!(session "content forms": [
+        make!(message system 1, content: [make!(text "system line 1\nsystem line 2")]),
+        make!(message user 2, content: [make!(text "streamed text")]),
+        make!(message assistant 3>2, content: [make!(text "answer")]),
+    ]));
 
-    assert_eq!(session.name, "session name");
-    assert_eq!(session.messages.len(), 1);
-    assert!(session.messages[0].role.is_user());
-    assert_eq!(session.messages[0].id, 1);
-    assert!(session.messages[0].parent_id.is_none());
-    assert_eq!(session.messages[0].content.len(), 2);
-    assert_matches!(&session.messages[0].content[0], ContentBlock::Text{ value, name }
-        if name.as_deref() == Some("additional-manual-description") && value == "additional manual description");
-    let ContentBlock::Attachment(AttachmentContentBlock{ kind, file_id, url, file_path }) = &session.messages[0].content[1] else {
-        panic!("messages[0].content[1] is not attachment");
-    };
-    assert!(kind.is_image());
-    assert!(file_id.is_none());
-    assert!(url.is_none());
-    assert_eq!(file_path.as_deref(), Some("test.jpg"));
+    // messages don't need to be in order
+    read_case!([
+        "name: sparse session",
+        "workspace: /tmp/some-workspace",
+        "metadata:",
+        "  create-time: 2026-01-01",
+        "  tags: [a, b]",
+        "assistant 4>3:",
+        "  content: answer",
+        "user 3:",
+        "  content: question",
+    ] to be make_session("sparse session", Some("/tmp/some-workspace"), vec![
+        make!(message user 3, content: [make!(text "question")]),
+        make!(message assistant 4>3, content: [make!(text "answer")]),
+    ]));
+
 }
 
 #[test]
-fn test_read_errors() {
+fn test_read_advanced() {
 
-    let Err(error) = from_str("name: name\nuser 1>2:\n  content:\n    something1\nassistant 2>1:\n  content:\n    something2") else { panic!("unexpectedly pass") };
-    assert!(error.to_string().contains("loop in parent relationship"), "{}", error);
+    // thinking
+    read_case!([
+        "name: thinking",
+        "user 1:",
+        "  content: think",
+        "assistant 2>1:",
+        "  content:",
+        "  - kind: think",
+        "    value: reasoning without signature",
+        "  - kind: think",
+        "    value: |-",
+        "      line 1",
+        "      line 2",
+        "    signature: sig-2",
+        "  - kind: text",
+        "    name: answer",
+        "    value: final",
+    ] to be make!(session "thinking": [
+        make!(message user 1, content: [make!(text "think")]),
+        make!(message assistant 2>1, content: [
+            make!(thinking "reasoning without signature"),
+            make!(thinking "line 1\nline 2" with sig "sig-2"),
+            make!(text "final" with name "answer"),
+        ]),
+    ]));
 
-    // let Err(error) = from_str("name: name\nuser 1>2:\n  content:\n  - kind: image\n    path: not-exist.jpg") else { panic!("unexpectedly pass") };
-    // assert!(error.to_string().contains("file name not-exist.jpg not found"), "{}", error);
+    // attachment
+    read_case!([
+        "name: attachments",
+        "user 1:",
+        "  content:",
+        "  - kind: image",
+        "    path: test.jpg",
+        "  - kind: document",
+        "    url: https://example.com/doc.pdf",
+        "  - kind: image",
+        "    id: file-id-1",
+        "    url: https://example.com/image.png",
+        "    path: fallback.png",
+        "  - kind: document",
+        "    id: file-id-2",
+    ] to be make!(session "attachments": [
+        make!(message user 1, content: [
+            make!(image id: None, url: None, path: Some("test.jpg")),
+            make!(document id: None, url: Some("https://example.com/doc.pdf"), path: None),
+            make!(image id: Some("file-id-1"), url: Some("https://example.com/image.png"), path: Some("fallback.png")),
+            make!(document id: Some("file-id-2"), url: None, path: None),
+        ]),
+    ]));
+
+    // tool use and result
+    read_case!([
+        "name: tools",
+        "user 1:",
+        "  content: inspect",
+        "assistant 2>1:",
+        "  content:",
+        "  - kind: tool-use",
+        "    id: call-1",
+        "    name: read-file",
+        "    input: '{\"path\":\"src/main.rs\",\"limit\":10,\"nested\":{\"ok\":true}}'",
+        "  - kind: tool-use",
+        "    id: call-2",
+        "    name: write-file",
+        "    input: '{}'",
+        "user 3>2:",
+        "  content:",
+        "  - kind: tool-result",
+        "    id: call-1",
+        "    value: file content",
+        "    metadata:",
+        "      create-time: 1",
+        "      anything: [1, 2]",
+        "  - kind: tool-result",
+        "    id: call-2",
+        "    value: |-",
+        "      written",
+        "      successfully",
+    ] to be make!(session "tools": [
+        make!(message user 1, content: [make!(text "inspect")]),
+        make!(message assistant 2>1, content: [
+            make!(use "call-1": "read-file"(json!({ "path": "src/main.rs", "limit": 10, "nested": { "ok": true } }))),
+            make!(use "call-2": "write-file"(json!({}))),
+        ]),
+        make!(message user 3>2, content: [
+            make!(result "call-1": "file content"),
+            make!(result "call-2": "written\nsuccessfully"),
+        ]),
+    ]));
+
+    // system message ids
+    read_case!([
+        "name: system ids",
+        "system 1:",
+        "  content: sys 1",
+        "system 2:",
+        "  content: sys 2",
+        "user 3:",
+        "  system: [1, 2]",
+        "  content: hello",
+    ] to be make!(session "system ids": [
+        make!(message system 1, content: [make!(text "sys 1")]),
+        make!(message system 2, content: [make!(text "sys 2")]),
+        make!(message user 3, content: [make!(text "hello")], system: [1, 2]),
+    ]));
+}
+
+#[test]
+fn test_read_request_config() {
+
+    // basic all value provided
+    read_case!([
+        "name: request config",
+        "user 1:",
+        "  content:",
+        "  - kind: text",
+        "    name: note",
+        "    value: hello",
+        "  - kind: image",
+        "    path: test.jpg",
+        "  request:",
+        "    model: deepseek-flash",
+        "    thinking: high",
+        "    tools: [read, write]",
+        "    title-suggestion: true",
+    ] to be make!(session "request config": [
+        make!(message user 1, content: [
+            make!(text "hello" with name "note"),
+            make!(image id: None, url: None, path: Some("test.jpg")),
+        ], request: make!(request
+            model: Some("deepseek-flash"),
+            thinking: high,
+            tools: Some(&["read", "write"]),
+            title-suggestion: true,
+        )),
+    ]));
+
+    // some values omitted
+    read_case!([
+        "name: request model",
+        "user 1:",
+        "  content: hi",
+        "  request:",
+        "    model: deepseek-flash",
+    ] to be make!(session "request model": [
+        make!(message user 1, content: [make!(text "hi")],
+            request: request_config(Some("deepseek-flash"), None, None, false)),
+    ]));
+
+    // thinking switches
+    read_case!([
+        "name: request thinking off",
+        "user 1:",
+        "  content: hi",
+        "  request:",
+        "    thinking: false",
+        "    title-suggestion: false",
+    ] to be make!(session "request thinking off": [
+        make!(message user 1, content: [make!(text "hi")],
+            request: request_config(None, Some(Thinking::Switch(false)), None, false)),
+    ]));
+    read_case!([
+        "name: request thinking on",
+        "user 1:",
+        "  content: hi",
+        "  request:",
+        "    thinking: true",
+        "    title-suggestion: true",
+    ] to be make!(session "request thinking on": [
+        make!(message user 1, content: [make!(text "hi")],
+            request: request_config(None, Some(Thinking::Switch(true)), None, true)),
+    ]));
+    read_case!([
+        "name: request thinking max",
+        "user 1:",
+        "  content: hi",
+        "  request:",
+        "    thinking: max",
+        "    tools: []",
+    ] to be make!(session "request thinking max": [
+        make!(message user 1, content: [make!(text "hi")],
+            request: request_config(None, Some(Thinking::Effort("max")), Some(&[]), false)),
+    ]));
+
+    // empty request config object
+    read_case!([
+        "name: request empty",
+        "user 1:",
+        "  content: hi",
+        "  request: {}",
+    ] to be make!(session "request empty": [
+        make!(message user 1, content: [make!(text "hi")],
+            request: request_config(None, None, None, false)),
+    ]));
+}
+
+#[test]
+fn test_read_whitespace_side_load() {
+    read_case!([
+        "name: whitespace text",
+        "user 1:",
+        "  content:",
+        "  - kind: text",
+        "    value: |-",
+        "      hello",
+        "      world",
+        "    whitespace: '[[0,\"  \"],[1,\"\\t\"]]'",
+    ] to be make!(session "whitespace text": [
+        make!(message user 1, content: [make!(text "hello  \nworld\t")]),
+    ]));
+
+    read_case!([
+        "name: whitespace think",
+        "user 1:",
+        "  content: hi",
+        "assistant 2>1:",
+        "  content:",
+        "  - kind: think",
+        "    value: reasoning",
+        "    whitespace: '[[0,\"\\n\\n\"]]'",
+    ] to be make!(session "whitespace think": [
+        make!(message user 1, content: [make!(text "hi")]),
+        make!(message assistant 2>1, content: [make!(thinking "reasoning\n\n")]),
+    ]));
+
+    read_case!([
+        "name: whitespace crlf",
+        "user 1:",
+        "  content:",
+        "  - kind: text",
+        "    value: |-",
+        "      alpha",
+        "      beta",
+        "    whitespace: '[[0,\"\\r\"],[1,\"\\r\\n\"]]'",
+    ] to be make!(session "whitespace crlf": [
+        make!(message user 1, content: [make!(text "alpha\r\nbeta\r\n")]),
+    ]));
+}
+
+#[test]
+fn test_read_error_session_level() {
+
+    read_case!([
+        "user 1:",
+        "  content: hello",
+    ] to error "missing field `name`");
+    
+    read_case!([
+        "name: [not a string]",
+        "user 1:",
+        "  content: hi",
+    ] to error "name: invalid type: sequence, expected a string at ...");
+
+    read_case!([
+        "name: bad workspace",
+        "workspace: [not, a, string]",
+        "user 1:",
+        "  content: hi",
+    ] to error "workspace: invalid type: sequence, expected path string at ...");
+
+    read_case!([
+        "name: no messages",
+    ] to error "missing system, user or assistant message");
+
+    read_case!([
+        "name: unknown field",
+        "unknown: value",
+        "user 1:",
+        "  content: hi",
+    ] to error "unknown field `unknown`, expected one of `name`, `workspace`, `metadata`, `system`, `user`, `assistant`");
+    
+    read_case!([
+        "name: unknown field",
+        "unknown 1:",
+        "  content: hi",
+    ] to error "unknown field `unknown 1`, expected one of `name`, `workspace`, `metadata`, `system`, `user`, `assistant`");
+}
+
+#[test]
+fn test_read_error_message_key() {
+
+    read_case!([
+        "name: invalid message id",
+        "user abc:",
+        "  content: hi",
+    ] to error "invalid message id, expected positive integer");
+    read_case!([
+        "name: invalid message id",
+        "user 0:",
+        "  content: hi",
+    ] to error "invalid message id 0, expected positive value");
+
+    read_case!([
+        "name: invalid parent message id",
+        "assistant 2>abc:",
+        "  content: hi",
+    ] to error "invalid message parent id, expected positive integer");
+    read_case!([
+        "name: invalid parent message id",
+        "user 1>0:",
+        "  content: hi",
+    ] to error "invalid parent message id 0, expected positive value");
+
+    read_case!([
+        "name: system message parent id",
+        "system 1>2:",
+        "  content: hi",
+    ] to error "system message can not have parent id");
+    read_case!([
+        "name: assistant message parent id",
+        "assistant 1:",
+        "  content: hi",
+    ] to error "assistant message must have parent id");
+
+    read_case!([
+        "name: parent id same as itself",
+        "user 1>1:",
+        "  content: hi",
+    ] to error "invalid value: string \"user 1>1\", expected parent id not same as message id");
+}
+
+#[test]
+fn test_read_error_message_level() {
+
+    read_case!([
+        "name: missing content",
+        "user 1:",
+    ] to error "user 1: missing field `content` at ...");
+
+    read_case!([
+        "name: unknown field",
+        "user 1:",
+        "  foo: bar",
+        "  content: hi",
+    ] to error "user 1: unknown field `foo`, expected one of `content`, `system`, `request`, `metadata` at ...");
+
+    read_case!([
+        "name: invalid system message id",
+        "user 1:",
+        "  content: hi",
+        "  system: [1, 0]",
+    ] to error "user 1: contains invalid system id at ...");
+    read_case!([
+        "name: invalid system message id",
+        "user 1:",
+        "  content: hi",
+        "  system: not-a-list",
+    ] to error "user 1.system: invalid type: string \"not-a-list\", expected a sequence at ...");
+
+    read_case!([
+        "name: message properties based on role",
+        "system 1:",
+        "  content: hi",
+        "  request: {}",
+    ] to error "system 1: unknown field `request`, expected `content` or `metadata` at ...");
+    read_case!([
+        "name: message properties based on role",
+        "user 1:",
+        "  content: hi",
+        "assistant 2>1:",
+        "  content: hi",
+        "  request: {}",
+    ] to error "assistant 2>1: unknown field `request`, expected `content` or `metadata` at ...");
+    read_case!([
+        "name: message properties based on role",
+        "user 1:",
+        "  content: hi",
+        "assistant 2>1:",
+        "  content: hi",
+        "  system: [1]",
+    ] to error "assistant 2>1: unknown field `system`, expected `content` or `metadata` at ...");
+}
+
+#[test]
+fn test_read_error_content_level() {
+
+    read_case!([
+        "name: content block kind",
+        "user 1:",
+        "  content:",
+        "  - value: hi",
+    ] to error "user 1.content[0]: unknown field `value`, expected `kind before other fields` at ...");
+    read_case!([
+        "name: content block kind",
+        "user 1:",
+        "  content:",
+        "  - {}",
+    ] to error "user 1.content[0]: missing field `kind` at ...");
+    read_case!([
+        "name: content block kind",
+        "user 1:",
+        "  content:",
+        "  - kind: unknown",
+    ] to error "user 1.content[0]: unknown variant `unknown`, expected one of `text`, `image`, `document`, `tool-result` at ...");
+
+    read_case!([
+        "name: content block kind based on role",
+        "system 1:",
+        "  content:",
+        "  - kind: image",
+        "    path: test.jpg",
+    ] to error "system 1.content[0]: unknown variant `image`, expected `text` at ...");
+    read_case!([
+        "name: content block kind based on role",
+        "user 1:",
+        "  content:",
+        "  - kind: think",
+        "    value: reasoning",
+    ] to error "user 1.content[0]: unknown variant `think`, expected one of `text`, `image`, `document`, `tool-result` at ...");
+    read_case!([
+        "name: content block kind based on role",
+        "user 1:",
+        "  content:",
+        "  - kind: tool-use",
+        "    id: call-1",
+        "    name: read-file",
+        "    input: '{}'",
+    ] to error "user 1.content[0]: unknown variant `tool-use`, expected one of `text`, `image`, `document`, `tool-result` at ...");
+    read_case!([
+        "name: content block kind based on role",
+        "user 1:",
+        "  content: hi",
+        "assistant 2>1:",
+        "  content:",
+        "  - kind: image",
+        "    path: test.jpg",
+    ] to error "assistant 2>1.content[0]: unknown variant `image`, expected one of `text`, `think`, `tool-use` at ...");
+    read_case!([
+        "name: content block kind based on role",
+        "user 1:",
+        "  content: hi",
+        "assistant 2>1:",
+        "  content:",
+        "  - kind: tool-result",
+        "    id: call-1",
+        "    value: result",
+    ] to error "assistant 2>1.content[0]: unknown variant `tool-result`, expected one of `text`, `think`, `tool-use` at ...");
+
+    read_case!([
+        "name: content properties",
+        "user 1:",
+        "  content:",
+        "  - kind: text",
+        "    name: note",
+    ] to error "user 1.content[0]: missing field `value` at ...");
+    read_case!([
+        "name: content properties",
+        "user 1:",
+        "  content:",
+        "  - kind: text",
+        "    value: hi",
+        "    signature: x",
+    ] to error "user 1.content[0]: unknown field `signature`, expected one of `name`, `value`, `whitespace` at ...");
+    read_case!([
+        "name: content properties",
+        "user 1:",
+        "  content: hi",
+        "assistant 2>1:",
+        "  content:",
+        "  - kind: think",
+        "    name: note",
+        "    value: reasoning",
+    ] to error "assistant 2>1.content[0]: unknown field `name`, expected one of `value`, `signature`, `whitespace` at ...");
+
+    read_case!([
+        "name: attachment content properties",
+        "user 1:",
+        "  content:",
+        "  - kind: image",
+        "    path: test.jpg",
+        "    name: nope",
+    ] to error "user 1.content[0]: unknown field `name`, expected one of `id`, `url`, `path` at ...");
+    read_case!([
+        "name: attachment content properties",
+        "user 1:",
+        "  content:",
+        "  - kind: image",
+        "    id: [not, a, string]",
+    ] to error "user 1.content[0].id: invalid type: sequence, expected a string at ...");
+    read_case!([
+        "name: attachment content require at least one of",
+        "user 1:",
+        "  content:",
+        "  - kind: image",
+    ] to error "user 1.content[0]: image content require at least one of id, url or path at ...");
+    read_case!([
+        "name: attachment content require at least one of",
+        "user 1:",
+        "  content:",
+        "  - kind: document",
+    ] to error "user 1.content[0]: document content require at least one of id, url or path at ...");
+
+    read_case!([
+        "name: tool use content properties",
+        "user 1:",
+        "  content: hi",
+        "assistant 2>1:",
+        "  content:",
+        "  - kind: tool-use",
+        "    name: read-file",
+        "    input: '{}'",
+    ] to error "assistant 2>1.content[0]: missing field `id` at ...");
+    read_case!([
+        "name: tool use content properties",
+        "user 1:",
+        "  content: hi",
+        "assistant 2>1:",
+        "  content:",
+        "  - kind: tool-use",
+        "    id: call-1",
+        "    input: '{}'",
+    ] to error "assistant 2>1.content[0]: missing field `name` at ...");
+    read_case!([
+        "name: tool use content properties",
+        "user 1:",
+        "  content: hi",
+        "assistant 2>1:",
+        "  content:",
+        "  - kind: tool-use",
+        "    id: call-1",
+        "    name: read-file",
+    ] to error "assistant 2>1.content[0]: missing field `input` at ...");
+    read_case!([
+        "name: tool use content properties",
+        "user 1:",
+        "  content: hi",
+        "assistant 2>1:",
+        "  content:",
+        "  - kind: tool-use",
+        "    id: call-1",
+        "    name: read-file",
+        "    input:",
+        "      path: src/main.rs",
+    ] to error "assistant 2>1.content[0].input: invalid type: map, expected str at ...");
+    read_case!([
+        "name: tool use content properties",
+        "user 1:",
+        "  content: hi",
+        "assistant 2>1:",
+        "  content:",
+        "  - kind: tool-use",
+        "    id: call-1",
+        "    name: read-file",
+        "    input: '{}'",
+        "    value: extra",
+    ] to error "assistant 2>1.content[0]: unknown field `value`, expected one of `id`, `name`, `input` at ...");
+
+    read_case!([
+        "name: tool use invalid json",
+        "user 1:",
+        "  content: hi",
+        "assistant 2>1:",
+        "  content:",
+        "  - kind: tool-use",
+        "    id: call-1",
+        "    name: read-file",
+        "    input: 'not json'",
+    ] to error "assistant 2>1.content[0]: invalid json value \"not json\", error: expected ident at line 1 column 2 at ...");
+
+    read_case!([
+        "name: tool result content properties",
+        "user 1:",
+        "  content:",
+        "  - kind: tool-result",
+        "    value: result",
+    ] to error "user 1.content[0]: missing field `id` at ...");
+    read_case!([
+        "name: tool result content properties",
+        "user 1:",
+        "  content:",
+        "  - kind: tool-result",
+        "    id: call-1",
+    ] to error "user 1.content[0]: missing field `value` at ...");
+
+    read_case!([
+        "name: tool result content properties",
+        "user 1:",
+        "  content:",
+        "  - kind: tool-result",
+        "    id: call-1",
+        "    value: result",
+        "    name: nope",
+    ] to error "user 1.content[0]: unknown field `name`, expected one of `id`, `value`, `whitespace`, `metadata` at ...");
+}
+
+#[test]
+fn test_read_error_whitespace() {
+
+    read_case!([
+        "name: whitespace errors",
+        "user 1:",
+        "  content:",
+        "  - kind: text",
+        "    value: \"hello  \"",
+    ] to error "user 1.content[0]: unexpected trailing whitespace in text content at ...");
+
+    read_case!([
+        "name: whitespace errors",
+        "user 1:",
+        "  content:",
+        "  - kind: text",
+        "    value: \"a \\nb\"",
+    ] to error "user 1.content[0]: unexpected intermediate trailing whitespace at byte position 1 at ...");
+
+    read_case!([
+        "name: whitespace errors",
+        "user 1:",
+        "  content:",
+        "  - kind: text",
+        "    value: hi",
+        "    whitespace: 'not-json'",
+    ] to error "user 1.content[0]: invalid json value \"not-json\", error: expected ident at line 1 column 2 at ...");
+
+    read_case!([
+        "name: whitespace errors",
+        "user 1:",
+        "  content:",
+        "  - kind: text",
+        "    value: hi",
+        "    whitespace: '[[2,\"x\"]]'",
+    ] to error "user 1.content[0]: failed to side unload: side map line numbers out of range: [2] at ...");
+
+    read_case!([
+        "name: whitespace errors",
+        "user 1:",
+        "  content:",
+        "  - kind: text",
+        "    value: hi",
+        "    whitespace: '[[0,\" \"],[0,\"\\t\"]]'",
+    ] to error "user 1.content[0]: failed to side unload: duplicate line number, how do you make that? at ...");
+}
+
+#[test]
+fn test_read_error_request_config() {
+
+    read_case!([
+        "name: request config",
+        "user 1:",
+        "  content: hi",
+        "  request: read",
+    ] to error "user 1.request: invalid type: string \"read\", expected request config at ...");
+    read_case!([
+        "name: request config",
+        "user 1:",
+        "  content: hi",
+        "  request:",
+        "    unknown: true",
+    ] to error "user 1.request: unknown field `unknown`, expected one of `model`, `thinking`, `tools`, `title-suggestion` at ...");
+
+    read_case!([
+        "name: request config",
+        "user 1:",
+        "  content: hi",
+        "  request:",
+        "    thinking: medium",
+    ] to error "user 1.request.thinking: invalid value: string \"medium\", expected true, false, low, high, max at ...");
+    read_case!([
+        "name: request config",
+        "user 1:",
+        "  content: hi",
+        "  request:",
+        "    thinking: 1",
+    ] to error "user 1.request.thinking: invalid type: integer `1`, expected thinking mode at ...");
+    read_case!([
+        "name: request config",
+        "user 1:",
+        "  content: hi",
+        "  request:",
+        "    tools: read",
+    ] to error "user 1.request.tools: invalid type: string \"read\", expected a sequence at ...");
+}
+
+fn run_validation_case_with_text(original_value: &str, messages: Vec<Message>, expect_sparse_message_ids: Vec<usize>, expect_errors: Vec<&str>) {
+    let (actual_session, actual_errors) = super::parse::validate(original_value,
+        super::parse::SessionDeserializeResult { name: String::new(), workspace: None, messages });
+    assert_eq!(actual_session.messages.len(), expect_sparse_message_ids.len(),
+        "sparse message length not same, {:?}", actual_session.messages);
+    for (actual_message, expect_message_id) in actual_session.messages.iter().zip(expect_sparse_message_ids) {
+        let actual_message_id = actual_message.as_ref().map(|m| m.id.get()).unwrap_or(0);
+        assert_eq!(actual_message_id, expect_message_id);
+    }
+    assert_eq!(actual_errors.len(), expect_errors.len(),
+        "errors length not same, {:?}", actual_session.messages);
+    for (actual_error, expect_error) in actual_errors.iter().zip(expect_errors) {
+        assert_eq!(actual_error, expect_error, "{:?}", actual_errors);
+    }
+}
+fn run_validation_case(messages: Vec<Message>, expect_sparse_message_ids: Vec<usize>, expect_errors: Vec<&str>) {
+    run_validation_case_with_text("", messages, expect_sparse_message_ids, expect_errors);
+}
+macro_rules! validation_case {
+    // use 0 to fill gaps in expected sparse message id list
+    ([$($message:expr,)+] to be [$($id:literal),+] and ok) =>
+        (run_validation_case(vec![$($message,)+], vec![$($id),+], Vec::new()));
+    ([$($message:expr,)+] to be [$($id:literal),+] and [$($error:expr,)+]) => 
+        (run_validation_case(vec![$($message,)+], vec![$($id),+], vec![$($error,)+]));
+}
+
+#[test]
+fn test_validation_basic() {
+
+    // convert messages to sparse error
+    validation_case!([
+        make!(message user 3, content: [make!(text "hello")]),
+    ] to be [0, 0, 0, 3] and ok);
+
+    // duplicate id
+    validation_case!([
+        make!(message user 1, content: [make!(text "first")]),
+        make!(message user 1, content: [make!(text "second")]),
+    ] to be [0, 1] and [
+        "message[1]: duplicate message id",
+    ]);
+}
+
+#[test]
+fn test_validation_parent_relationship() {
+
+    // missing parent within sparse array
+    validation_case!([
+        make!(message user 2>1, content: [make!(text "hello")]),
+    ] to be [0, 0, 2] and [
+        "message[2]: parent-id 1 not found",
+    ]);
+    // parent id outside sparse array
+    validation_case!([
+        make!(message user 1>5, content: [make!(text "hello")]),
+    ] to be [0, 1] and [
+        "message[1]: parent-id 5 not found",
+    ]);
+    // traversing through an existing parent whose parent is outside sparse array
+    validation_case!([
+        make!(message user 1>2, content: [make!(text "hello")]),
+        make!(message assistant 2>5, content: [make!(text "answer")]),
+    ] to be [0, 1, 2] and [
+        "message[2]: parent-id 5 not found",
+    ]);
+
+    // system message cannot be a parent
+    validation_case!([
+        make!(message system 1, content: [make!(text "system")]),
+        make!(message user 2>1, content: [make!(text "hello")]),
+    ] to be [0, 1, 2] and [
+        "message[2]: parent message cannot be system message",
+    ]);
+    // user parent user
+    validation_case!([
+        make!(message user 1, content: [make!(text "hello")]),
+        make!(message user 2>1, content: [make!(text "hello again")]),
+    ] to be [0, 1, 2] and [
+        "message[2]: unexpected parent message role relationship, user>user",
+    ]);
+    // assistant parent assistant
+    validation_case!([
+        make!(message user 1, content: [make!(text "hello")]),
+        make!(message assistant 2>1, content: [make!(text "answer")]),
+        make!(message assistant 3>2, content: [make!(text "answer again")]),
+    ] to be [0, 1, 2, 3] and [
+        "message[3]: unexpected parent message role relationship, assistant>assistant",
+    ]);
+
+    // self loop, this have a deserialize error, so not care redundent validation error
+    validation_case!([
+        make!(message user 1>1, content: [make!(text "question")]),
+    ] to be [0, 1] and [
+        "message[1]: unexpected parent message role relationship, user>user",
+        "message parent-id loop: 1>1",
+    ]);
+
+    // simple two message loop
+    validation_case!([
+        make!(message user 1>2, content: [make!(text "question")]),
+        make!(message assistant 2>1, content: [make!(text "answer")]),
+    ] to be [0, 1, 2] and [
+        "message parent-id loop: 1>2>1",
+    ]);
+
+    // longer loop, reported once with the order encountered from the first id
+    validation_case!([
+        make!(message user 1>4, content: [make!(text "question")]),
+        make!(message assistant 2>1, content: [make!(text "answer")]),
+        make!(message user 3>2, content: [make!(text "question")]),
+        make!(message assistant 4>3, content: [make!(text "answer")]),
+    ] to be [0, 1, 2, 3, 4] and [
+        "message parent-id loop: 1>4>3>2>1",
+    ]);
+    // loop with a tail entering it, still only reported once
+    validation_case!([
+        make!(message user 1>3, content: [make!(text "tail")]),
+        make!(message user 2>3, content: [make!(text "question")]),
+        make!(message assistant 3>2, content: [make!(text "answer")]),
+    ] to be [0, 1, 2, 3] and [
+        "message parent-id loop: 3>2>3",
+    ]);
+
+    // multiple loops
+    validation_case!([
+        make!(message user 1>2, content: [make!(text "question")]),
+        make!(message assistant 2>1, content: [make!(text "answer")]),
+        make!(message user 3>4, content: [make!(text "question")]),
+        make!(message assistant 4>3, content: [make!(text "answer")]),
+    ] to be [0, 1, 2, 3, 4] and [
+        "message parent-id loop: 1>2>1",
+        "message parent-id loop: 3>4>3",
+    ]);
+}
+
+#[test]
+fn test_validation_tool_use() {
+
+    // tool result id not found when parent has no tool use
+    validation_case!([
+        make!(message user 1, content: [make!(text "start")]),
+        make!(message assistant 2>1, content: [make!(text "plain answer")]),
+        make!(message user 3>2, content: [
+            make!(text "prefix"),
+            make!(result "call-1": "result"),
+        ]),
+    ] to be [0, 1, 2, 3] and [
+        "message[3].content[1]: tool result id call-1 not found in parent message tool use blocks",
+    ]);
+
+    // root user message with tool result has no parent tool use ids
+    validation_case!([
+        make!(message user 1, content: [make!(result "call-1": "result")]),
+    ] to be [0, 1] and [
+        "message[1].content[0]: tool result id call-1 not found in parent message tool use blocks",
+    ]);
+
+    // missing parent id outside sparse array is ignored for tool use lookup
+    validation_case!([
+        make!(message user 1>5, content: [make!(result "call-1": "result")]),
+    ] to be [0, 1] and [
+        "message[1]: parent-id 5 not found",
+        "message[1].content[0]: tool result id call-1 not found in parent message tool use blocks",
+    ]);
+
+    // wrong tool result id leaves parent tool use id in remaining set
+    validation_case!([
+        make!(message user 1, content: [make!(text "start")]),
+        make!(message assistant 2>1, content: [
+            make!(use "call-1": "read-file" (json!({}))),
+        ]),
+        make!(message user 3>2, content: [make!(result "call-2": "result")]),
+    ] to be [0, 1, 2, 3] and [
+        "message[3].content[0]: tool result id call-2 not found in parent message tool use blocks",
+    ]);
+
+    // duplicate tool result id: first removes it, second is not found
+    validation_case!([
+        make!(message user 1, content: [make!(text "start")]),
+        make!(message assistant 2>1, content: [
+            make!(use "call-1": "read-file" (json!({}))),
+        ]),
+        make!(message user 3>2, content: [
+            make!(result "call-1": "result"),
+            make!(result "call-1": "result again"),
+        ]),
+    ] to be [0, 1, 2, 3] and [
+        "message[3].content[1]: duplicate tool result id call-1",
+        "message[3].content[1]: tool result id call-1 not found in parent message tool use blocks",
+    ]);
+
+    // leaf user message can have incomplete tool results
+    validation_case!([
+        make!(message user 1, content: [make!(text "start")]),
+        make!(message assistant 2>1, content: [
+            make!(use "call-1": "read-file" (json!({}))),
+            make!(use "call-2": "write-file" (json!({}))),
+        ]),
+        make!(message user 3>2, content: [make!(result "call-1": "result")]),
+    ] to be [0, 1, 2, 3] and ok);
+
+    // non leaf user message must respond to all parent tool use ids
+    validation_case!([
+        make!(message user 1, content: [make!(text "start")]),
+        make!(message assistant 2>1, content: [
+            make!(use "call-1": "read-file" (json!({}))),
+            make!(use "call-2": "write-file" (json!({}))),
+        ]),
+        make!(message user 3>2, content: [make!(result "call-1": "result")]),
+        make!(message assistant 4>3, content: [make!(text "continue")]),
+    ] to be [0, 1, 2, 3, 4] and [
+        "message[3]: parent message tool use blocks not fully responded, remaining: call-2",
+    ]);
+
+    // non leaf user message with all tool results responded is valid
+    validation_case!([
+        make!(message user 1, content: [make!(text "start")]),
+        make!(message assistant 2>1, content: [
+            make!(use "call-1": "read-file" (json!({}))),
+            make!(use "call-2": "write-file" (json!({}))),
+        ]),
+        make!(message user 3>2, content: [
+            make!(result "call-2": "result"),
+            make!(result "call-1": "result"),
+        ]),
+        make!(message assistant 4>3, content: [make!(text "done")]),
+    ] to be [0, 1, 2, 3, 4] and ok);
+}
+
+#[track_caller]
+fn assert_text_eq(actual: &str, expect_lines: &[&str]) {
+    let expect = expect_lines.join("\n");
+    if actual == expect { return; }
+    // split instead of lines so trailing newline is visible as a trailing empty line
+    let actual_lines = actual.split('\n').collect::<Vec<_>>();
+    let expect_lines = expect.split('\n').collect::<Vec<_>>();
+    let mut report = String::new();
+    for index in 0..actual_lines.len().max(expect_lines.len()) {
+        let actual_line = actual_lines.get(index).copied();
+        let expect_line = expect_lines.get(index).copied();
+        if actual_line != expect_line {
+            writeln!(report, "line {}: actual {:?}, expect {:?}", index + 1, actual_line, expect_line).unwrap();
+        }
+    }
+    panic!("text mismatch\nexpected:\n{}\n\n{}", expect, report);
+}
+
+macro_rules! write_case {
+    ($message:expr, [$($expect:literal,)+]$(,)?) => {{
+        let actual = $message.to_string().expect("failed to serialize message");
+        assert_text_eq(&actual, &[$($expect,)+]);
+    }};
 }
 
 #[test]
 fn test_write() {
-    use chrono::Utc;
-    use chrono::TimeZone;
 
-    assert_eq!(serde_yaml_ng::to_string(&Message {
-        id: 3,
-        parent_id: Some(2),
-        role: Role::Assistant,
-        content: vec![
-            ContentBlock::Thinking{
-                value: "why do you enable reasoning for this simple work?".to_string(),
-                signature: "12345678-1234-1234-123456".to_string(),
-            },
-            ContentBlock::Text{
-                value: "let me read the files...".to_string(),
-                name: None,
-            },
-            ContentBlock::ToolUse(ToolUseContentBlock{
-                id: "id1".to_string(),
-                name: "read-file".to_string(),
-                input: serde_json::json!({ "pathname": "src/main.rs" }),
-            }),
-            ContentBlock::ToolUse(ToolUseContentBlock{
-                id: "id2".to_string(),
-                name: "read-file".to_string(),
-                input: serde_json::json!({ "pathname": "src/session.rs" }),
-            }),
+    write_case!(
+        make!(message user 3>2, content: [
+            make!(result "id-1": "result-1"),
+            make!(result "id-2": "result-2"),
+            make!(text "by the way..."),
+        ]), [
+            "user 3>2:",
+            "  content:",
+            "  - kind: tool-result",
+            "    id: id-1",
+            "    value: result-1",
+            "  - kind: tool-result",
+            "    id: id-2",
+            "    value: result-2",
+            "  - kind: text",
+            "    value: by the way...",
+            "",
         ],
-        request_config: None,
-        response_metadata: Some(ResponseMetadata{
-            start_time: Utc.with_ymd_and_hms(2026, 10, 31, 12, 33, 0).unwrap(),
-            complete_time: Utc.with_ymd_and_hms(2026, 10, 31, 12, 35, 0).unwrap(),
-            status_code: 200,
-            headers: vec![("x-ds-trace-id".to_string(), "x-ds-trace-id-1".to_string())],
-            model: "deepseek-flasher".to_string(),
-            provider_message_id: "their-message-id".to_string(),
-            stop_reason: "tool_use".to_string(),
-            usage: r#"{"input_tokens":400,"cache_read_input_tokens":0,"output_tokens":40}"#.to_string(),
-            additional: Vec::new(),
-        }),
-    }).expect("failed to serialize"), vec![
-        "assistant 3>2:",
-        // by the way, if you forgget the untagged, it will be content: !Blocks
-        "  content:",
-        "  - kind: think",
-        "    value: why do you enable reasoning for this simple work?",
-        "    signature: 12345678-1234-1234-123456",
-        "  - kind: text",
-        "    value: let me read the files...",
-        "  - kind: tool-use",
-        "    id: id1",
-        "    name: read-file",
-        "    input: '{\"pathname\":\"src/main.rs\"}'",
-        "  - kind: tool-use",
-        "    id: id2",
-        "    name: read-file",
-        "    input: '{\"pathname\":\"src/session.rs\"}'",
-        "  metadata:",
-        "    start-time: 2026-10-31T12:33:00Z",
-        "    status-code: 200",
-        "    header-x-ds-trace-id: x-ds-trace-id-1",
-        "    complete-time: 2026-10-31T12:35:00Z",
-        "    model: deepseek-flasher",
-        "    provider-message-id: their-message-id",
-        "    stop-reason: tool_use",
-        r#"    usage: '{"input_tokens":400,"cache_read_input_tokens":0,"output_tokens":40}'"#, "",
-    ].join("\n"));
+    );
 
-    assert_eq!(serde_yaml_ng::to_string(&Message {
-        id: 5,
-        parent_id: Some(42),
-        role: Role::Assistant,
-        content: vec![ContentBlock::Text{ name: None, value: "this file contains...\nand this file...".to_string() }],
-        request_config: None,
-        response_metadata: None,
-    }).expect("failed to serialize"), vec![
-        "assistant 5>42:",
-        // what's this |-
-        // compare to |, |- means remove trailing new line
-        "  content:",
-        "  - kind: text",
-        "    value: |-",
-        "      this file contains...",
-        "      and this file...", "",
-    ].join("\n"));
-
-    assert_eq!(serde_yaml_ng::to_string(&Message {
-        id: 5,
-        parent_id: Some(42),
-        role: Role::Assistant,
-        content: vec![
-            ContentBlock::Thinking{ value: "this file contains...\nand this file...\n".to_string(), signature: "signature value".to_string() }
+    write_case!(
+        make!(message assistant 5>42, content: [
+            make!(thinking "We need..." with sig "signature"),
+            make!(text "I've..."),
+            make!(use "id-1": "tool-name"(json!({ "path": "file-name" }))),
+            make!(use "id-2": "tool-name"(json!({ "path": "another-file-name" }))),
+        ]), [
+            "assistant 5>42:",
+            "  content:",
+            "  - kind: think",
+            "    value: We need...",
+            "    signature: signature",
+            "  - kind: text",
+            "    value: I've...",
+            "  - kind: tool-use",
+            "    id: id-1",
+            "    name: tool-name",
+            "    input: '{\"path\":\"file-name\"}'",
+            "  - kind: tool-use",
+            "    id: id-2",
+            "    name: tool-name",
+            "    input: '{\"path\":\"another-file-name\"}'",
+            "",
         ],
-        request_config: None,
-        response_metadata: None,
-    }).expect("failed to serialize"), vec![
-        "assistant 5>42:",
-        "  content:",
-        "  - kind: think",
-        "    value: |-",
-        "      this file contains...",
-        "      and this file...",
-        "    whitespace: '[[1,\"\\n\"]]'",
-        "    signature: signature value", "",
-    ].join("\n"));
+    );
 }
