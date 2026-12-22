@@ -18,9 +18,8 @@ pub struct ReadFileInput {
 pub struct ReadFileTool;
 impl Tool for ReadFileTool {
 
-    const NAME: &str = "read";
     const DEFINITION: &ToolDefinition = &ToolDefinition {
-        name: Self::NAME,
+        name: "read",
         description: "Read contents of a file. Use limit and offset to restrict read range, default to read beginning 1000 lines of content.",
         input_schema: JsonSchema::object(&[
             ("path", JsonSchema::string("The path of the file to read.")),
@@ -28,11 +27,10 @@ impl Tool for ReadFileTool {
             ("offset", JsonSchema::number("Beinning lines to skip.")),
         ], &["path"]),
     };
-
     type Input = ReadFileInput;
     // TODO change fs operations to async
     async fn run(ctx: ToolRunContext<'_>, input: ReadFileInput) -> Result<ToolRunResult> {
-
+    
         if input.path.is_empty() {
             bail!("path cannot be empty");
         }
@@ -115,8 +113,11 @@ impl Tool for ReadFileTool {
         }
         front_matter.push_str(if skipped_lines + read_lines == 0 { "---" } else { "---\n" });
 
+        // read file don't dry, but should display something
+        if ctx.dry {
+            println!("read {} skipped {} read {}", file_path.display(), skipped_lines, read_lines);
+        }
         Ok(ToolRunResult::from_value(format!("{}{}", front_matter, read_result.trim_ascii())))
-        // read file don't dry if you have searched for it until here
     }
 }
 
@@ -129,20 +130,18 @@ pub struct WriteFileInput {
 pub struct WriteFileTool;
 impl Tool for WriteFileTool {
 
-    const NAME: &str = "write";
     const DEFINITION: &ToolDefinition = &ToolDefinition {
-        name: Self::NAME,
+        name: "write",
         description: "Write contents to a file. The file is created if not exist, truncated if already exist, parent directories are created if not exist.",
         input_schema: JsonSchema::object(&[
             ("path", JsonSchema::string("The path of the file to write.")),
             ("content", JsonSchema::string("The content to write.")),
         ], &["path", "content"]),
     };
-
     type Input = WriteFileInput;
     // TODO change fs operations to async
     async fn run(ctx: ToolRunContext<'_>, input: WriteFileInput) -> Result<ToolRunResult> {
-
+        
         if input.path.is_empty() {
             bail!("path cannot be empty");
         }
@@ -197,9 +196,8 @@ pub struct EditFileInput {
 pub struct EditFileTool;
 impl Tool for EditFileTool {
 
-    const NAME: &str = "edit";
     const DEFINITION: &ToolDefinition = &ToolDefinition {
-        name: Self::NAME,
+        name: "edit",
         description: concat!(
             "Edit a single file using exact text replacement. Every edits[].old must match a unique, non-overlapping region of the original file.",
             "If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.",
@@ -214,7 +212,6 @@ impl Tool for EditFileTool {
                 ], &["old", "new"]))),
         ], &["path", "edits"]),
     };
-
     type Input = EditFileInput;
     // TODO change fs operations to async
     async fn run(ctx: ToolRunContext<'_>, input: EditFileInput) -> Result<ToolRunResult> {

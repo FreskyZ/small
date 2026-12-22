@@ -13,7 +13,7 @@ use serde::ser::{SerializeMap as _, SerializeSeq as _};
 use crate::session::MessageId;
 use crate::sse::{EventStreamParser, ServerSentEvent};
 use crate::session::{AttachmentContentBlock, Role, Thinking, ToolUseContentBlock};
-use crate::session::{ContentBlock, Message, Session, ResponseMetadata, ToolResultContentBlock};
+use crate::session::{ContentBlock, Message, ResponseMetadata, ToolResultContentBlock};
 
 // specific api provider's request type, response type and sse handling, not include sse itself
 
@@ -166,7 +166,8 @@ impl<'a> Serialize for RequestBody<'a> {
                 let mut system_messages = message.system_message_ids.iter()
                     .map(|id| self.messages[id.get()].as_ref().unwrap()).collect::<Vec<_>>();
                 if first_system_message.is_none() {
-                    first_system_message = Some(system_messages.pop().unwrap());
+                    first_system_message = Some(system_messages[0]);
+                    system_messages = system_messages.split_off(1);
                 }
                 if message.content.iter().any(|b| b.is_tool_result()) {
                     rendered_messages.push(message);
@@ -784,39 +785,38 @@ impl ResponseIntegrator {
     }
 }
 
-// TODO there is too much lifetime
-pub struct RunParameters<'a> {
-    pub session: &'a Session,
+pub struct ThinkStepContext<'a> {
+    pub messages: &'a [Option<Message>],
     pub base_url: &'a str,
     pub api_key: &'a str,
+    pub dry: bool,
     // should not mut into message.request_config to change .model, so provide a default value here
     pub default_model_name: &'a str,
-    pub dry: bool,
     pub thread: &'a [MessageId],
     pub files: &'a [FileContent],
 }
 // return Ok(Some) for normal result, Ok(None) for dry run
-pub async fn send(parameters: RunParameters<'_>) -> Result<Option<Message>> {
+pub async fn run(ctx: ThinkStepContext<'_>) -> Result<Option<Message>> {
 
     // only validate going to run message's tool names, don't reject all existing data
     static EMPTY_TOOL_NAMES: Vec<String> = Vec::new();
     // unwrap: thread is not empty
-    let thread_start_message = parameters.session.messages[parameters.thread[0].get()].as_ref().unwrap();
+    let thread_start_message = ctx.messages[ctx.thread[0].get()].as_ref().unwrap();
     let tool_names = thread_start_message.request_config.as_ref().and_then(|c| c.tool_names.as_ref()).unwrap_or(&EMPTY_TOOL_NAMES);
     let unknown_tool_names = tool_names.iter().map(|n| n.as_str())
-        .filter(|n| !crate::tools::ALL_NAMES.contains(n)).collect::<Vec<_>>();
+        .filter(|n| !crate::tools::ALL_DEFINITIONS.iter().any(|t| &t.name == n)).collect::<Vec<_>>();
     if !unknown_tool_names.is_empty() {
-        bail!("message[{}]: unknown tool names {}", parameters.thread[0], unknown_tool_names.join(","));
+        bail!("message[{}]: unknown tool names {}", ctx.thread[0], unknown_tool_names.join(","));
     }
 
-    let mut model = parameters.default_model_name;
+    let mut model = ctx.default_model_name;
     let mut thinking = Thinking::default();
     let mut title_suggestion = false;
     let mut use_file_service = false;
-    for &message_id in parameters.thread {
-        let message = parameters.session.messages[message_id.get()].as_ref().unwrap();
+    for &message_id in ctx.thread {
+        let message = ctx.messages[message_id.get()].as_ref().unwrap();
         if let Some(request_config) = &message.request_config {
-            if message.id != parameters.thread[0]
+            if message.id != ctx.thread[0]
                 && let Some(modified_tool_names) = &request_config.tool_names
                 && (modified_tool_names.len() != tool_names.len()
                     || modified_tool_names.iter().any(|m| !tool_names.contains(m))
@@ -829,7 +829,7 @@ pub async fn send(parameters: RunParameters<'_>) -> Result<Option<Message>> {
                 model = modified_model;
             }
             if let Some(modified_thinking) = request_config.thinking {
-                if message.id != parameters.thread[0]
+                if message.id != ctx.thread[0]
                     && thinking.enabled() != modified_thinking.enabled()
                     && (!message.role.is_user() || message.content.iter().any(|c| c.is_tool_result()))
                 {
@@ -847,27 +847,27 @@ pub async fn send(parameters: RunParameters<'_>) -> Result<Option<Message>> {
 
     // but disable title suggestion if current thread is not end with first user message
     // now that system messages removed from thread, this is simply length = 1
-    if parameters.thread.len() != 1 {
+    if ctx.thread.len() != 1 {
         title_suggestion = false;
     }
 
-    let current_message_id = *parameters.thread.last().unwrap();
+    let current_message_id = *ctx.thread.last().unwrap();
     let request_body = RequestBody {
-        messages: &parameters.session.messages,
-        thread: &parameters.thread,
-        files: parameters.files,
+        messages: &ctx.messages,
+        thread: &ctx.thread,
+        files: ctx.files,
         model, thinking, tool_names, title_suggestion,
     };
     // no files changed or request sent at this time, so can directly ?out
     fs::create_dir_all("/var/log/huan").context("failed to create log directory in /var/log?")?;
     fs::write("/var/log/huan/request.json", &serde_json::to_string_pretty(&request_body)?)?;
 
-    let mut url = reqwest::Url::parse(&parameters.base_url)?;
+    let mut url = reqwest::Url::parse(&ctx.base_url)?;
     let path_name = std::path::PathBuf::from(url.path()).join("v1/messages");
     let path_name = path_name.to_str().ok_or_else(|| anyhow::anyhow!("failed to create request url?"))?;
     url.set_path(path_name);
 
-    if parameters.dry { return Ok(None); }
+    if ctx.dry { return Ok(None); }
 
     let client = reqwest::Client::builder().build()?;
     let request = client
@@ -877,7 +877,7 @@ pub async fn send(parameters: RunParameters<'_>) -> Result<Option<Message>> {
         request.header("anthropic-beta", "files-api-2025-04-14")
     } else { request };
     let request = request
-        .bearer_auth(parameters.api_key)
+        .bearer_auth(ctx.api_key)
         .json(&request_body).build()?;
     // unwrap: provided nanosecond is valid
     let start_time = Utc::now().with_nanosecond(0).unwrap();
@@ -950,7 +950,7 @@ pub async fn send(parameters: RunParameters<'_>) -> Result<Option<Message>> {
 
     let response_data = integrator.data;
     // if you can always maintain session.messages max index == max message id, use this is enough for new id
-    let result_message_id = MessageId::new(parameters.session.messages.len()).unwrap();
+    let result_message_id = MessageId::new(ctx.messages.len()).unwrap();
 
     let complete_usage = serde_json::to_string(&response_data.usage.1)?;
     let mut additional = Vec::new();

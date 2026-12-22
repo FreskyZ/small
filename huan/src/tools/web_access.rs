@@ -64,9 +64,8 @@ macro_rules! normalize_text { ($value:expr) => {
 pub struct WebSearchTool;
 impl Tool for WebSearchTool {
 
-    const NAME: &str = "web-search";
     const DEFINITION: &ToolDefinition = &ToolDefinition {
-        name: Self::NAME,
+        name: "web-search",
         description: concat!(
             "Finds web pages for a query and returns structured results. The `query` parameter support operators:\n",
             "`site:`: Restrict results to the given site, and to target multiple sites, separate the `site:` clauses with spaces and join them with `OR`.\n",
@@ -86,7 +85,6 @@ impl Tool for WebSearchTool {
             ("need-content", JsonSchema::bool("Whether to return page content in content.")),
         ], &["query"]),
     };
-
     type Input = WebSearchInput;
     async fn run(ctx: ToolRunContext<'_>, input: WebSearchInput) -> Result<ToolRunResult> {
 
@@ -193,15 +191,13 @@ struct WebFetchResult {
 pub struct WebFetchTool;
 impl Tool for WebFetchTool {
 
-    const NAME: &str = "web-fetch";
     const DEFINITION: &ToolDefinition = &ToolDefinition {
-        name: Self::NAME,
+        name: "web-fetch",
         description: "Retrieves a single web page and returns its main content.",
         input_schema: JsonSchema::object(&[
             ("url", JsonSchema::string("The page URL to fetch.")),
         ], &["url"]),
     };
-
     type Input = WebFetchInput;
     async fn run(ctx: ToolRunContext<'_>, input: WebFetchInput) -> Result<ToolRunResult> {
 

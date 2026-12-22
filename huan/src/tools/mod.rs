@@ -1,7 +1,8 @@
 use std::path::Path;
-use anyhow::{bail, Result};
-
+use anyhow::Result;
+use crate::session::{Role, MessageId, Message, ContentBlock};
 use crate::session::{ToolResultContentBlock, ToolUseContentBlock};
+use schema::{Tool, ToolDefinition, ToolRunContext, ToolRunResult};
 
 // tool definitions and handlers
 
@@ -15,15 +16,7 @@ mod more_fs;
 mod tests;
 
 // arbitrary 100k length limit that arbitrarily used in many places
-pub const MAX_CONTENT_BYTES: usize = 100_000;
-
-pub struct DispatchParameters<'a> {
-    pub workspace: &'a Path,
-    // web search and fetch service api key
-    pub api_key: Option<&'a str>,
-    pub dry: bool,
-    pub block: &'a ToolUseContentBlock,
-}
+const MAX_CONTENT_BYTES: usize = 100_000;
 
 // // cannot dyn Tool because they have different associate type and have associate const
 // pub static ALL_TOOLS: &[&dyn Tool] = &[&ReadFileTool as &dyn Tool];
@@ -36,41 +29,27 @@ pub struct DispatchParameters<'a> {
 
 macro_rules! declare_tools {
     ($($tool:ty,)+) => {
-        use schema::Tool;
-
-        pub static ALL_NAMES: &[&str] = &[
-            $(
-                <$tool>::NAME,
-            )+
-        ];
-        pub static ALL_DEFINITIONS: &[&schema::ToolDefinition] = &[
+        pub static ALL_DEFINITIONS: &[&ToolDefinition] = &[
             $(
                 <$tool>::DEFINITION,
             )+
         ];
-        // errors returned as contentblock is going to return to model, errors returned in Err is unexpected error
-        pub async fn dispatch(parameters: DispatchParameters<'_>) -> Result<Option<ToolResultContentBlock>> {
-            let runcx = schema::ToolRunContext {
-                workspace: parameters.workspace,
-                api_key: parameters.api_key,
-                dry: parameters.dry,
-            };
-            let result = match parameters.block.name.as_str() {
+        async fn dispatch(ctx: ToolRunContext<'_>, name: &str, input: &serde_json::Value) -> ToolRunResult {
+            match name {
                 $(
-                <$tool>::NAME => match serde_json::from_value(parameters.block.input.clone()) {
-                    Ok(input) => match <$tool>::run(runcx, input).await {
-                        // normal result is here
-                        Ok(result) => result,
+                    name if name == <$tool>::DEFINITION.name => match serde_json::from_value(input.clone()) {
+                        Ok(input) => match <$tool>::run(ctx, input).await {
+                            // normal result is here
+                            Ok(result) => result,
+                            // let-else don't have e if you think that looks better
+                            Err(e) => ToolRunResult::from_value(format!("Error: {}", e)),
+                        },
                         // let-else don't have e if you think that looks better
-                        Err(e) => schema::ToolRunResult::from_value(format!("Error: {}", e)),
+                        Err(e) => ToolRunResult::from_value(format!("Error: failed to parse input: {}", e)),
                     },
-                    // let-else don't have e if you think that looks better
-                    Err(e) => schema::ToolRunResult::from_value(format!("Error: failed to parse input: {}", e)),
-                },
                 )+
-                other => bail!("you seems forget to add {} into dispatch function", other),
-            };
-            Ok(result.value.map(|value| ToolResultContentBlock{ id: parameters.block.id.clone(), value, metadata: result.metadata }))
+                _ => unreachable!("nowadays you need error in request builder to make unknown tool go to here"),
+            }
         }
     }
 }
@@ -85,4 +64,49 @@ declare_tools!{
     more_fs::DeepseekFilesListTool,
     more_fs::DeepseekFileInfoTool,
     more_fs::DeepseekFileDeleteTool,
+}
+
+pub struct ToolStepContext<'a> {
+    pub workspace: &'a Path,
+    pub messages: &'a [Option<Message>],
+    // currently all these web services use api key
+    pub api_key: Option<&'a str>,
+    pub dry: bool,
+    pub thread: &'a [MessageId],
+}
+
+pub async fn run(ctx: ToolStepContext<'_>, blocks: &[&ToolUseContentBlock]) -> Result<Option<Message>> {
+
+    // oh, non-return-Result function need join_all not try_join_all
+    let results = futures::future::join_all(blocks.into_iter().map(async |block| {
+        let runcx = ToolRunContext{ workspace: ctx.workspace, api_key: ctx.api_key, dry: ctx.dry };
+        let result = dispatch(runcx, &block.name, &block.input).await;
+        result.value.map(|value| ToolResultContentBlock{ id: block.id.clone(), value, metadata: result.metadata })
+    })).await;
+    
+    if ctx.dry {
+        // result is not none mean handler return before dry run return, likely error, may be early return success
+        results.into_iter().filter_map(|r| r).for_each(|r| println!("tool return before dry: {}: {}", r.id, r.value));
+        return Ok(None);
+    }
+
+    let current_message = ctx.messages[ctx.thread.last().unwrap().get()].as_ref().unwrap();
+    let result_message_id = if current_message.role.is_user() {
+        // magically assign current message id to result message for incomplete tool-result message
+        // so that can process in memory state in later mutate stage, while results in a duplicate id
+        // in text representation which will cause validation error if you forget to manually merge them
+        current_message.id
+    } else {
+        // if you can always maintain session.messages max index == max message id, use this is enough for new id
+        MessageId::new(ctx.messages.len()).unwrap()
+    };
+    Ok(Some(Message {
+        id: result_message_id,
+        parent_id: Some(current_message.id),
+        system_message_ids: Vec::new(),
+        role: Role::User,
+        content: results.into_iter().filter_map(|x| x).map(ContentBlock::ToolResult).collect(),
+        request_config: None,
+        response_metadata: None,
+    }))
 }

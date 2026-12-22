@@ -144,6 +144,7 @@ pub struct ToolRunContext<'a> {
     pub api_key: Option<&'a str>,
     pub dry: bool,
 }
+
 #[derive(Debug)]
 pub struct ToolRunResult {
     // none for dry run return value
@@ -157,7 +158,6 @@ impl ToolRunResult {
 
 // oh, you can attach everything about a tool into a trait
 pub trait Tool {
-    const NAME: &str;
     const DEFINITION: &ToolDefinition;
     type Input;
     async fn run(ctx: ToolRunContext<'_>, input: Self::Input) -> Result<ToolRunResult>;

@@ -457,6 +457,31 @@ impl Serialize for ResponseMetadata {
     }
 }
 
+struct SystemMessageIdsDeserializeVisitor;
+impl<'de> DeserializeVisitor<'de> for SystemMessageIdsDeserializeVisitor {
+    type Value = Vec<usize>;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("system message ids")
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> where E: DeserializeError {
+        Ok(vec![v as usize])
+    }
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error> where A: SeqAccess<'de> {
+        let mut result = Vec::new();
+        while let Some(element) = seq.next_element()? {
+            result.push(element);
+        }
+        Ok(result)
+    }
+}
+struct SystemMessageIdsDeserializeSeed;
+impl<'de> DeserializeSeed<'de> for SystemMessageIdsDeserializeSeed {
+    type Value = Vec<usize>;
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error> where D: Deserializer<'de> {
+        deserializer.deserialize_any(SystemMessageIdsDeserializeVisitor)
+    }
+}
+
 struct MessageDeserializeVisitor(MessageDeserializeSeed);
 
 impl<'de> DeserializeVisitor<'de> for MessageDeserializeVisitor {
@@ -472,7 +497,8 @@ impl<'de> DeserializeVisitor<'de> for MessageDeserializeVisitor {
         while let Some(key) = map.next_key::<&str>()? {
             match key {
                 "content" => content = Some(map.next_value_seed(ContentDeserializeSeed(self.0.role))?),
-                "system" if self.0.role.is_user() => system_message_ids = Some(map.next_value::<Vec<usize>>()?),
+                "system" if self.0.role.is_user() =>
+                    system_message_ids = Some(map.next_value_seed(SystemMessageIdsDeserializeSeed)?),
                 "request" if self.0.role.is_user() => request_config = Some(map.next_value()?),
                 // currently no need to read additional information of existing messages
                 "metadata" => { map.next_value::<IgnoredAny>()?; }

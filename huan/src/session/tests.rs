@@ -410,12 +410,16 @@ fn test_read_advanced() {
         "system 2:",
         "  content: sys 2",
         "user 3:",
+        "  system: 1",
+        "  content: hello",
+        "user 4:",
         "  system: [1, 2]",
         "  content: hello",
     ] to be make!(session "system ids": [
         make!(message system 1, content: [make!(text "sys 1")]),
         make!(message system 2, content: [make!(text "sys 2")]),
-        make!(message user 3, content: [make!(text "hello")], system: [1, 2]),
+        make!(message user 3, content: [make!(text "hello")], system: [1]),
+        make!(message user 4, content: [make!(text "hello")], system: [1, 2]),
     ]));
 }
 
@@ -659,7 +663,7 @@ fn test_read_error_message_level() {
         "user 1:",
         "  content: hi",
         "  system: not-a-list",
-    ] to error "user 1.system: invalid type: string \"not-a-list\", expected a sequence at ...");
+    ] to error "user 1.system: invalid type: string \"not-a-list\", expected system message ids at ...");
 
     read_case!([
         "name: message properties based on role",

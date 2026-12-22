@@ -17,16 +17,14 @@ pub struct RunShellInput {
 pub struct RunShellTool;
 impl Tool for RunShellTool {
 
-    const NAME: &str = "shell";
     const DEFINITION: &ToolDefinition = &ToolDefinition {
-        name: Self::NAME,
+        name: "shell",
         description: "Run shell command synchronously.",
         input_schema: JsonSchema::object(&[
             ("command", JsonSchema::string("The command to run.")),
             ("description", JsonSchema::string("Provide a description to use when the agent prompt user for approval or later to diagnostic unexpected errors.")),
         ], &["command", "description"]),
     };
-
     type Input = RunShellInput;
     // TODO change process operations to async and add timeout
     async fn run(ctx: ToolRunContext<'_>, input: RunShellInput) -> Result<ToolRunResult> {

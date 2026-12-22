@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
-use super::schema::*;
 use super::fs::*;
 use super::shell::*;
 

@@ -107,6 +107,7 @@ impl Thinking {
     pub fn enabled(&self) -> bool {
         matches!(self, Self::Switch(true) | Self::Effort(_))
     }
+    #[allow(dead_code)]
     fn display(&self) -> &'static str {
         match self {
             Self::Switch(true) => "true",
@@ -220,54 +221,21 @@ pub struct Session {
     pub messages: Vec<Option<Message>>,
 }
 
-pub struct LongText<'a>(pub &'a str);
-// display major text chunks by limit length, add ellipsis and replace \n with \n
-impl<'a> fmt::Display for LongText<'a> {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        // don't directly [..80], that will cut inside code points
-        // simple way is to collect chars into string, this non copy approach is counting byte length
-        let leading_len = self.0.chars().take(42).fold(0, |acc, c| acc + c.len_utf8());
-        let trailing_len = self.0.chars().rev().take(16).fold(0, |acc, c| acc + c.len_utf8());
-        // don't forget these 2 lengths will overlap if content is short, in that case, cmp result is >
-        if leading_len + trailing_len >= self.0.len() {
-            write!(f, "{}", self.0.replace('\n', "\\n"))
-        } else {
-            write!(f, "{}...({} bytes)...{}", self.0[..leading_len].replace('\n', "\\n"),
-                self.0.len() - leading_len - trailing_len, self.0[self.0.len() - trailing_len..].replace('\n', "\\n"))
-        }
-    }
-}
-
-impl fmt::Display for ContentBlock {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ContentBlock::Text{ name: Some(name), value, .. } =>
-                write!(f, "   text: {}:\n   {}", name, LongText(value)),
-            ContentBlock::Text{ value, .. } =>
-                write!(f, "   text:\n   {}", LongText(value)),
-            ContentBlock::Thinking{ value, .. } =>
-                write!(f, "   think:\n   {}", LongText(value)),
-            ContentBlock::Attachment(_) =>
-                write!(f, "   attachment: (some attachment)"),
-            ContentBlock::ToolUse(ToolUseContentBlock{ id, name, input }) =>
-                write!(f, "   tool-use: {}:\n   {}({})", id, name, input),
-            ContentBlock::ToolResult(ToolResultContentBlock{ id, value, .. }) =>
-                write!(f, "   tool-result: {}:\n   {}", id, LongText(value)),
-        }
-    }
-}
-impl fmt::Display for Message {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {}", self.role.display(), self.id)?;
-        if let Some(parent_id) = self.parent_id { write!(f, ">{}", parent_id)?; }
-        write!(f, ":")?;
-        for block in &self.content { write!(f, "\n{}", block)?; }
-        if let Some(request_config) = &self.request_config {
-            if let Some(model) = &request_config.model { write!(f, "\n   model: {}", model)?; }
-            if request_config.title_suggestion { write!(f, "\n   title-suggestion: true")?; }
-            if let Some(thinking) = request_config.thinking { write!(f, "\n   thinking: {}", thinking.display())?; }
-            if let Some(tool_names) = &request_config.tool_names { write!(f, "\n   tools: [{}]", tool_names.join(","))?; }
-        }
-        Ok(())
-    }
-}
+// // not used currently, but should be useful as long as you want to interactively display something in cli
+// pub struct LongText<'a>(pub &'a str);
+// // display major text chunks by limit length, add ellipsis and replace \n with \n
+// impl<'a> fmt::Display for LongText<'a> {
+//     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+//         // don't directly [..80], that will cut inside code points
+//         // simple way is to collect chars into string, this non copy approach is counting byte length
+//         let leading_len = self.0.chars().take(42).fold(0, |acc, c| acc + c.len_utf8());
+//         let trailing_len = self.0.chars().rev().take(16).fold(0, |acc, c| acc + c.len_utf8());
+//         // don't forget these 2 lengths will overlap if content is short, in that case, cmp result is >
+//         if leading_len + trailing_len >= self.0.len() {
+//             write!(f, "{}", self.0.replace('\n', "\\n"))
+//         } else {
+//             write!(f, "{}...({} bytes)...{}", self.0[..leading_len].replace('\n', "\\n"),
+//                 self.0.len() - leading_len - trailing_len, self.0[self.0.len() - trailing_len..].replace('\n', "\\n"))
+//         }
+//     }
+// }

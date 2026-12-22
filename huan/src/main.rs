@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use anyhow::{Context as _, Result, bail};
 use chrono::Utc;
 use clap::Parser as _;
-use crate::session::{Ancestors, ContentBlock, Message, MessageId, Session};
+use crate::session::{Ancestors, ContentBlock, MessageId, Session};
 
 mod session;
 mod sse;
@@ -215,6 +215,10 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
     let mut session: Session = session_text.parse()?;
     println!("read session {}", session.name);
 
+    // although single tool step don't require an api key,
+    // but nowadays this program nearly always run agentic loops, so make this always required
+    let Ok(api_key) = std::env::var("HUAN_API_KEY") else { bail!("missing env var HUAN_API_KEY") };
+
     let mut workspace = session_file_path.parent().unwrap().to_owned();
     // push session.workspace into session file parent directory, works for both
     // explicit absolute path (project directory known but session file may move)
@@ -233,7 +237,6 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
         // unwrap: thread is not empty
         // unwrap: id in thread all comes from real message object's id
         let current_message = session.messages[thread.last().unwrap().get()].as_ref().unwrap();
-        println!("run message {}", current_message);
 
         let tool_use_blocks = if current_message.role.is_assistant() {
             current_message.content.iter()
@@ -246,14 +249,14 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
                     .any(|b| matches!(b, ContentBlock::ToolResult(result) if r#use.id == result.id)) => Some(r#use),
                 _ => None,
             }).collect()
-        } else /* user and no parent message, that goes to llm step */ {
+        } else /* user and no parent message, that goes to think step */ {
             Vec::new()
         };
 
-        let result_message = if tool_use_blocks.is_empty() { // run llm step            
-            let Ok(api_key) = std::env::var("HUAN_API_KEY") else { bail!("missing env var HUAN_API_KEY"); };
-            cortex::send(cortex::RunParameters {
-                session: &session,
+        let result_message = if tool_use_blocks.is_empty() {
+            println!("run think step for message {}", current_message.id);
+            cortex::run(cortex::ThinkStepContext {
+                messages: &session.messages,
                 default_model_name: "deepseek-flash",
                 base_url: command.base_url.as_deref().unwrap_or("https://api.deepseek.com/anthropic"),
                 api_key: &api_key,
@@ -261,41 +264,22 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
                 thread: &thread,
                 files: &inline_files,
             }).await?
-        } else { // run tool call step
-            let api_key = std::env::var("HUAN_API_KEY").map(|v| v.to_string()).ok();
-
-            let results = futures::future::try_join_all(tool_use_blocks.into_iter().map(|block|
-                tools::dispatch(tools::DispatchParameters { workspace: &workspace, api_key: api_key.as_deref(), dry: !command.not_dry, block })
-            )).await?;
-            if !command.not_dry {
-                None
-            } else {
-                let result_message_id = if current_message.role.is_user() {
-                    // magically assign current message id to result message for incomplete tool-result message
-                    // so that can process in memory state in later mutate stage, while results in a duplicate id
-                    // in text representation which will cause validation error if you forget to manually merge them
-                    current_message.id
-                } else {
-                    // if you can always maintain session.messages max index == max message id, use this is enough for new id
-                    MessageId::new(session.messages.len()).unwrap()
-                };
-                Some(Message {
-                    id: result_message_id,
-                    parent_id: Some(current_message.id),
-                    system_message_ids: Vec::new(),
-                    role: session::Role::User,
-                    content: results.into_iter().filter_map(|x| x).map(ContentBlock::ToolResult).collect(),
-                    request_config: None,
-                    response_metadata: None,
-                })
-            }
+        } else {
+            println!("run tools step for message {}", current_message.id);
+            tools::run(tools::ToolStepContext {
+                workspace: &workspace,
+                messages: &session.messages,
+                api_key: Some(&api_key),
+                dry: !command.not_dry,
+                thread: &thread,
+            }, &tool_use_blocks).await?
         };
 
         let Some(result_message) = result_message else {
             println!("this is dry run, use --not-dry to actually run");
             return Ok(());
         };
-        println!("result message {}", result_message);
+        println!("result message {}", result_message.id);
         let end_turn = result_message.is_complete_turn();
         
         let result_message_text = result_message.to_string()?;

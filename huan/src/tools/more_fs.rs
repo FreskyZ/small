@@ -67,9 +67,8 @@ pub struct DeepseekFileUploadInput {
 pub struct DeepseekFileUploadTool;
 impl Tool for DeepseekFileUploadTool {
 
-    const NAME: &str = "deepseek-files-upload";
     const DEFINITION: &ToolDefinition = &ToolDefinition {
-        name: Self::NAME,
+        name: "deepseek-files-upload",
         description: concat!("Upload a file. Use user_data for images, plain text, spreadsheets and ebooks; ",
             "use text_recognition or rich_layout_recognition to parse documents such as PDF, Word and PowerPoint files."),
         input_schema: JsonSchema::object(&[
@@ -84,7 +83,6 @@ impl Tool for DeepseekFileUploadTool {
             )),
         ], &["path"]),
     };
-
     type Input = DeepseekFileUploadInput;
     async fn run(ctx: ToolRunContext<'_>, input: DeepseekFileUploadInput) -> Result<ToolRunResult> {
 
@@ -173,9 +171,8 @@ struct DeepseekFilesListResult {
 pub struct DeepseekFilesListTool;
 impl Tool for DeepseekFilesListTool {
 
-    const NAME: &str = "deepseek-files-list";
     const DEFINITION: &ToolDefinition = &ToolDefinition {
-        name: Self::NAME,
+        name: "deepseek-files-list",
         description: "List files uploaded to the DeepSeek Files API, with optional paging, order and purpose filters.",
         input_schema: JsonSchema::object(&[
             ("after", JsonSchema::string("A file id cursor for pagination; returns files after this one.")),
@@ -190,7 +187,6 @@ impl Tool for DeepseekFilesListTool {
             })),
         ], &[]),
     };
-
     type Input = DeepseekFilesListInput;
     async fn run(ctx: ToolRunContext<'_>, input: DeepseekFilesListInput) -> Result<ToolRunResult> {
 
@@ -253,15 +249,13 @@ pub struct DeepseekFileIdInput {
 pub struct DeepseekFileInfoTool;
 impl Tool for DeepseekFileInfoTool {
 
-    const NAME: &str = "deepseek-files-info";
     const DEFINITION: &ToolDefinition = &ToolDefinition {
-        name: Self::NAME,
+        name: "deepseek-files-info",
         description: "Retrieve information about a file uploaded to the DeepSeek Files API.",
         input_schema: JsonSchema::object(&[
             ("file-id", JsonSchema::string("The id of the file, e.g. file-api-xxxxxxxxxxxxxxxx.")),
         ], &["file-id"]),
     };
-
     type Input = DeepseekFileIdInput;
     async fn run(ctx: ToolRunContext<'_>, input: DeepseekFileIdInput) -> Result<ToolRunResult> {
 
@@ -306,15 +300,13 @@ struct DeepseekFileDeleteResult {
 pub struct DeepseekFileDeleteTool;
 impl Tool for DeepseekFileDeleteTool {
 
-    const NAME: &str = "deepseek-files-delete";
     const DEFINITION: &ToolDefinition = &ToolDefinition {
-        name: Self::NAME,
+        name: "deepseek-files-delete",
         description: "Delete a file uploaded to the DeepSeek Files API.",
         input_schema: JsonSchema::object(&[
             ("file-id", JsonSchema::string("The id of the file to delete, e.g. file-api-xxxxxxxxxxxxxxxx.")),
         ], &["file-id"]),
     };
-
     type Input = DeepseekFileIdInput;
     async fn run(ctx: ToolRunContext<'_>, input: DeepseekFileIdInput) -> Result<ToolRunResult> {
 
