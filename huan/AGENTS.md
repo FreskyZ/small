@@ -10,6 +10,7 @@ major files and directories
 - `src/session.rs`: in memory session data types
 - `src/cortex.rs`: connect with llm conversation api
 - `src/tools/`: builtin tool call definitions and handlers
+- `src/agent.rs`: detailed logics about agentic loop
 - `docs/`: project documents
 - `script/`: utility scripts
 

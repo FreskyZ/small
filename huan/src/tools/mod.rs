@@ -1,8 +1,10 @@
 use std::path::Path;
 use anyhow::Result;
-use crate::session::{Role, MessageId, Message, ContentBlock};
+use crate::session::{ContentBlock, Message, MessageId, Messages, Role};
 use crate::session::{ToolResultContentBlock, ToolUseContentBlock};
-use schema::{Tool, ToolDefinition, ToolRunContext, ToolRunResult};
+
+use schema::{Tool, ToolRunContext, ToolRunResult};
+pub use schema::ToolDefinition; // why can you use ToolDefinition variables when it is not reexported and schema is not pub?
 
 // tool definitions and handlers
 
@@ -68,7 +70,7 @@ declare_tools!{
 
 pub struct ToolStepContext<'a> {
     pub workspace: &'a Path,
-    pub messages: &'a [Option<Message>],
+    pub messages: &'a Messages,
     // currently all these web services use api key
     pub api_key: Option<&'a str>,
     pub dry: bool,
@@ -90,7 +92,7 @@ pub async fn run(ctx: ToolStepContext<'_>, blocks: &[&ToolUseContentBlock]) -> R
         return Ok(None);
     }
 
-    let current_message = ctx.messages[ctx.thread.last().unwrap().get()].as_ref().unwrap();
+    let current_message = ctx.messages.get(*ctx.thread.last().unwrap()).unwrap();
     let result_message_id = if current_message.role.is_user() {
         // magically assign current message id to result message for incomplete tool-result message
         // so that can process in memory state in later mutate stage, while results in a duplicate id

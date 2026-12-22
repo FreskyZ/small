@@ -5,7 +5,7 @@ use serde::ser::SerializeMap as _;
 
 // tool schema include json schema and trait that include name, json schema, types and handle functions
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, PartialEq)]
 pub struct ToolDefinition {
     pub name: &'static str,
     // this is optional, but I guess you should not do that or else the model will imagine a description
@@ -29,7 +29,7 @@ fn serialize_kv_slice_as_map<S>(value: &&'static [(Str, JsonSchema)], serializer
     map.end()
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, PartialEq)]
 #[serde(untagged)] // anyof pattern don't use a type
 pub enum JsonSchema {
     Base(JsonSchemaBase),
@@ -40,7 +40,7 @@ pub enum JsonSchema {
     },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, PartialEq)]
 #[serde(tag = "type")]
 pub enum JsonSchemaBase {
     #[serde(rename = "object")]

@@ -7,7 +7,7 @@ use serde::{Serialize, Serializer, Deserialize, Deserializer};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Unexpected};
 use serde::de::{Error as DeserializeError, Visitor as DeserializeVisitor};
 use serde::ser::{Error as SerializeError, SerializeMap as _, SerializeSeq as _};
-use crate::session::{MessageId, Message, RequestConfig, ResponseMetadata, Session, ToolUseContentBlock};
+use crate::session::{MessageId, Message, Messages, RequestConfig, ResponseMetadata, Session, ToolUseContentBlock};
 use crate::session::{Thinking, Role, AttachmentKind, ContentBlock, ToolResultContentBlock, AttachmentContentBlock};
 
 // session text representation, serializing and deserializing, see also docs/text-format.md
@@ -390,23 +390,31 @@ impl<'de> DeserializeVisitor<'de> for RequestConfigDeserializeVisitor {
         let mut model = None;
         let mut thinking = None;
         let mut tool_names = None;
+        let mut lazy_tool_names = None;
         let mut title_suggestion = None;
         while let Some(key) = map.next_key::<&str>()? {
             match key {
                 "model" => model = Some(map.next_value::<&str>()?),
                 "thinking" => thinking = Some(map.next_value()?),
-                // can vec string be here? yes
-                // can option vec string be here?
-                "tools" => tool_names = Some(map.next_value()?),
+                "tools" => tool_names = Some(map.next_value::<Vec<String>>()?),
+                "lazy-tools" => lazy_tool_names = Some(map.next_value::<Vec<String>>()?),
                 "title-suggestion" => title_suggestion = Some(map.next_value()?),
                 other => return Err(DeserializeError::unknown_field(other,
                     &["model", "thinking", "tools", "title-suggestion"])),
+            }
+        }
+        if let (Some(tool_names), Some(lazy_tool_names)) = (&tool_names, &lazy_tool_names) {
+            let intersection = tool_names.iter().collect::<HashSet<_>>()
+                .intersection(&lazy_tool_names.iter().collect()).map(|v| v.as_str()).collect::<Vec<_>>().join(", ");
+            if !intersection.is_empty() {
+                return Err(DeserializeError::custom(format!("tools and lazy-tools cannot have intersection: {}", intersection)));
             }
         }
         Ok(RequestConfig {
             model: model.map(|m| m.to_string()),
             thinking,
             tool_names,
+            lazy_tool_names,
             title_suggestion: title_suggestion.unwrap_or(false),
         })
     }
@@ -431,6 +439,7 @@ impl Serialize for RequestConfig {
         }
         if self.title_suggestion { map.serialize_entry("title-suggestion", &true)?; }
         if let Some(tool_names) = &self.tool_names { map.serialize_entry("tools", tool_names)?; }
+        if let Some(lazy_tool_names) = &self.lazy_tool_names { map.serialize_entry("lazy-tools", lazy_tool_names)?; }
         map.end()
     }
 }
@@ -694,18 +703,18 @@ pub fn validate(original_value: &str, deserialize_result: SessionDeserializeResu
             sparse_messages[index] = Some(message);
         }
     }
+    let messages = Messages(sparse_messages);
 
     // ordered id of loops, e.g. 6>2>3>5>4>2 (legend: id>pid) results in loop 2,3,5,4,2
     // then save 2,3,4,5 here for comparison, or else you need to compare 2354 == 3542 == 5423 == 4235
     let mut reported_loops = Vec::<Vec<MessageId>>::new();
     // 2. validate parent relationship
-    for message in sparse_messages.iter().filter_map(|m| m.as_ref()) {
+    for message in messages.iter() {
         // following validations not related to root message
         let Some(parent_id) = message.parent_id else { continue };
 
-        // 2.1. report once invalid parent id,
-        // use .get because input id may be outside of sparse array
-        let Some(parent_message) = sparse_messages.get(parent_id.get()).and_then(|m| m.as_ref()) else {
+        // 2.1. report once invalid parent id
+        let Some(parent_message) = messages.get(parent_id) else {
             raise!("message[{}]: parent-id {} not found", message.id, parent_id);
             continue;
         };
@@ -740,21 +749,20 @@ pub fn validate(original_value: &str, deserialize_result: SessionDeserializeResu
                 break;
             }
             // ignore invalid parent id because already raised
-            let Some(parent_message) = sparse_messages.get(current_id.get()).and_then(|m| m.as_ref()) else { break };
+            let Some(parent_message) = messages.get(current_id) else { break };
             path.push(current_id);
             next_id = parent_message.parent_id;
         }
     }
 
     // 3. tool use id reference
-    for message in sparse_messages.iter().filter_map(|m| m.as_ref()).filter(|m| m.role.is_user()) {
+    for message in messages.iter().filter(|m| m.role.is_user()) {
 
         // don't directly skip when there is no parent-id, the message may still contain tool-result
         let mut tool_use_ids = message.parent_id
             // except really no parent id, regard invalid parent id out of range of
             // sparse array and invalid parent id into gaps in sparse array as no parent id
-            .and_then(|parent_id| sparse_messages.get(parent_id.get()))
-            .and_then(|message| message.as_ref())
+            .and_then(|id| messages.get(id))
             .map(|parent_message| parent_message.content.iter().fold(HashSet::new(),
                 |mut acc, block| { if let ContentBlock::ToolUse(b) = block { acc.insert(&b.id); } acc }))
             .unwrap_or_default();
@@ -770,13 +778,13 @@ pub fn validate(original_value: &str, deserialize_result: SessionDeserializeResu
             }
         }
         // while allow leaf user message to be incomplete
-        if sparse_messages.iter().filter_map(|x| x.as_ref()).any(|m| m.parent_id == Some(message.id)) && !tool_use_ids.is_empty() {
+        if messages.iter().any(|m| m.parent_id == Some(message.id)) && !tool_use_ids.is_empty() {
             let tool_use_ids = tool_use_ids.into_iter().map(|v| v.as_str()).collect::<std::collections::BinaryHeap<_>>().into_sorted_vec();
             raise!("message[{}]: parent message tool use blocks not fully responded, remaining: {}", message.id, tool_use_ids.join(", "));
         }
     }
 
-    (Session{ name, workspace, messages: sparse_messages }, errors)
+    (Session{ name, workspace, messages }, errors)
 }
 
 impl std::str::FromStr for Session {

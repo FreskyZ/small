@@ -1,15 +1,16 @@
-use std::{io::Write as _, path::Path};
+use std::io::Write as _;
 use std::fs;
 use std::path::PathBuf;
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Result, bail};
 use chrono::Utc;
 use clap::Parser as _;
-use crate::session::{Ancestors, ContentBlock, MessageId, Session};
+use crate::session::{ContentBlock, Session};
 
 mod session;
 mod sse;
-mod tools;
 mod cortex;
+mod tools;
+mod agent;
 
 #[derive(clap::Parser)]
 #[command(name = "huan", about = "huan agent cli")]
@@ -103,116 +104,12 @@ fn handle_new_session_file(file_path: Option<String>) -> Result<()> {
     Ok(())
 }
 
-fn get_thread(session: &Session, message_id: Option<usize>, fork_message_id: Option<usize>) -> Result<Vec<MessageId>> {
-
-    let thread_tail = if let Some(message_id) = fork_message_id {
-        let Some(message_id) = MessageId::new(message_id) else { bail!("invalid message id {}", message_id) };
-        let Some(message) = &session.messages[message_id.get()] else { bail!("fork message id {} not found", message_id) };
-        // input message id may be a system message
-        if message.role.is_system() || message.is_complete_turn() {
-            bail!("fork message id must be user message or incomplete assistant message");
-        }
-        // and the current known segment of thread is the message id
-        vec![message_id]
-    } else {
-        // remainings: (node: message id, path: message id[])[]
-        let mut remainings = if let Some(message_id) = message_id {
-            let Some(message_id) = MessageId::new(message_id) else { bail!("invalid message id {}", message_id) };
-            let Some(message) = &session.messages[message_id.get()] else { bail!("message id {} not found", message_id) };
-            // input message id may be a system message
-            if message.role.is_system() { bail!("cannot select a system message"); }
-            vec![(message_id, vec![message_id])]
-        } else {
-            // don't forget to exclude system message, and assistant message must have parent id, so filter by is user
-            session.messages.iter().filter_map(|m| m.as_ref())
-                .filter(|m| m.role.is_user() && m.parent_id.is_none()).map(|m| (m.id, vec![m.id])).collect()
-        };
-        let mut candidates = Vec::new();
-        while let Some((node, path)) = remainings.pop() {
-            let mut has_child = false;
-            for child in session.messages.iter().filter_map(|m| m.as_ref()).filter(|m| m.parent_id == Some(node)) {
-                has_child = true;
-                let mut child_path = path.clone();
-                child_path.push(child.id);
-                remainings.push((child.id, child_path));
-            }
-            if !has_child {
-                // unwrap: node is always valid
-                let message = session.messages[node.get()].as_ref().unwrap();
-                // walk though message tree start from non-system message will not result in system message
-                if !message.is_complete_turn() { candidates.push(path); }
-            }
-        }
-        let given = if message_id.is_some() { " given thread indicator message id" } else { "" };
-        if candidates.is_empty() {
-            bail!("cannot determine which thread to run{} because all threads are completed", given);
-        } else if candidates.len() > 1 {
-            println!("candidate threads:");
-            candidates.iter().for_each(|t| println!("  {}", t.iter().map(|id| id.to_string()).collect::<Vec<_>>().join("<")));
-            bail!("cannot determine which thread to run{} because multiple threads are incompleted", given);
-        }
-        candidates.pop().unwrap() // unwrap: validated length
-    };
-
-    // thread_tail is not empty because branch 1 must have 1 element,
-    // branch 2 data get from remainings path, which path start from length 1 and will only append
-    let mut thread = Ancestors::new(&session.messages, thread_tail[0]).map(|m| m.id).collect::<Vec<_>>();
-    thread.reverse();
-    // don't forget ancestors iterator include the input message id
-    thread.extend(thread_tail.into_iter().skip(1));
-    Ok(thread)
-}
-
-fn prepare_attachment_blocks(session: &Session, workspace: &Path, thread: &[MessageId]) -> Result<Vec<cortex::FileContent>> {
-    let mut results = Vec::<cortex::FileContent>::new();
-    for &message_id in thread {
-        let Some(message) = &session.messages[message_id.get()] else { continue };
-        for (block_index, block) in message.content.iter().enumerate() {
-            let ContentBlock::Attachment(block) = block else { continue };
-            // skip file id and url
-            if block.file_id.is_some() || block.url.is_some() { continue };
-            let Some(input_path) = &block.file_path else { bail!("all fields are empty?") };
-
-            // not allow duplicate path in a thread, not care different literal value point to the same item
-            if results.iter().any(|r| &r.path == input_path) {
-                bail!("message[{}].content[{}]: duplicate path {} in thread", message.id, block_index, input_path);
-            }
-            let file_path = workspace.join(input_path);
-            let content = fs::read(&file_path).with_context(|| format!("failed to read {}", file_path.display()))?;
-            if block.kind.is_image() {
-                let Some(inferred_type) = infer::get(&content) else {
-                    bail!("message[{}].content[{}]: cannot infer file type from content? the file may be corrupted?", message.id, block_index);
-                };
-                let inferred_media_type = inferred_type.mime_type();
-                if !matches!(inferred_media_type, "image/jpeg" | "image/png" | "image/gif" | "image/webp") {
-                    bail!("message[{}].content[{}]: unsupported media type {}", message.id, block_index, inferred_media_type);
-                }
-                let inferred_extension = inferred_type.extension();
-                let actual_extension = file_path.extension().and_then(|v| v.to_str()).unwrap_or("");
-                if inferred_extension != actual_extension {
-                    // this is a warning
-                    println!("message[{}].content[{}]: inferred ext is not same as actual ext? {} != {}", message.id, block_index, inferred_extension, actual_extension);
-                }
-                results.push(cortex::FileContent { path: input_path.clone(), media_type: inferred_media_type, content });
-            } else {
-                // the `infer` crate don't work with generic plain text, it only checks text files with special headers, like <DOCTYPE, <?xml and #!
-                // validate utf8 instead
-                if str::from_utf8(&content).is_err() {
-                    bail!("message[{}].content[{}]: currently require valid utf8 for inline document files", message.id, block_index);
-                }
-                results.push(cortex::FileContent { path: input_path.clone(), media_type: "text/plain", content });
-            }
-        }
-    }
-    Ok(results)
-}
-
 async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
     let session_file_path = fs::canonicalize(session_file_path)?;
     println!("input path {}", session_file_path.display());
 
     let mut session_text = fs::read_to_string(&session_file_path)?;
-    let mut session: Session = session_text.parse()?;
+    let session: Session = session_text.parse()?;
     println!("read session {}", session.name);
 
     // although single tool step don't require an api key,
@@ -227,23 +124,25 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
     let workspace = fs::canonicalize(workspace)?;
     println!("workspace {}", workspace.display());
 
+    let mut messages = session.messages;
     // determine a message linked list to run
-    let mut thread = get_thread(&session, command.message_id, command.fork_message_id)?;
-
+    let mut thread = agent::get_thread(&messages, command.message_id, command.fork_message_id)?;
+    // this is currently immutable
+    let request_config = agent::get_request_config(&messages, &thread)?;
     // this is currently immutable, will not add new file content block in the middle of a turn
-    let inline_files = prepare_attachment_blocks(&session, &workspace, &thread)?;
+    let inline_files = agent::prepare_attachment_blocks(&messages, &workspace, &thread)?;
 
     /* THE LOOP */ loop {
         // unwrap: thread is not empty
         // unwrap: id in thread all comes from real message object's id
-        let current_message = session.messages[thread.last().unwrap().get()].as_ref().unwrap();
+        let current_message = messages.get(*thread.last().unwrap()).unwrap();
 
         let tool_use_blocks = if current_message.role.is_assistant() {
             current_message.content.iter()
                 .filter_map(|b| match b { ContentBlock::ToolUse(r#use) => Some(r#use), _ => None }).collect()
         } else if /* is user && */ let Some(parent_id) = current_message.parent_id {
             // unwrap: validated parent id exist
-            let parent_message = session.messages[parent_id.get()].as_ref().unwrap();
+            let parent_message = messages.get(parent_id).unwrap();
             parent_message.content.iter().filter_map(|b| match b {
                 ContentBlock::ToolUse(r#use) if !current_message.content.iter()
                     .any(|b| matches!(b, ContentBlock::ToolResult(result) if r#use.id == result.id)) => Some(r#use),
@@ -256,11 +155,11 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
         let result_message = if tool_use_blocks.is_empty() {
             println!("run think step for message {}", current_message.id);
             cortex::run(cortex::ThinkStepContext {
-                messages: &session.messages,
-                default_model_name: "deepseek-flash",
+                messages: &messages,
                 base_url: command.base_url.as_deref().unwrap_or("https://api.deepseek.com/anthropic"),
                 api_key: &api_key,
                 dry: !command.not_dry,
+                request_config: &request_config,
                 thread: &thread,
                 files: &inline_files,
             }).await?
@@ -268,7 +167,7 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
             println!("run tools step for message {}", current_message.id);
             tools::run(tools::ToolStepContext {
                 workspace: &workspace,
-                messages: &session.messages,
+                messages: &messages,
                 api_key: Some(&api_key),
                 dry: !command.not_dry,
                 thread: &thread,
@@ -297,7 +196,7 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
         } else {
             thread.push(result_message.id);
             // if you can always maintain session.messages max index == max message id, use this is enough for saving new message
-            session.messages.push(Some(result_message));
+            messages.push(result_message);
         }
 
         if end_turn { println!("end turn"); break; }

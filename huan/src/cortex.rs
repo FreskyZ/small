@@ -11,9 +11,11 @@ use serde::de::{DeserializeSeed, IgnoredAny, MapAccess};
 use serde::de::{Error as DeserializeError, Visitor as DeserializeVisitor};
 use serde::ser::{SerializeMap as _, SerializeSeq as _};
 use crate::session::MessageId;
+use crate::session::Messages;
 use crate::sse::{EventStreamParser, ServerSentEvent};
 use crate::session::{AttachmentContentBlock, Role, Thinking, ToolUseContentBlock};
 use crate::session::{ContentBlock, Message, ResponseMetadata, ToolResultContentBlock};
+use crate::tools::ToolDefinition;
 
 // specific api provider's request type, response type and sse handling, not include sse itself
 
@@ -129,6 +131,20 @@ impl<'a> Serialize for MessageSerializeHelper<'a> {
     }
 }
 
+struct LazyToolDefinitionSerializeHelper {
+    definition: &'static ToolDefinition,
+}
+impl Serialize for LazyToolDefinitionSerializeHelper {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
+        let mut map = serializer.serialize_map(Some(4))?;
+        map.serialize_entry("name", self.definition.name)?;
+        map.serialize_entry("description", self.definition.description)?;
+        map.serialize_entry("input_schema", &self.definition.input_schema)?;
+        map.serialize_entry("defer_loading", &true)?;
+        map.end()
+    }
+}
+
 // you need add ?sized to struct to use that in impl
 struct MinorSerializeHelper<'k, 'v, K: ?Sized, V: ?Sized>(&'k K, &'v V);
 
@@ -140,63 +156,55 @@ impl<'k, 'v, K, V> Serialize for MinorSerializeHelper<'k, 'v, K, V>
     }
 }
 
-struct RequestBody<'a> {
-    messages: &'a [Option<Message>],
-    thread: &'a [MessageId],
-    // &File is &Session lifetime, &referenced_files is llm::run's lifetime,
-    // but it's ok to unify them to a shorter lifetime to make type definitions simpler
-    files: &'a [FileContent],
-    model: &'a str,
-    thinking: Thinking,
-    tool_names: &'a [String],
-    title_suggestion: bool,
+// flatten system messages and pick first system message out if have
+fn flatten_system_messages<'a>(messages: &'a Messages, thread: &[MessageId]) -> (Option<&'a Message>, Vec<&'a Message>) {
+    let mut first_system_message = None;
+    let mut flatten_messages = Vec::new();
+    for &message_id in thread {
+        let message = messages.get(message_id).unwrap();
+        if message_id == thread[0] && !message.system_message_ids.is_empty() {
+            first_system_message = messages.get(message.system_message_ids[0]);
+        }
+        if message.content.iter().any(|b| b.is_tool_result()) {
+            flatten_messages.push(message);
+            flatten_messages.extend(message.system_message_ids.iter().filter_map(|id| messages.get(*id)));
+        } else {
+            let skip = if message_id == thread[0] { 1 } else { 0 };
+            flatten_messages.extend(message.system_message_ids.iter().skip(skip).filter_map(|id| messages.get(*id)));
+            flatten_messages.push(message);
+        }
+    }
+    (first_system_message, flatten_messages)
 }
-impl<'a> Serialize for RequestBody<'a> {
+
+// you can now directly serialize the input context
+impl<'a> Serialize for ThinkStepContext<'a> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
         let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("model", self.model)?;
-        // flatten system message out
-        let mut first_system_message = None;
-        let mut rendered_messages = Vec::new();
-        for &message_id in self.thread {
-            let message = self.messages[message_id.get()].as_ref().unwrap();
-            if message.system_message_ids.is_empty() {
-                rendered_messages.push(message);
-            } else {
-                let mut system_messages = message.system_message_ids.iter()
-                    .map(|id| self.messages[id.get()].as_ref().unwrap()).collect::<Vec<_>>();
-                if first_system_message.is_none() {
-                    first_system_message = Some(system_messages[0]);
-                    system_messages = system_messages.split_off(1);
-                }
-                if message.content.iter().any(|b| b.is_tool_result()) {
-                    rendered_messages.push(message);
-                    system_messages.into_iter().for_each(|m| rendered_messages.push(m));
-                } else {
-                    system_messages.into_iter().for_each(|m| rendered_messages.push(m));
-                    rendered_messages.push(message);
-                }
-            }
-        }
-        map.serialize_entry("messages", &rendered_messages.into_iter()
+        map.serialize_entry("model", &self.request_config.model)?;
+
+        let (first_system_message, flatten_messages) = flatten_system_messages(self.messages, self.thread);
+        map.serialize_entry("messages", &flatten_messages.into_iter()
             .map(|m| MessageSerializeHelper{ message: m, files: self.files }).collect::<Vec<_>>())?;
         if let Some(system_message) = first_system_message {
             map.serialize_entry("system", &ContentSerializeHelper{ blocks: &system_message.content, files: self.files })?;
         }
         map.serialize_entry("stream", &true)?;
 
-        match self.thinking {
+        match self.request_config.thinking {
             Thinking::Switch(true) => map.serialize_entry("thinking", &MinorSerializeHelper("type", "enabled"))?,
             Thinking::Switch(false) => map.serialize_entry("thinking", &MinorSerializeHelper("type", "disabled"))?,
             Thinking::Effort(effort) => map.serialize_entry("output_config", &MinorSerializeHelper("effort", effort))?,
         }
 
-        let tools: Vec<_> = crate::tools::ALL_DEFINITIONS.iter()
-            .filter(|t| self.tool_names.iter().any(|n| n == t.name)).copied().collect();
-        if !tools.is_empty() {
-            map.serialize_entry("tools", &tools)?;
+        if !self.request_config.tool_definitions.is_empty() {
+            map.serialize_entry("tools", &self.request_config.tool_definitions)?;
         }
-        if self.title_suggestion {
+        if !self.request_config.lazy_tool_definitions.is_empty() {
+            map.serialize_entry("tools", &self.request_config.lazy_tool_definitions
+                .iter().map(|d| LazyToolDefinitionSerializeHelper{ definition: d }).collect::<Vec<_>>())?;
+        }
+        if self.request_config.title_suggestion {
             map.serialize_entry("title", &MinorSerializeHelper("enabled", &true))?;
         }
         map.end()
@@ -785,82 +793,31 @@ impl ResponseIntegrator {
     }
 }
 
+// filled version of crate::session::RequestConfig
+#[derive(Debug, PartialEq)]
+pub struct RequestConfig {
+    pub model: String,
+    pub thinking: Thinking,
+    pub title_suggestion: bool,
+    pub tool_definitions: Vec<&'static ToolDefinition>,
+    pub lazy_tool_definitions: Vec<&'static ToolDefinition>,
+}
 pub struct ThinkStepContext<'a> {
-    pub messages: &'a [Option<Message>],
+    pub messages: &'a Messages,
     pub base_url: &'a str,
     pub api_key: &'a str,
     pub dry: bool,
-    // should not mut into message.request_config to change .model, so provide a default value here
-    pub default_model_name: &'a str,
+    pub request_config: &'a RequestConfig,
     pub thread: &'a [MessageId],
     pub files: &'a [FileContent],
 }
+
 // return Ok(Some) for normal result, Ok(None) for dry run
 pub async fn run(ctx: ThinkStepContext<'_>) -> Result<Option<Message>> {
 
-    // only validate going to run message's tool names, don't reject all existing data
-    static EMPTY_TOOL_NAMES: Vec<String> = Vec::new();
-    // unwrap: thread is not empty
-    let thread_start_message = ctx.messages[ctx.thread[0].get()].as_ref().unwrap();
-    let tool_names = thread_start_message.request_config.as_ref().and_then(|c| c.tool_names.as_ref()).unwrap_or(&EMPTY_TOOL_NAMES);
-    let unknown_tool_names = tool_names.iter().map(|n| n.as_str())
-        .filter(|n| !crate::tools::ALL_DEFINITIONS.iter().any(|t| &t.name == n)).collect::<Vec<_>>();
-    if !unknown_tool_names.is_empty() {
-        bail!("message[{}]: unknown tool names {}", ctx.thread[0], unknown_tool_names.join(","));
-    }
-
-    let mut model = ctx.default_model_name;
-    let mut thinking = Thinking::default();
-    let mut title_suggestion = false;
-    let mut use_file_service = false;
-    for &message_id in ctx.thread {
-        let message = ctx.messages[message_id.get()].as_ref().unwrap();
-        if let Some(request_config) = &message.request_config {
-            if message.id != ctx.thread[0]
-                && let Some(modified_tool_names) = &request_config.tool_names
-                && (modified_tool_names.len() != tool_names.len()
-                    || modified_tool_names.iter().any(|m| !tool_names.contains(m))
-                    || tool_names.iter().any(|m| !modified_tool_names.contains(m)))
-            {
-                bail!("message[{}]: cannot change tool list in the middle of a thread{}", message.id,
-                    /* TODO if api provider support that */ ", use tool-addition intermediate system message instead");
-            }
-            if let Some(modified_model) = &request_config.model {
-                model = modified_model;
-            }
-            if let Some(modified_thinking) = request_config.thinking {
-                if message.id != ctx.thread[0]
-                    && thinking.enabled() != modified_thinking.enabled()
-                    && (!message.role.is_user() || message.content.iter().any(|c| c.is_tool_result()))
-                {
-                    bail!("message[{}]: cannot change thinking switch in the middle of a turn", message.id);
-                }
-                thinking = modified_thinking;
-            }
-            // track title suggestion flag if there is not tool names
-            if tool_names.is_empty() && request_config.title_suggestion { title_suggestion = true; }
-        }
-        if message.content.iter().any(|b| matches!(b, ContentBlock::Attachment(b) if b.file_id.is_some())) {
-            use_file_service = true;
-        }
-    }
-
-    // but disable title suggestion if current thread is not end with first user message
-    // now that system messages removed from thread, this is simply length = 1
-    if ctx.thread.len() != 1 {
-        title_suggestion = false;
-    }
-
-    let current_message_id = *ctx.thread.last().unwrap();
-    let request_body = RequestBody {
-        messages: &ctx.messages,
-        thread: &ctx.thread,
-        files: ctx.files,
-        model, thinking, tool_names, title_suggestion,
-    };
     // no files changed or request sent at this time, so can directly ?out
     fs::create_dir_all("/var/log/huan").context("failed to create log directory in /var/log?")?;
-    fs::write("/var/log/huan/request.json", &serde_json::to_string_pretty(&request_body)?)?;
+    fs::write("/var/log/huan/request.json", &serde_json::to_string_pretty(&ctx)?)?;
 
     let mut url = reqwest::Url::parse(&ctx.base_url)?;
     let path_name = std::path::PathBuf::from(url.path()).join("v1/messages");
@@ -869,16 +826,20 @@ pub async fn run(ctx: ThinkStepContext<'_>) -> Result<Option<Message>> {
 
     if ctx.dry { return Ok(None); }
 
+    let use_files_api = ctx.thread.iter()
+        .any(|id| ctx.messages.get(*id).unwrap().content.iter()
+        .any(|b| matches!(b, ContentBlock::Attachment(b) if b.file_id.is_some())));
+
     let client = reqwest::Client::builder().build()?;
     let request = client
         .post(url)
         .header("content-type", "application/json");
-    let request = if use_file_service {
+    let request = if use_files_api {
         request.header("anthropic-beta", "files-api-2025-04-14")
     } else { request };
     let request = request
         .bearer_auth(ctx.api_key)
-        .json(&request_body).build()?;
+        .json(&ctx).build()?;
     // unwrap: provided nanosecond is valid
     let start_time = Utc::now().with_nanosecond(0).unwrap();
     let response = client.execute(request).await?;
@@ -961,7 +922,7 @@ pub async fn run(ctx: ThinkStepContext<'_>) -> Result<Option<Message>> {
 
     Ok(Some(Message {
         id: result_message_id,
-        parent_id: Some(current_message_id),
+        parent_id: Some(*ctx.thread.last().unwrap()),
         system_message_ids: Vec::new(),
         role: Role::Assistant,
         content: response_data.content,

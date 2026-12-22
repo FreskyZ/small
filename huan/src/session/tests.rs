@@ -103,7 +103,7 @@ fn test_persistent_whitespace() {
 }
 
 // convert plain sequence to sparse array
-fn make_session(name: &str, workspace: Option<&str>, messages: Vec<Message>) -> Session {
+pub fn make_session(name: &str, workspace: Option<&str>, messages: Vec<Message>) -> Session {
     let size = messages.iter().map(|message| message.id.get()).max().map(|id| id + 1).unwrap_or(0);
     let mut sparse_messages = std::iter::repeat_with(|| None).take(size).collect::<Vec<_>>();
     for message in messages {
@@ -111,33 +111,26 @@ fn make_session(name: &str, workspace: Option<&str>, messages: Vec<Message>) -> 
         assert!(sparse_messages[index].is_none(), "duplicate message id in expected session: {}", index);
         sparse_messages[index] = Some(message);
     }
-    Session{ name: name.to_string(), workspace: workspace.map(|v| PathBuf::from(v)), messages: sparse_messages }
-}
-
-fn request_config(model: Option<&str>, thinking: Option<Thinking>, tools: Option<&[&str]>, title_suggestion: bool) -> RequestConfig {
-    RequestConfig {
-        model: model.map(str::to_string),
-        thinking,
-        tool_names: tools.map(|names| names.iter().map(|name| name.to_string()).collect()),
-        title_suggestion,
-    }
+    Session{ name: name.to_string(), workspace: workspace.map(|v| PathBuf::from(v)), messages: Messages(sparse_messages) }
 }
 
 macro_rules! make {
     (id $value:expr) =>
-        (MessageId::new($value).expect("test message id must be positive"));
+        (crate::session::MessageId::new($value).expect("test message id must be positive"));
     (text $text:literal) =>
-        (ContentBlock::Text{ name: None, value: $text.to_string() });
+        (crate::session::ContentBlock::Text{ name: None, value: $text.to_string() });
     (text $text:literal with name $name:literal) =>
-        (ContentBlock::Text{ name: Some($name.to_string()), value: $text.to_string() });
+        (crate::session::ContentBlock::Text{ name: Some($name.to_string()), value: $text.to_string() });
     (thinking $thinking:literal) =>
-        (ContentBlock::Thinking{ value: $thinking.to_string(), signature: String::new() });
+        (crate::session::ContentBlock::Thinking{ value: $thinking.to_string(), signature: String::new() });
     (thinking $thinking:literal with sig $sig:literal) =>
-        (ContentBlock::Thinking{ value: $thinking.to_string(), signature: $sig.to_string() });
+        (crate::session::ContentBlock::Thinking{ value: $thinking.to_string(), signature: $sig.to_string() });
     (use $id:literal: $name:literal $input:expr) =>
-        (ContentBlock::ToolUse(ToolUseContentBlock{ id: $id.to_string(), name: $name.to_string(), input: $input }));
+        (crate::session::ContentBlock::ToolUse(ToolUseContentBlock{ id: $id.to_string(), name: $name.to_string(), input: $input }));
+    (use $id:literal: $name:literal) => // when you don't care about tool input
+        (crate::session::ContentBlock::ToolUse(ToolUseContentBlock{ id: $id.to_string(), name: $name.to_string(), input: serde_json::json!({}) }));
     (result $id:literal: $value:expr) =>
-        (ContentBlock::ToolResult(ToolResultContentBlock{ id: $id.to_string(), value: $value.to_string(), metadata: Vec::new() }));
+        (crate::session::ContentBlock::ToolResult(ToolResultContentBlock{ id: $id.to_string(), value: $value.to_string(), metadata: Vec::new() }));
     (image id: $id:expr, url: $url:expr, path: $path:expr) => (ContentBlock::Attachment(AttachmentContentBlock{
         kind: AttachmentKind::Image,
         file_id: $id.map(str::to_string),
@@ -150,46 +143,51 @@ macro_rules! make {
         url: $url.map(str::to_string),
         file_path: $path.map(str::to_string),
     }));
+    (thinking_mode none) => (None);
+    (thinking_mode false) => (Some(Thinking::Switch(false)));
     (thinking_mode true) => (Some(Thinking::Switch(true)));
     (thinking_mode high) => (Some(Thinking::Effort("high")));
-    (request model: $model:expr, thinking: $thinking:ident, tools: $tools:expr, title-suggestion: $title_suggestion:expr $(,)?) => (
-        request_config($model, make!(thinking_mode $thinking), $tools, $title_suggestion)
-    );
-    (role user) => (Role::User);
-    (role system) => (Role::System);
-    (role assistant) => (Role::Assistant);
-    (message $role:ident $id:literal, content: [$($block:expr),+$(,)?]) =>
-        (make!(message_allprop $role, $id, None, [$($block),+], None));
-    (message $role:ident $id:literal>$pid:literal, content: [$($block:expr),+$(,)?]) =>
-        (make!(message_allprop $role, $id, Some(make!(id $pid)), [$($block),+], None));
-    (message $role:ident $id:literal, content: [$($block:expr),+$(,)?], request: $request:expr) =>
-        (make!(message_allprop $role, $id, None, [$($block),+], Some($request)));
-    (message $role:ident $id:literal>$pid:literal, content: [$($block:expr),+$(,)?], request: $request:expr) =>
-        (make!(message_allprop $role, $id, Some(make!(id $pid)), [$($block),+], Some($request)));
-    (message $role:ident $id:literal, content: [$($block:expr),+$(,)?], system: [$($sid:literal),*$(,)?]) =>
-        (make!(message_allprop_system $role, $id, None, [$($block),+], vec![$(make!(id $sid)),*]));
-    (message $role:ident $id:literal>$pid:literal, content: [$($block:expr),+$(,)?], system: [$($sid:literal),*$(,)?]) =>
-        (make!(message_allprop_system $role, $id, Some(make!(id $pid)), [$($block),+], vec![$(make!(id $sid)),*]));
-    (message_allprop $role:ident, $id:literal, $pid:expr, [$($block:expr),+$(,)?], $request:expr) => (Message {
-        id: make!(id $id),
-        parent_id: $pid,
-        system_message_ids: Vec::new(),
-        role: make!(role $role),
-        content: vec![$($block),+],
-        request_config: $request,
-        response_metadata: None,
+    (thinking_mode max) => (Some(Thinking::Effort("max")));
+    (request
+        model: $model:expr,
+        thinking: $thinking:ident,
+        tools: $tools:expr,
+        lazy-tools: $lazy_tools:expr,
+        title-suggestion: $title_suggestion:expr $(,)?
+    ) => (RequestConfig {
+        model: $model.map(str::to_string),
+        thinking: make!(thinking_mode $thinking),
+        tool_names: $tools.map(|names: Vec<&str>| names.iter().map(|name| name.to_string()).collect()),
+        lazy_tool_names: $lazy_tools.map(|names: Vec<&str>| names.iter().map(|name| name.to_string()).collect()),
+        title_suggestion: $title_suggestion,
     });
-    (message_allprop_system $role:ident, $id:literal, $pid:expr, [$($block:expr),+$(,)?], $system:expr) => (Message {
+    (role user) => (crate::session::Role::User);
+    (role system) => (crate::session::Role::System);
+    (role assistant) => (crate::session::Role::Assistant);
+    (message $role:ident $id:literal, content: [$($block:expr),+$(,)?]) =>
+        (make!(message_allprop $role, $id, None, [$($block),+], None, Vec::new()));
+    (message $role:ident $id:literal>$pid:literal, content: [$($block:expr),+$(,)?]) =>
+        (make!(message_allprop $role, $id, Some(make!(id $pid)), [$($block),+], None, Vec::new()));
+    (message $role:ident $id:literal, content: [$($block:expr),+$(,)?], request: $request:expr) =>
+        (make!(message_allprop $role, $id, None, [$($block),+], Some($request), Vec::new()));
+    (message $role:ident $id:literal>$pid:literal, content: [$($block:expr),+$(,)?], request: $request:expr) =>
+        (make!(message_allprop $role, $id, Some(make!(id $pid)), [$($block),+], Some($request), Vec::new()));
+    (message $role:ident $id:literal, content: [$($block:expr),+$(,)?], system: [$($sid:literal),*$(,)?]) =>
+        (make!(message_allprop $role, $id, None, [$($block),+], None, vec![$(make!(id $sid)),*]));
+    (message $role:ident $id:literal>$pid:literal, content: [$($block:expr),+$(,)?], system: [$($sid:literal),*$(,)?]) =>
+        (make!(message_allprop $role, $id, Some(make!(id $pid)), [$($block),+], None, vec![$(make!(id $sid)),*]));
+    (message_allprop $role:ident, $id:literal, $pid:expr, [$($block:expr),+$(,)?], $request:expr, $system:expr) => (crate::session::Message {
         id: make!(id $id),
         parent_id: $pid,
         system_message_ids: $system,
         role: make!(role $role),
         content: vec![$($block),+],
-        request_config: None,
+        request_config: $request,
         response_metadata: None,
     });
-    (session $name:literal: [$($message:expr,)+]) => (make_session($name, None, vec![$($message,)+]));
+    (session $name:literal: [$($message:expr,)+]) => (crate::session::tests::make_session($name, None, vec![$($message,)+]));
 }
+pub(crate) use make;
 
 static RE_SOURCE_LOCATION: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r"at line \d+ column \d+$").unwrap());
@@ -448,7 +446,8 @@ fn test_read_request_config() {
         ], request: make!(request
             model: Some("deepseek-flash"),
             thinking: high,
-            tools: Some(&["read", "write"]),
+            tools: Some(vec!["read", "write"]),
+            lazy-tools: None,
             title-suggestion: true,
         )),
     ]));
@@ -461,8 +460,15 @@ fn test_read_request_config() {
         "  request:",
         "    model: deepseek-flash",
     ] to be make!(session "request model": [
-        make!(message user 1, content: [make!(text "hi")],
-            request: request_config(Some("deepseek-flash"), None, None, false)),
+        make!(message user 1, content: [
+            make!(text "hi"),
+        ], request: make!(request
+            model: Some("deepseek-flash"),
+            thinking: none,
+            tools: None,
+            lazy-tools: None,
+            title-suggestion: false,
+        )),
     ]));
 
     // thinking switches
@@ -474,8 +480,15 @@ fn test_read_request_config() {
         "    thinking: false",
         "    title-suggestion: false",
     ] to be make!(session "request thinking off": [
-        make!(message user 1, content: [make!(text "hi")],
-            request: request_config(None, Some(Thinking::Switch(false)), None, false)),
+        make!(message user 1, content: [
+            make!(text "hi"),
+        ], request: make!(request
+            model: None,
+            thinking: false,
+            tools: None,
+            lazy-tools: None,
+            title-suggestion: false,
+        )),
     ]));
     read_case!([
         "name: request thinking on",
@@ -485,8 +498,15 @@ fn test_read_request_config() {
         "    thinking: true",
         "    title-suggestion: true",
     ] to be make!(session "request thinking on": [
-        make!(message user 1, content: [make!(text "hi")],
-            request: request_config(None, Some(Thinking::Switch(true)), None, true)),
+        make!(message user 1, content: [
+            make!(text "hi"),
+        ], request: make!(request
+            model: None,
+            thinking: true,
+            tools: None,
+            lazy-tools: None,
+            title-suggestion: true,
+        )),
     ]));
     read_case!([
         "name: request thinking max",
@@ -496,8 +516,36 @@ fn test_read_request_config() {
         "    thinking: max",
         "    tools: []",
     ] to be make!(session "request thinking max": [
-        make!(message user 1, content: [make!(text "hi")],
-            request: request_config(None, Some(Thinking::Effort("max")), Some(&[]), false)),
+        make!(message user 1, content: [
+            make!(text "hi"),
+        ], request: make!(request
+            model: None,
+            thinking: max,
+            tools: Some(vec![]),
+            lazy-tools: None,
+            title-suggestion: false,
+        )),
+    ]));
+
+    // lazy
+    read_case!([
+        "name: request thinking max",
+        "user 1:",
+        "  content: hi",
+        "  request:",
+        "    thinking: max",
+        "    tools: [read, shell]",
+        "    lazy-tools: [write, edit]",
+    ] to be make!(session "request thinking max": [
+        make!(message user 1, content: [
+            make!(text "hi"),
+        ], request: make!(request
+            model: None,
+            thinking: max,
+            tools: Some(vec!["read", "shell"]),
+            lazy-tools: Some(vec!["write", "edit"]),
+            title-suggestion: false,
+        )),
     ]));
 
     // empty request config object
@@ -507,8 +555,15 @@ fn test_read_request_config() {
         "  content: hi",
         "  request: {}",
     ] to be make!(session "request empty": [
-        make!(message user 1, content: [make!(text "hi")],
-            request: request_config(None, None, None, false)),
+        make!(message user 1, content: [
+            make!(text "hi"),
+        ], request: make!(request
+            model: None,
+            thinking: none,
+            tools: None,
+            lazy-tools: None,
+            title-suggestion: false,
+        )),
     ]));
 }
 
@@ -986,6 +1041,15 @@ fn test_read_error_request_config() {
         "  request:",
         "    tools: read",
     ] to error "user 1.request.tools: invalid type: string \"read\", expected a sequence at ...");
+    
+    read_case!([
+        "name: request config",
+        "user 1:",
+        "  content: hi",
+        "  request:",
+        "    tools: [read, shell]",
+        "    lazy-tools: [read, again]",
+    ] to error "user 1.request: tools and lazy-tools cannot have intersection: read at ...");
 }
 
 fn run_validation_case_with_text(original_value: &str, messages: Vec<Message>, expect_sparse_message_ids: Vec<usize>, expect_errors: Vec<&str>) {
@@ -993,7 +1057,7 @@ fn run_validation_case_with_text(original_value: &str, messages: Vec<Message>, e
         super::parse::SessionDeserializeResult { name: String::new(), workspace: None, messages });
     assert_eq!(actual_session.messages.len(), expect_sparse_message_ids.len(),
         "sparse message length not same, {:?}", actual_session.messages);
-    for (actual_message, expect_message_id) in actual_session.messages.iter().zip(expect_sparse_message_ids) {
+    for (actual_message, expect_message_id) in actual_session.messages.0.iter().zip(expect_sparse_message_ids) {
         let actual_message_id = actual_message.as_ref().map(|m| m.id.get()).unwrap_or(0);
         assert_eq!(actual_message_id, expect_message_id);
     }

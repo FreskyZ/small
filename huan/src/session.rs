@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 mod parse;
 
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 // you need system in role because you need system message in main message array
 // because you need multiple system messages
@@ -123,6 +123,7 @@ pub struct RequestConfig {
     pub thinking: Option<Thinking>,
     // option: need to distinguish omitted key and explicit empty list
     pub tool_names: Option<Vec<String>>,
+    pub lazy_tool_names: Option<Vec<String>>,
     pub title_suggestion: bool,
     // - traditional parameters, temperature, top_p, top_k, presence_penalty and frequency_penalty
     //   don't work with thinking mode, actually they are not that useful or respected in nowadays
@@ -193,22 +194,49 @@ impl Message {
 // this seems useful
 // iterator from input message (inclusive) through its ancestors until root
 pub struct Ancestors<'a> {
-    messages: &'a [Option<Message>],
+    messages: &'a Messages,
     current_id: Option<MessageId>,
 }
 impl<'a> Ancestors<'a> {
-    pub fn new(messages: &'a [Option<Message>], message_id: MessageId) -> Self {
+    pub fn new(messages: &'a Messages, message_id: MessageId) -> Self {
         Self{ messages, current_id: Some(message_id) }
     }
 }
 impl<'a> std::iter::Iterator for Ancestors<'a> {
     type Item = &'a Message;
     fn next(&mut self) -> Option<Self::Item> {
-        self.current_id.map(|id| {
-            let result = self.messages[id.get()].as_ref().unwrap();
-            self.current_id = result.parent_id;
+        self.current_id.and_then(|id| {
+            // parent id not found in messages is error,
+            // but that's not related with this type, this iterator just stop iteration
+            let result = self.messages.get(id);
+            self.current_id = result.and_then(|m| m.parent_id);
             result
         })
+    }
+}
+
+// messages sparse array, message id is index, index is message id,
+// system message and user and assistant message use same id namespace, or else you cannot put them into same sparse array
+#[derive(Debug, PartialEq)]
+pub struct Messages(Vec<Option<Message>>);
+
+impl Messages {
+    pub fn get(&self, message_id: MessageId) -> Option<&Message> {
+        self.0.get(message_id.get()).and_then(|m| m.as_ref())
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &Message> {
+        self.0.iter().filter_map(|m| m.as_ref())
+    }
+    pub fn ancestors(&self, message_id: MessageId) -> Ancestors<'_> {
+        Ancestors::new(self, message_id)
+    }
+    // append messages with exact id so that can simply push
+    pub fn push(&mut self, message: Message) {
+        assert_eq!(message.id.get(), self.0.len());
+        self.0.push(Some(message));
     }
 }
 
@@ -216,9 +244,7 @@ impl<'a> std::iter::Iterator for Ancestors<'a> {
 pub struct Session {
     pub name: String,
     pub workspace: Option<PathBuf>,
-    // sparse array of message id to message, or in other words, message id is index, index is message id,
-    // system message and user and assistant message use same namespace, or else you cannot put them into same sparse array
-    pub messages: Vec<Option<Message>>,
+    pub messages: Messages,
 }
 
 // // not used currently, but should be useful as long as you want to interactively display something in cli

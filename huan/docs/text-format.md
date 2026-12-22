@@ -94,6 +94,7 @@ A message object is a map with these keys,
   - `thinking`: use true/false for thinking switch, and low/high/max for thinking effort, default to false, more
     effort terms may be supported in future
   - `tools`: a list of tool names, e.g. `tools: [read, write, shell]`
+  - `lazy-tools`: a list of deferred loaded tool names, should not overlap with `tools`
   - `title-suggestion`: a minor deepseek api extension to suggest a title for current conversation
 - `metadata`: arbitrary metadata, this program writes some response information to generated assistant message,
   like actually used model, create time, token usage and stop reason, while don't read the key for all existing
@@ -136,7 +137,7 @@ better than requiring manually maintaining an explicit request config object for
 
 - `model` can be overwritten
 - not allow changing `thinking` switch in the middle of a turn (using thinking effort implies enable of thinking),
-- not allow changing `tools` in the middle of a thread
+- not allow changing `tools` and `lazy-tools` in the middle of a thread
 - `title-suggestion` is only applied if there is only user message or with 1 more system message in the thread
   and don't have tool calls (chitchat session)
 
