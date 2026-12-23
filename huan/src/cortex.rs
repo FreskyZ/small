@@ -12,9 +12,10 @@ use serde::de::{Error as DeserializeError, Visitor as DeserializeVisitor};
 use serde::ser::{SerializeMap as _, SerializeSeq as _};
 use crate::session::MessageId;
 use crate::session::Messages;
+use crate::session::ToolResultContentBlock;
 use crate::sse::{EventStreamParser, ServerSentEvent};
-use crate::session::{AttachmentContentBlock, Role, Thinking, ToolUseContentBlock};
-use crate::session::{ContentBlock, Message, ResponseMetadata, ToolResultContentBlock};
+use crate::session::{Attachment, Role, Thinking, ToolUse};
+use crate::session::{ContentBlock, Message, ResponseMetadata, ToolResult};
 use crate::tools::ToolDefinition;
 
 // specific api provider's request type, response type and sse handling, not include sse itself
@@ -28,12 +29,12 @@ pub struct FileContent {
     pub media_type: &'static str,
     pub content: Vec<u8>,
 }
-struct AttachmentContentBlockSerializeHelper<'a> {
-    block: &'a AttachmentContentBlock,
+struct AttachmentSerializeHelper<'a> {
+    block: &'a Attachment,
     files: &'a [FileContent],
 }
 // this renders the source object of type: image or type: document
-impl<'a> Serialize for AttachmentContentBlockSerializeHelper<'a> {
+impl<'a> Serialize for AttachmentSerializeHelper<'a> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
         let mut map = serializer.serialize_map(None)?;
         if let Some(file_id) = &self.block.file_id {
@@ -63,11 +64,66 @@ impl<'a> Serialize for AttachmentContentBlockSerializeHelper<'a> {
     }
 }
 
-struct ContentBlockSerializeHelper<'a>{
+struct ToolResultContentBlockSerializeHelper<'a> {
+    block: &'a ToolResultContentBlock,
+    files: &'a [FileContent],
+}
+impl<'a> Serialize for ToolResultContentBlockSerializeHelper<'a> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
+        let mut map = serializer.serialize_map(None)?;
+        match self.block {
+            ToolResultContentBlock::Text { value } => {
+                map.serialize_entry("type", "text")?;
+                map.serialize_entry("text", value)?;
+            },
+            ToolResultContentBlock::Attachment(block) => {
+                // this currently only supports image, but lazy to remove this after copy code
+                map.serialize_entry("type", if block.kind.is_image() { "image" } else { "document" })?;
+                map.serialize_entry("source", &AttachmentSerializeHelper{ block, files: self.files })?;
+            },
+            ToolResultContentBlock::ToolReference { name } => {
+                map.serialize_entry("type", "tool_reference")?;
+                // oh good system message tool addition tool reference object use name,
+                // user message tool result content tool reference object use tool_name
+                map.serialize_entry("tool_name", name)?;
+            },
+        }
+        map.end()
+    }
+}
+struct ToolResultContentSerializeHelper<'a>{
+    blocks: &'a [ToolResultContentBlock],
+    files: &'a [FileContent],
+}
+impl<'a> Serialize for ToolResultContentSerializeHelper<'a> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
+        let mut seq = serializer.serialize_seq(Some(self.blocks.len()))?;
+        for block in self.blocks {
+            seq.serialize_element(&ToolResultContentBlockSerializeHelper{ block, files: self.files })?;
+        }
+        seq.end()
+    }
+}
+
+struct ToolAdditionSerializeHelper<'a> {
+    name: &'a str,
+}
+impl<'a> Serialize for ToolAdditionSerializeHelper<'a> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("type", "tool_reference")?;
+        // oh good system message tool addition tool reference object use name,
+        // user message tool result content tool reference object use tool_name
+        map.serialize_entry("name", self.name)?;
+        map.end()
+    }
+}
+
+struct MessageContentBlockSerializeHelper<'a>{
     block: &'a ContentBlock,
     files: &'a [FileContent],
 }
-impl<'a> Serialize for ContentBlockSerializeHelper<'a> {
+impl<'a> Serialize for MessageContentBlockSerializeHelper<'a> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
         let mut map = serializer.serialize_map(None)?;
         match self.block {
@@ -81,38 +137,44 @@ impl<'a> Serialize for ContentBlockSerializeHelper<'a> {
             },
             ContentBlock::Attachment(block) => {
                 map.serialize_entry("type", if block.kind.is_image() { "image" } else { "document" })?;
-                map.serialize_entry("source", &AttachmentContentBlockSerializeHelper{ block, files: self.files })?;
+                map.serialize_entry("source", &AttachmentSerializeHelper{ block, files: self.files })?;
             },
             ContentBlock::Thinking{ value, signature } => {
                 map.serialize_entry("type", "thinking")?;
                 map.serialize_entry("thinking", value)?;
                 map.serialize_entry("signature", signature)?;
             },
-            ContentBlock::ToolUse(ToolUseContentBlock{ id, name, input }) => {
+            ContentBlock::ToolUse(ToolUse{ id, name, input }) => {
                 map.serialize_entry("type", "tool_use")?;
                 map.serialize_entry("id", id)?;
                 map.serialize_entry("name", name)?;
                 map.serialize_entry("input", input)?;
             },
-            ContentBlock::ToolResult(ToolResultContentBlock{ id, value, .. }) => {
+            ContentBlock::ToolResult(ToolResult{ id, content, .. }) => {
                 map.serialize_entry("type", "tool_result")?;
                 map.serialize_entry("tool_use_id", id)?;
-                map.serialize_entry("content", value)?;
+                // same as message content, after supporting tool result content blocks alaways send as
+                // content block is simpler, correct to cache and no more network traffic compare to data size
+                map.serialize_entry("content", &ToolResultContentSerializeHelper{ blocks: content, files: self.files })?;
+            },
+            ContentBlock::ToolAddition{ name } => {
+                map.serialize_entry("type", "tool_addition")?;
+                map.serialize_entry("tool", &ToolAdditionSerializeHelper{ name })?;
             },
         }
         map.end()
     }
 }
 
-struct ContentSerializeHelper<'a>{
+struct MessageContentSerializeHelper<'a>{
     blocks: &'a [ContentBlock],
     files: &'a [FileContent],
 }
-impl<'a> Serialize for ContentSerializeHelper<'a> {
+impl<'a> Serialize for MessageContentSerializeHelper<'a> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
         let mut seq = serializer.serialize_seq(Some(self.blocks.len()))?;
         for block in self.blocks {
-            seq.serialize_element(&ContentBlockSerializeHelper{ block, files: self.files })?;
+            seq.serialize_element(&MessageContentBlockSerializeHelper{ block, files: self.files })?;
         }
         seq.end()
     }
@@ -126,21 +188,22 @@ impl<'a> Serialize for MessageSerializeHelper<'a> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
         let mut map = serializer.serialize_map(Some(2))?;
         map.serialize_entry("role", &self.message.role)?;
-        map.serialize_entry("content", &ContentSerializeHelper{ blocks: &self.message.content, files: self.files })?;
+        map.serialize_entry("content", &MessageContentSerializeHelper{ blocks: &self.message.content, files: self.files })?;
         map.end()
     }
 }
 
-struct LazyToolDefinitionSerializeHelper {
+struct ToolDefinitionSerializeHelper {
     definition: &'static ToolDefinition,
+    lazy: bool,
 }
-impl Serialize for LazyToolDefinitionSerializeHelper {
+impl Serialize for ToolDefinitionSerializeHelper {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
         let mut map = serializer.serialize_map(Some(4))?;
         map.serialize_entry("name", self.definition.name)?;
         map.serialize_entry("description", self.definition.description)?;
         map.serialize_entry("input_schema", &self.definition.input_schema)?;
-        map.serialize_entry("defer_loading", &true)?;
+        if self.lazy { map.serialize_entry("defer_loading", &true)?; }
         map.end()
     }
 }
@@ -187,7 +250,7 @@ impl<'a> Serialize for ThinkStepContext<'a> {
         map.serialize_entry("messages", &flatten_messages.into_iter()
             .map(|m| MessageSerializeHelper{ message: m, files: self.files }).collect::<Vec<_>>())?;
         if let Some(system_message) = first_system_message {
-            map.serialize_entry("system", &ContentSerializeHelper{ blocks: &system_message.content, files: self.files })?;
+            map.serialize_entry("system", &MessageContentSerializeHelper{ blocks: &system_message.content, files: self.files })?;
         }
         map.serialize_entry("stream", &true)?;
 
@@ -197,12 +260,13 @@ impl<'a> Serialize for ThinkStepContext<'a> {
             Thinking::Effort(effort) => map.serialize_entry("output_config", &MinorSerializeHelper("effort", effort))?,
         }
 
-        if !self.request_config.tool_definitions.is_empty() {
-            map.serialize_entry("tools", &self.request_config.tool_definitions)?;
-        }
-        if !self.request_config.lazy_tool_definitions.is_empty() {
-            map.serialize_entry("tools", &self.request_config.lazy_tool_definitions
-                .iter().map(|d| LazyToolDefinitionSerializeHelper{ definition: d }).collect::<Vec<_>>())?;
+        let tools = self.request_config.tool_definitions.iter()
+            .map(|d| ToolDefinitionSerializeHelper { definition: d, lazy: false })
+            .chain(self.request_config.lazy_tool_definitions.iter()
+            .map(|d| ToolDefinitionSerializeHelper { definition: d, lazy: true }))
+            .collect::<Vec<_>>();
+        if !tools.is_empty() {
+            map.serialize_entry("tools", &tools)?;
         }
         if self.request_config.title_suggestion {
             map.serialize_entry("title", &MinorSerializeHelper("enabled", &true))?;
@@ -358,7 +422,7 @@ impl<'de> DeserializeVisitor<'de> for ContentBlockDeserializeVisitor {
                 let Some(id) = tool_use_id else { return Err(DeserializeError::missing_field("id")) };
                 let Some(name) = tool_use_name else { return Err(DeserializeError::missing_field("name")) };
                 let Some(input) = tool_use_input else { return Err(DeserializeError::missing_field("input")) };
-                Ok((ContentBlock::ToolUse(ToolUseContentBlock{ id, name, input }), warnings))
+                Ok((ContentBlock::ToolUse(ToolUse{ id, name, input }), warnings))
             },
             _ => unreachable!("content-start deserialize impl kind"),
         }
@@ -742,7 +806,7 @@ impl ResponseIntegrator {
                         raise!("{}: text block {} stopped before any content?", event.data, index),
                     ContentBlock::Thinking{ value, .. } if value.is_empty() =>
                         raise!("{}: thinking block {} stopped before any thinking?", event.data, index),
-                    ContentBlock::ToolUse(ToolUseContentBlock{ input, .. }) => if let Some(builder) = self.json_builders.remove(&index) {
+                    ContentBlock::ToolUse(ToolUse{ input, .. }) => if let Some(builder) = self.json_builders.remove(&index) {
                         match serde_json::from_str(&builder) {
                             Ok(v) => *input = v,
                             Err(e) => raise!("{}: tool use block {} failed to parse json: {}", event.data, index, e),

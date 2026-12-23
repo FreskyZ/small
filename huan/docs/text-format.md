@@ -126,9 +126,16 @@ Content block type is determined by the `kind` key, include
   - `input`: always have, currently a json serialized json text for tool call parameters
 - `tool-result`: tool result in a user message
   - `id`: tool use id that should appear in parent message's tool-use blocks
-  - `value`: tool execution result, can be plain text or a content block sequence, again, which currently only
-    allow `file` blocks as image results
+  - `content`: tool result content, can be plain text or a content block sequence, block type can be:
+    - `text`: normal text
+      - `value`: text content
+    - `image`: image tool result, same structure as message content's image block
+    - `tool-reference`: reference a tool in tool-search tool result
+      - `name`: tool name
+  - `value`: old field for existing data to hold tool result text content, use `content` instead
   - `metadata`: arbitrary tool execution meetadata, this program currently don't generate and read this key
+- `tool-addition`: explicitly load deferred tools in system message,
+  - `name`: revealed tool name
 
 The actual request config is determined by the first message in a thread, if it does not have a request config
 object or missing some properties, default value is selected, later messages can overwrite the default values,

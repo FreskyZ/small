@@ -27,13 +27,13 @@ impl Tool for RunShellTool {
     };
     type Input = RunShellInput;
     // TODO change process operations to async and add timeout
-    async fn run(ctx: ToolRunContext<'_>, input: RunShellInput) -> Result<ToolRunResult> {
+    async fn run(ctx: ToolRunContext<'_>, input: RunShellInput) -> Result<Option<ToolRunResult>> {
         // agent shell can be as complex as 100 crates or 100 programs,
         // and is very different between linux and windows, but the simplest version is like this
 
         if ctx.dry {
             println!("run command {} cwd {}", input.command, ctx.workspace.display());
-            return Ok(ToolRunResult::dry());
+            return Ok(None);
         }
         let mut command = std::process::Command::new("zsh");
         command.args(["-c", &input.command]);
@@ -56,6 +56,6 @@ impl Tool for RunShellTool {
         }
         // trim inplace
         result.truncate(result.trim_ascii_end().len());
-        Ok(ToolRunResult::from_value(result))
+        Ok(Some(ToolRunResult::text(result)))
     }
 }

@@ -26,25 +26,6 @@ impl Role {
     }
 }
 
-// separate tool use types so that tools dispatch function can receive a use block and produce a result block
-#[derive(Debug, PartialEq)]
-pub struct ToolUseContentBlock {
-    pub id: String,
-    pub name: String,
-    // the value types in serde_json and serde_yaml_anything are just flexible objects,
-    // it's ok to serialize and deserialize between serde_json value type and yaml text,
-    // but the actual serializing implementation is converting between json text and this
-    // value object, to aovid occupying too many short lines and decrease information density
-    pub input: serde_json::Value,
-}
-#[derive(Debug, PartialEq)]
-pub struct ToolResultContentBlock {
-    pub id: String,
-    pub value: String,
-    // tool execution metadata, logs, etc.
-    pub metadata: Vec<(String, serde_json::Value)>,
-}
-
 #[derive(Debug, PartialEq)]
 pub enum AttachmentKind {
     Image,
@@ -56,16 +37,43 @@ impl AttachmentKind {
 }
 
 #[derive(Debug, PartialEq)]
-pub struct AttachmentContentBlock {
+pub struct Attachment {
     pub kind: AttachmentKind,
     pub file_id: Option<String>,
     pub url: Option<String>,
     pub file_path: Option<String>,
 }
 
+// separate tool use types so that tools dispatch function can receive a use block and produce a result block
+#[derive(Debug, PartialEq)]
+pub struct ToolUse {
+    pub id: String,
+    pub name: String,
+    // the value types in serde_json and serde_yaml_anything are just flexible objects,
+    // it's ok to serialize and deserialize between serde_json value type and yaml text,
+    // but the actual serializing implementation is converting between json text and this
+    // value object, to aovid occupying too many short lines and decrease information density
+    pub input: serde_json::Value,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ToolResultContentBlock {
+    Text { value: String },
+    Attachment(Attachment),
+    ToolReference { name: String },
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ToolResult {
+    pub id: String,
+    pub content: Vec<ToolResultContentBlock>,
+    // tool execution metadata, logs, etc.
+    pub metadata: Vec<(String, serde_json::Value)>,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum ContentBlock {
-    Text{
+    Text {
         // use this to wrap text chunks in xml tag: <name>value</name>
         name: Option<String>,
         value: String,
@@ -82,9 +90,10 @@ pub enum ContentBlock {
         value: String,
         signature: String,
     },
-    Attachment(AttachmentContentBlock),
-    ToolUse(ToolUseContentBlock),
-    ToolResult(ToolResultContentBlock),
+    Attachment(Attachment),
+    ToolUse(ToolUse),
+    ToolResult(ToolResult),
+    ToolAddition { name: String },
 }
 impl ContentBlock {
     pub fn is_tool_use(&self) -> bool { matches!(self, Self::ToolUse{..}) }

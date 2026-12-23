@@ -384,13 +384,13 @@ data: {"type":"message_stop"}
     };
     assert!(name.is_none());
     assert_eq!(value, "## Answerpace(nextra**).");
-    let ContentBlock::ToolUse(ToolUseContentBlock{ id, name, input }) = &builder.data.content[2] else {
+    let ContentBlock::ToolUse(ToolUse{ id, name, input }) = &builder.data.content[2] else {
         panic!("content[2] is not tool-use");
     };
     assert_eq!(id, "call_00");
     assert_eq!(name, "list-directory");
     assert_eq!(input, &serde_json::json!({"max-items":200,"path":"docs"}));
-    let ContentBlock::ToolUse(ToolUseContentBlock{ id, name, input }) = &builder.data.content[3] else {
+    let ContentBlock::ToolUse(ToolUse{ id, name, input }) = &builder.data.content[3] else {
         panic!("content[3] is not tool-use");
     };
     assert_eq!(id, "call_01");

@@ -2,7 +2,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-
+use crate::session::ToolResultContentBlock;
 use super::*;
 use super::fs::*;
 use super::shell::*;
@@ -77,17 +77,19 @@ async fn read_file() {
             let result = ReadFileTool::run(
                 $workspace.ctx(),
                 ReadFileInput{ path: $path.to_string(), limit: None, offset: None },
-            ).await.expect("unexpected error");
-            let result = result.value.expect("unexpected no result");
-            assert_eq!(result, $expect);
+            ).await.expect("unexpected error").expect("not dry");
+            assert_eq!(result.content.len(), 1);
+            let ToolResultContentBlock::Text{ value } = &result.content[0] else { panic!("unexpected non text result") };
+            assert_eq!(*value, $expect);
         }};
         ($workspace:expr, expect read($path:expr, $limit:expr, $offset:expr) to be $expect:expr) => {{
             let result = ReadFileTool::run(
                 $workspace.ctx(),
                 ReadFileInput{ path: $path.to_string(), limit: $limit, offset: $offset },
-            ).await.expect("unexpected error");
-            let result = result.value.expect("unexpected no result");
-            assert_eq!(result, $expect);
+            ).await.expect("unexpected error").expect("not dry");
+            assert_eq!(result.content.len(), 1);
+            let ToolResultContentBlock::Text{ value } = &result.content[0] else { panic!("unexpected non text result") };
+            assert_eq!(*value, $expect);
         }};
         ($workspace:expr, expect read($path:expr, $limit:expr, $offset:expr) to error $expect:expr) => {{
             let result = ReadFileTool::run(
@@ -154,9 +156,10 @@ async fn write_file() {
             let result = WriteFileTool::run(
                 $workspace.ctx(),
                 WriteFileInput{ path: $path.to_string(), content: $content.to_string() },
-            ).await.expect("unexpected error");
-            let result = result.value.expect("unexpected no result");
-            assert_eq!(result, $expect);
+            ).await.expect("unexpected error").expect("not dry");
+            assert_eq!(result.content.len(), 1);
+            let ToolResultContentBlock::Text{ value } = &result.content[0] else { panic!("unexpected non text result") };
+            assert_eq!(*value, $expect);
         }};
         ($workspace:expr, expect write($path:expr, $content:expr) to error $expect:expr) => {{
             let result = WriteFileTool::run(
@@ -170,7 +173,7 @@ async fn write_file() {
                 $workspace.dry_ctx(),
                 WriteFileInput{ path: $path.to_string(), content: $content.to_string() },
             ).await.expect("unexpected error");
-            assert!(result.value.is_none());
+            assert!(result.is_none());
         }};
     }
 
@@ -225,9 +228,10 @@ async fn edit_file() {
                 $workspace.ctx(),
                 EditFileInput{ path: $path.to_string(), edits: $edits.iter()
                     .map(|(old, new)| Replacement { old: old.to_string(), new: new.to_string() }).collect() },
-            ).await.expect("unexpected error");
-            let result = result.value.expect("unexpected no result");
-            assert_eq!(result, $expect);
+            ).await.expect("unexpected error").expect("not dry");
+            assert_eq!(result.content.len(), 1);
+            let ToolResultContentBlock::Text{ value } = &result.content[0] else { panic!("unexpected non text result") };
+            assert_eq!(*value, $expect);
         }};
         ($workspace:expr, expect edit($path:expr, $edits:expr) to error $expect:expr) => {{
             let result = EditFileTool::run(
@@ -243,7 +247,7 @@ async fn edit_file() {
                 EditFileInput{ path: $path.to_string(), edits: $edits.iter()
                     .map(|(old, new)| Replacement { old: old.to_string(), new: new.to_string() }).collect() },
             ).await.expect("unexpected error");
-            assert!(result.value.is_none());
+            assert!(result.is_none());
         }};
     }
 
@@ -317,9 +321,10 @@ async fn run_shell() {
             let result = RunShellTool::run(
                 $workspace.ctx(),
                 RunShellInput{ command: $command.to_string(), description: "test".to_string() },
-            ).await.expect("unexpected error");
-            let result = result.value.expect("unexpected no result");
-            assert_eq!(result, $expect);
+            ).await.expect("unexpected error").expect("not dry");
+            assert_eq!(result.content.len(), 1);
+            let ToolResultContentBlock::Text{ value } = &result.content[0] else { panic!("unexpected non text result") };
+            assert_eq!(*value, $expect);
         }};
         // // no expected error in current implementation yet
         // ($workspace:expr, expect shell($command:expr) to error $expect:expr) => {{
@@ -334,7 +339,7 @@ async fn run_shell() {
                 $workspace.dry_ctx(),
                 RunShellInput{ command: $command.to_string(), description: "test".to_string() },
             ).await.expect("unexpected error");
-            assert!(result.value.is_none());
+            assert!(result.is_none());
         }};
     }
 

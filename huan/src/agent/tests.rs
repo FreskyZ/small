@@ -1,5 +1,5 @@
 use crate::session::tests::make;
-use crate::session::{RequestConfig, ToolResultContentBlock, ToolUseContentBlock};
+use crate::session::{RequestConfig, ToolResult, ToolUse};
 use super::*;
 
 #[test]

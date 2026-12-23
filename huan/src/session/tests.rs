@@ -115,39 +115,64 @@ pub fn make_session(name: &str, workspace: Option<&str>, messages: Vec<Message>)
 }
 
 macro_rules! make {
+    // messageid
     (id $value:expr) =>
         (crate::session::MessageId::new($value).expect("test message id must be positive"));
+    // text block
     (text $text:literal) =>
         (crate::session::ContentBlock::Text{ name: None, value: $text.to_string() });
     (text $text:literal with name $name:literal) =>
         (crate::session::ContentBlock::Text{ name: Some($name.to_string()), value: $text.to_string() });
+    // thinking block
     (thinking $thinking:literal) =>
         (crate::session::ContentBlock::Thinking{ value: $thinking.to_string(), signature: String::new() });
-    (thinking $thinking:literal with sig $sig:literal) =>
+    (thinking $thinking:literal sig $sig:literal) =>
         (crate::session::ContentBlock::Thinking{ value: $thinking.to_string(), signature: $sig.to_string() });
+    // attachment block
+    (image id: $id:expr, url: $url:expr, path: $path:expr) =>
+        (make!(@attachment crate::session::AttachmentKind::Image, $id, $url, $path));
+    (document id: $id:expr, url: $url:expr, path: $path:expr) =>
+        (make!(@attachment crate::session::AttachmentKind::Document, $id, $url, $path));
+    (@attachment $kind:expr, $id:expr, $url:expr, $path:expr) => (crate::session::ContentBlock::Attachment(crate::session::Attachment{
+        kind: $kind,
+        file_id: $id.map(str::to_string),
+        url: $url.map(str::to_string),
+        file_path: $path.map(str::to_string),
+    }));
+    // tool use block
     (use $id:literal: $name:literal $input:expr) =>
-        (crate::session::ContentBlock::ToolUse(ToolUseContentBlock{ id: $id.to_string(), name: $name.to_string(), input: $input }));
-    (use $id:literal: $name:literal) => // when you don't care about tool input
-        (crate::session::ContentBlock::ToolUse(ToolUseContentBlock{ id: $id.to_string(), name: $name.to_string(), input: serde_json::json!({}) }));
-    (result $id:literal: $value:expr) =>
-        (crate::session::ContentBlock::ToolResult(ToolResultContentBlock{ id: $id.to_string(), value: $value.to_string(), metadata: Vec::new() }));
-    (image id: $id:expr, url: $url:expr, path: $path:expr) => (ContentBlock::Attachment(AttachmentContentBlock{
-        kind: AttachmentKind::Image,
-        file_id: $id.map(str::to_string),
-        url: $url.map(str::to_string),
-        file_path: $path.map(str::to_string),
-    }));
-    (document id: $id:expr, url: $url:expr, path: $path:expr) => (ContentBlock::Attachment(AttachmentContentBlock{
-        kind: AttachmentKind::Document,
-        file_id: $id.map(str::to_string),
-        url: $url.map(str::to_string),
-        file_path: $path.map(str::to_string),
-    }));
+        (crate::session::ContentBlock::ToolUse(ToolUse{ id: $id.to_string(), name: $name.to_string(), input: $input }));
+    // when you don't care about input
+    (use $id:literal: $name:literal) =>
+        (crate::session::ContentBlock::ToolUse(ToolUse{ id: $id.to_string(), name: $name.to_string(), input: serde_json::json!({}) }));
+    // tool result block
+    (result $id:literal: $value:literal) =>
+        (crate::session::ContentBlock::ToolResult(ToolResult{ id: $id.to_string(),
+            content: vec![crate::session::ToolResultContentBlock::Text{ value: $value.to_string() }], metadata: Vec::new() }));
+    (result $id:literal: [$($content:expr),+$(,)?]) =>
+        (crate::session::ContentBlock::ToolResult(ToolResult{ id: $id.to_string(), content: vec![$($content),+], metadata: Vec::new() }));
+    // tool result block content block
+    (result_text $value:literal) =>
+        (crate::session::ToolResultContentBlock::Text{ value: $value.to_string() });
+    (result_image id: $id:expr, url: $url:expr, path: $path:expr) =>
+        (crate::session::ToolResultContentBlock::Attachment(crate::session::Attachment{
+            kind: crate::session::AttachmentKind::Image,
+            file_id: $id.map(str::to_string),
+            url: $url.map(str::to_string),
+            file_path: $path.map(str::to_string),
+        }));
+    (ref-tool $name:literal) =>
+        (crate::session::ToolResultContentBlock::ToolReference{ name: $name.to_string() });
+    // tool addition block
+    (add-tool $name:literal) =>
+        (crate::session::ContentBlock::ToolAddition{ name: $name.to_string() });
+    // thinking mode
     (thinking_mode none) => (None);
     (thinking_mode false) => (Some(Thinking::Switch(false)));
     (thinking_mode true) => (Some(Thinking::Switch(true)));
     (thinking_mode high) => (Some(Thinking::Effort("high")));
     (thinking_mode max) => (Some(Thinking::Effort("max")));
+    // request config
     (request
         model: $model:expr,
         thinking: $thinking:ident,
@@ -161,22 +186,24 @@ macro_rules! make {
         lazy_tool_names: $lazy_tools.map(|names: Vec<&str>| names.iter().map(|name| name.to_string()).collect()),
         title_suggestion: $title_suggestion,
     });
+    // role
     (role user) => (crate::session::Role::User);
     (role system) => (crate::session::Role::System);
     (role assistant) => (crate::session::Role::Assistant);
+    // message
     (message $role:ident $id:literal, content: [$($block:expr),+$(,)?]) =>
-        (make!(message_allprop $role, $id, None, [$($block),+], None, Vec::new()));
+        (make!(@message $role, $id, None, [$($block),+], None, Vec::new()));
     (message $role:ident $id:literal>$pid:literal, content: [$($block:expr),+$(,)?]) =>
-        (make!(message_allprop $role, $id, Some(make!(id $pid)), [$($block),+], None, Vec::new()));
+        (make!(@message $role, $id, Some(make!(id $pid)), [$($block),+], None, Vec::new()));
     (message $role:ident $id:literal, content: [$($block:expr),+$(,)?], request: $request:expr) =>
-        (make!(message_allprop $role, $id, None, [$($block),+], Some($request), Vec::new()));
+        (make!(@message $role, $id, None, [$($block),+], Some($request), Vec::new()));
     (message $role:ident $id:literal>$pid:literal, content: [$($block:expr),+$(,)?], request: $request:expr) =>
-        (make!(message_allprop $role, $id, Some(make!(id $pid)), [$($block),+], Some($request), Vec::new()));
+        (make!(@message $role, $id, Some(make!(id $pid)), [$($block),+], Some($request), Vec::new()));
     (message $role:ident $id:literal, content: [$($block:expr),+$(,)?], system: [$($sid:literal),*$(,)?]) =>
-        (make!(message_allprop $role, $id, None, [$($block),+], None, vec![$(make!(id $sid)),*]));
+        (make!(@message $role, $id, None, [$($block),+], None, vec![$(make!(id $sid)),*]));
     (message $role:ident $id:literal>$pid:literal, content: [$($block:expr),+$(,)?], system: [$($sid:literal),*$(,)?]) =>
-        (make!(message_allprop $role, $id, Some(make!(id $pid)), [$($block),+], None, vec![$(make!(id $sid)),*]));
-    (message_allprop $role:ident, $id:literal, $pid:expr, [$($block:expr),+$(,)?], $request:expr, $system:expr) => (crate::session::Message {
+        (make!(@message $role, $id, Some(make!(id $pid)), [$($block),+], None, vec![$(make!(id $sid)),*]));
+    (@message $role:ident, $id:literal, $pid:expr, [$($block:expr),+$(,)?], $request:expr, $system:expr) => (crate::session::Message {
         id: make!(id $id),
         parent_id: $pid,
         system_message_ids: $system,
@@ -249,7 +276,7 @@ fn test_read_basic() {
         make!(message system 1, content: [make!(text "You are a coding agent")]),
         make!(message user 2, content: [make!(text "hello")]),
         make!(message assistant 3>2, content: [
-            make!(thinking "reasoning content" with sig "sig-1"),
+            make!(thinking "reasoning content" sig "sig-1"),
             make!(text "answer content"),
             make!(use "tool-call-id-1": "read-file"(json!({ "path": "src/main.rs" }))),
         ]),
@@ -304,7 +331,6 @@ fn test_read_basic() {
         make!(message user 3, content: [make!(text "question")]),
         make!(message assistant 4>3, content: [make!(text "answer")]),
     ]));
-
 }
 
 #[test]
@@ -331,7 +357,7 @@ fn test_read_advanced() {
         make!(message user 1, content: [make!(text "think")]),
         make!(message assistant 2>1, content: [
             make!(thinking "reasoning without signature"),
-            make!(thinking "line 1\nline 2" with sig "sig-2"),
+            make!(thinking "line 1\nline 2" sig "sig-2"),
             make!(text "final" with name "answer"),
         ]),
     ]));
@@ -418,6 +444,102 @@ fn test_read_advanced() {
         make!(message system 2, content: [make!(text "sys 2")]),
         make!(message user 3, content: [make!(text "hello")], system: [1]),
         make!(message user 4, content: [make!(text "hello")], system: [1, 2]),
+    ]));
+
+    // tool-result content
+    // oh you need very long tool-use setup to test tool-result parse result
+    read_case!([
+        "name: tool result content",
+        "user 1:",
+        "  content: start",
+        "assistant 2>1:",
+        "  content:",
+        "  - kind: tool-use",
+        "    id: call-1",
+        "    name: read-file",
+        "    input: '{}'",
+        "  - kind: tool-use",
+        "    id: call-2",
+        "    name: view-image",
+        "    input: '{}'",
+        "  - kind: tool-use",
+        "    id: call-3",
+        "    name: search-tools",
+        "    input: '{}'",
+        "  - kind: tool-use",
+        "    id: call-4",
+        "    name: plain-tool",
+        "    input: '{}'",
+        "user 3>2:",
+        "  content:",
+        "  - kind: tool-result",
+        "    id: call-1",
+        "    content: plain text result",
+        "  - kind: tool-result",
+        "    id: call-2",
+        "    content:",
+        "    - kind: text",
+        "      value: image description",
+        "    - kind: image",
+        "      id: file-id-1",
+        "      url: https://example.com/image.png",
+        "      path: fallback.png",
+        "  - kind: tool-result",
+        "    id: call-3",
+        "    content:",
+        "    - kind: tool-reference",
+        "      name: read-file",
+        "    - kind: tool-reference",
+        "      name: write-file",
+        "  - kind: tool-result",
+        "    id: call-4",
+        "    content:",
+        "    - kind: text",
+        "      value: text block result",
+    ] to be make!(session "tool result content": [
+        make!(message user 1, content: [make!(text "start")]),
+        make!(message assistant 2>1, content: [
+            make!(use "call-1": "read-file"),
+            make!(use "call-2": "view-image"),
+            make!(use "call-3": "search-tools"),
+            make!(use "call-4": "plain-tool"),
+        ]),
+        make!(message user 3>2, content: [
+            make!(result "call-1": [make!(result_text "plain text result")]),
+            make!(result "call-2": [
+                make!(result_text "image description"),
+                make!(result_image
+                    id: Some("file-id-1"),
+                    url: Some("https://example.com/image.png"),
+                    path: Some("fallback.png")
+                ),
+            ]),
+            make!(result "call-3": [
+                make!(ref-tool "read-file"),
+                make!(ref-tool "write-file"),
+            ]),
+            make!(result "call-4": [make!(result_text "text block result")]),
+        ]),
+    ]));
+
+    // tool-addition
+    read_case!([
+        "name: tool addition",
+        "system 1:",
+        "  content:",
+        "  - kind: text",
+        "    value: system prompt",
+        "  - kind: tool-addition",
+        "    name: read-file",
+        "user 2:",
+        "  system: 1",
+        "  content: hello",
+    ] to be make!(session "tool addition": [
+        make!(message system 1, content: [
+            make!(text "system prompt"),
+            make!(add-tool "read-file"),
+        ]),
+        make!(message user 2, content: [make!(text "hello")], system: [1]),
     ]));
 }
 
@@ -608,6 +730,107 @@ fn test_read_whitespace_side_load() {
     ] to be make!(session "whitespace crlf": [
         make!(message user 1, content: [make!(text "alpha\r\nbeta\r\n")]),
     ]));
+
+    read_case!([
+        "name: whitespace tool result content",
+        "user 1:",
+        "  content: start",
+        "assistant 2>1:",
+        "  content:",
+        "  - kind: tool-use",
+        "    id: call-1",
+        "    name: read-file",
+        "    input: '{}'",
+        "user 3>2:",
+        "  content:",
+        "  - kind: tool-result",
+        "    id: call-1",
+        "    content: hello",
+        "    whitespace: '[[0,\"  \"]]'",
+    ] to be make!(session "whitespace tool result content": [
+        make!(message user 1, content: [make!(text "start")]),
+        make!(message assistant 2>1, content: [make!(use "call-1": "read-file")]),
+        make!(message user 3>2, content: [
+            make!(result "call-1": [make!(result_text "hello  ")]),
+        ]),
+    ]));
+    read_case!([
+        "name: whitespace tool result content",
+        "user 1:",
+        "  content: start",
+        "assistant 2>1:",
+        "  content:",
+        "  - kind: tool-use",
+        "    id: call-1",
+        "    name: read-file",
+        "    input: '{}'",
+        "user 3>2:",
+        "  content:",
+        "  - kind: tool-result",
+        "    id: call-1",
+        "    content:",
+        "    - kind: text",
+        "      value: |-",
+        "        hello",
+        "      whitespace: '[[0,\"  \"]]'",
+    ] to be make!(session "whitespace tool result content": [
+        make!(message user 1, content: [make!(text "start")]),
+        make!(message assistant 2>1, content: [make!(use "call-1": "read-file")]),
+        make!(message user 3>2, content: [
+            make!(result "call-1": [make!(result_text "hello  ")]),
+        ]),
+    ]));
+
+    // compatible
+    read_case!([
+        "name: whitespace tool result content",
+        "user 1:",
+        "  content: start",
+        "assistant 2>1:",
+        "  content:",
+        "  - kind: tool-use",
+        "    id: call-1",
+        "    name: read-file",
+        "    input: '{}'",
+        "user 3>2:",
+        "  content:",
+        "  - kind: tool-result",
+        "    id: call-1",
+        "    value: hello",
+        "    whitespace: '[[0,\"  \"]]'",
+    ] to be make!(session "whitespace tool result content": [
+        make!(message user 1, content: [make!(text "start")]),
+        make!(message assistant 2>1, content: [make!(use "call-1": "read-file")]),
+        make!(message user 3>2, content: [
+            make!(result "call-1": [make!(result_text "hello  ")]),
+        ]),
+    ]));
+    read_case!([
+        "name: whitespace tool result content",
+        "user 1:",
+        "  content: start",
+        "assistant 2>1:",
+        "  content:",
+        "  - kind: tool-use",
+        "    id: call-1",
+        "    name: read-file",
+        "    input: '{}'",
+        "user 3>2:",
+        "  content:",
+        "  - kind: tool-result",
+        "    id: call-1",
+        "    content:",
+        "    - kind: text",
+        "      value: |-",
+        "        hello",
+        "      whitespace: '[[0,\"  \"]]'",
+    ] to be make!(session "whitespace tool result content": [
+        make!(message user 1, content: [make!(text "start")]),
+        make!(message assistant 2>1, content: [make!(use "call-1": "read-file")]),
+        make!(message user 3>2, content: [
+            make!(result "call-1": [make!(result_text "hello  ")]),
+        ]),
+    ]));
 }
 
 #[test]
@@ -772,7 +995,7 @@ fn test_read_error_content_level() {
         "  content:",
         "  - kind: image",
         "    path: test.jpg",
-    ] to error "system 1.content[0]: unknown variant `image`, expected `text` at ...");
+    ] to error "system 1.content[0]: unknown variant `image`, expected `text` or `tool-addition` at ...");
     read_case!([
         "name: content block kind based on role",
         "user 1:",
@@ -931,11 +1154,49 @@ fn test_read_error_content_level() {
     ] to error "assistant 2>1.content[0]: invalid json value \"not json\", error: expected ident at line 1 column 2 at ...");
 
     read_case!([
+        "name: tool addition properties",
+        "system 1:",
+        "  content:",
+        "  - kind: tool-addition",
+    ] to error "system 1.content[0]: missing field `name` at ...");
+    read_case!([
+        "name: tool addition properties",
+        "system 1:",
+        "  content:",
+        "  - kind: tool-addition",
+        "    name: read-file",
+        "    value: extra",
+    ] to error "system 1.content[0]: unknown field `value`, expected `name` at ...");
+
+    // tool-addition is only allowed in system message and requires name
+    read_case!([
+        "name: tool addition role",
+        "user 1:",
+        "  content:",
+        "  - kind: tool-addition",
+        "    name: read-file",
+    ] to error "user 1.content[0]: unknown variant `tool-addition`, expected one of `text`, `image`, `document`, `tool-result` at ...");
+
+    read_case!([
+        "name: tool addition role",
+        "user 1:",
+        "  content: hi",
+        "assistant 2>1:",
+        "  content:",
+        "  - kind: tool-addition",
+        "    name: read-file",
+    ] to error "assistant 2>1.content[0]: unknown variant `tool-addition`, expected one of `text`, `think`, `tool-use` at ...");
+}
+
+#[test]
+fn test_read_error_tool_result() {
+
+    read_case!([
         "name: tool result content properties",
         "user 1:",
         "  content:",
         "  - kind: tool-result",
-        "    value: result",
+        "    content: result",
     ] to error "user 1.content[0]: missing field `id` at ...");
     read_case!([
         "name: tool result content properties",
@@ -943,7 +1204,7 @@ fn test_read_error_content_level() {
         "  content:",
         "  - kind: tool-result",
         "    id: call-1",
-    ] to error "user 1.content[0]: missing field `value` at ...");
+    ] to error "user 1.content[0]: missing field `content` at ...");
 
     read_case!([
         "name: tool result content properties",
@@ -951,9 +1212,86 @@ fn test_read_error_content_level() {
         "  content:",
         "  - kind: tool-result",
         "    id: call-1",
-        "    value: result",
+        "    content: result",
         "    name: nope",
-    ] to error "user 1.content[0]: unknown field `name`, expected one of `id`, `value`, `whitespace`, `metadata` at ...");
+    ] to error "user 1.content[0]: unknown field `name`, expected one of `id`, `content`, `whitespace`, `metadata` at ...");
+
+    // tool-result content block
+    read_case!([
+        "name: tool result content properties",
+        "user 1:",
+        "  content:",
+        "  - kind: tool-result",
+        "    id: call-1",
+        "    value: result",
+        "    content: result",
+    ] to error "user 1.content[0]: tool-result cannot have both value and content at ...");
+    read_case!([
+        "name: tool result content properties",
+        "user 1:",
+        "  content:",
+        "  - kind: tool-result",
+        "    id: call-1",
+        "    content: []",
+    ] to error "user 1.content[0].content: tool result content sequence cannot be empty at ...");
+    read_case!([
+        "name: tool result content properties",
+        "user 1:",
+        "  content:",
+        "  - kind: tool-result",
+        "    id: call-1",
+        "    content:",
+        "    - kind: unknown",
+    ] to error "user 1.content[0].content[0]: unknown variant `unknown`, expected one of `text`, `image`, `tool-reference` at ...");
+    read_case!([
+        "name: tool result content properties",
+        "user 1:",
+        "  content:",
+        "  - kind: tool-result",
+        "    id: call-1",
+        "    content:",
+        "    - kind: text",
+    ] to error "user 1.content[0].content[0]: missing field `value` at ...");
+    read_case!([
+        "name: tool result content properties",
+        "user 1:",
+        "  content:",
+        "  - kind: tool-result",
+        "    id: call-1",
+        "    content:",
+        "    - kind: text",
+        "      value: hi",
+        "      name: nope",
+    ] to error "user 1.content[0].content[0]: unknown field `name`, expected `value` or `whitespace` at ...");
+    read_case!([
+        "name: tool result content properties",
+        "user 1:",
+        "  content:",
+        "  - kind: tool-result",
+        "    id: call-1",
+        "    content:",
+        "    - kind: image",
+    ] to error "user 1.content[0].content[0]: image content require at least one of id, url or path at ...");
+    read_case!([
+        "name: tool result content properties",
+        "user 1:",
+        "  content:",
+        "  - kind: tool-result",
+        "    id: call-1",
+        "    content:",
+        "    - kind: tool-reference",
+    ] to error "user 1.content[0].content[0]: missing field `name` at ...");
+    read_case!([
+        "name: tool result content properties",
+        "user 1:",
+        "  content:",
+        "  - kind: tool-result",
+        "    id: call-1",
+        "    content:",
+        "    - kind: text",
+        "      value: result",
+        "    whitespace: '[[0,\" \"]]'",
+    ] to error "user 1.content[0]: tool-result whitespace cannot be used with content blocks at ...");
 }
 
 #[test]
@@ -1221,7 +1559,7 @@ fn test_validation_tool_use() {
     validation_case!([
         make!(message user 1, content: [make!(text "start")]),
         make!(message assistant 2>1, content: [
-            make!(use "call-1": "read-file" (json!({}))),
+            make!(use "call-1": "read-file"),
         ]),
         make!(message user 3>2, content: [make!(result "call-2": "result")]),
     ] to be [0, 1, 2, 3] and [
@@ -1232,7 +1570,7 @@ fn test_validation_tool_use() {
     validation_case!([
         make!(message user 1, content: [make!(text "start")]),
         make!(message assistant 2>1, content: [
-            make!(use "call-1": "read-file" (json!({}))),
+            make!(use "call-1": "read-file"),
         ]),
         make!(message user 3>2, content: [
             make!(result "call-1": "result"),
@@ -1247,8 +1585,8 @@ fn test_validation_tool_use() {
     validation_case!([
         make!(message user 1, content: [make!(text "start")]),
         make!(message assistant 2>1, content: [
-            make!(use "call-1": "read-file" (json!({}))),
-            make!(use "call-2": "write-file" (json!({}))),
+            make!(use "call-1": "read-file"),
+            make!(use "call-2": "write-file"),
         ]),
         make!(message user 3>2, content: [make!(result "call-1": "result")]),
     ] to be [0, 1, 2, 3] and ok);
@@ -1257,8 +1595,8 @@ fn test_validation_tool_use() {
     validation_case!([
         make!(message user 1, content: [make!(text "start")]),
         make!(message assistant 2>1, content: [
-            make!(use "call-1": "read-file" (json!({}))),
-            make!(use "call-2": "write-file" (json!({}))),
+            make!(use "call-1": "read-file"),
+            make!(use "call-2": "write-file"),
         ]),
         make!(message user 3>2, content: [make!(result "call-1": "result")]),
         make!(message assistant 4>3, content: [make!(text "continue")]),
@@ -1270,8 +1608,8 @@ fn test_validation_tool_use() {
     validation_case!([
         make!(message user 1, content: [make!(text "start")]),
         make!(message assistant 2>1, content: [
-            make!(use "call-1": "read-file" (json!({}))),
-            make!(use "call-2": "write-file" (json!({}))),
+            make!(use "call-1": "read-file"),
+            make!(use "call-2": "write-file"),
         ]),
         make!(message user 3>2, content: [
             make!(result "call-2": "result"),
@@ -1319,10 +1657,10 @@ fn test_write() {
             "  content:",
             "  - kind: tool-result",
             "    id: id-1",
-            "    value: result-1",
+            "    content: result-1",
             "  - kind: tool-result",
             "    id: id-2",
-            "    value: result-2",
+            "    content: result-2",
             "  - kind: text",
             "    value: by the way...",
             "",
@@ -1331,7 +1669,7 @@ fn test_write() {
 
     write_case!(
         make!(message assistant 5>42, content: [
-            make!(thinking "We need..." with sig "signature"),
+            make!(thinking "We need..." sig "signature"),
             make!(text "I've..."),
             make!(use "id-1": "tool-name"(json!({ "path": "file-name" }))),
             make!(use "id-2": "tool-name"(json!({ "path": "another-file-name" }))),
@@ -1351,6 +1689,50 @@ fn test_write() {
             "    id: id-2",
             "    name: tool-name",
             "    input: '{\"path\":\"another-file-name\"}'",
+            "",
+        ],
+    );
+
+    write_case!(
+        make!(message system 1, content: [
+            make!(text "system prompt"),
+            make!(add-tool "read-file"),
+        ]), [
+            "system 1:",
+            "  content:",
+            "  - kind: text",
+            "    value: system prompt",
+            "  - kind: tool-addition",
+            "    name: read-file",
+            "",
+        ],
+    );
+
+    write_case!(
+        make!(message user 4>3, content: [
+            make!(result "call-1": [
+                make!(result_text "image description"),
+                make!(result_image id: Some("file-id-1"), url: None, path: Some("test.jpg")),
+            ]),
+            make!(result "call-2": [make!(ref-tool "read-file"), make!(ref-tool "write-file")]),
+        ]), [
+            "user 4>3:",
+            "  content:",
+            "  - kind: tool-result",
+            "    id: call-1",
+            "    content:",
+            "    - kind: text",
+            "      value: image description",
+            "    - kind: image",
+            "      id: file-id-1",
+            "      path: test.jpg",
+            "  - kind: tool-result",
+            "    id: call-2",
+            "    content:",
+            "    - kind: tool-reference",
+            "      name: read-file",
+            "    - kind: tool-reference",
+            "      name: write-file",
             "",
         ],
     );

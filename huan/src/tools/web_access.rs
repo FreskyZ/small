@@ -86,7 +86,7 @@ impl Tool for WebSearchTool {
         ], &["query"]),
     };
     type Input = WebSearchInput;
-    async fn run(ctx: ToolRunContext<'_>, input: WebSearchInput) -> Result<ToolRunResult> {
+    async fn run(ctx: ToolRunContext<'_>, input: WebSearchInput) -> Result<Option<ToolRunResult>> {
 
         if input.query.trim().is_empty() {
             bail!("query cannot be empty");
@@ -111,7 +111,7 @@ impl Tool for WebSearchTool {
             println!("web search {}", input.query);
             bail!("missing api key for web search service");
         };
-        if ctx.dry { return Ok(ToolRunResult::dry()); }
+        if ctx.dry { return Ok(None); }
 
         let url = reqwest::Url::parse("https://api.deepseek.com/v1/tools/search")?;
         // unwrap: the new() include builder().build().unwrap()
@@ -140,8 +140,8 @@ impl Tool for WebSearchTool {
         }
         // no need to be strict on result shape, return raw text if failed to parse
         let Ok(search_results) = serde_json::from_str::<WebSearchResults>(&response_body) else {
-            return Ok(ToolRunResult::from_value(
-                format!("---\nWeb search returned results with unexpected format.\n---\n{}", response_body.trim())));
+            return Ok(Some(ToolRunResult::text(format!(
+                "---\nWeb search returned results with unexpected format.\n---\n{}", response_body.trim()))));
         };
 
         let mut text_result = String::new();
@@ -175,7 +175,7 @@ impl Tool for WebSearchTool {
             text_result.push_str("---\n");
         }
         text_result.truncate(text_result.trim_ascii_end().len());
-        Ok(ToolRunResult::from_value(text_result))
+        Ok(Some(ToolRunResult::text(text_result)))
     }
 }
 
@@ -199,7 +199,7 @@ impl Tool for WebFetchTool {
         ], &["url"]),
     };
     type Input = WebFetchInput;
-    async fn run(ctx: ToolRunContext<'_>, input: WebFetchInput) -> Result<ToolRunResult> {
+    async fn run(ctx: ToolRunContext<'_>, input: WebFetchInput) -> Result<Option<ToolRunResult>> {
 
         if input.url.is_empty() {
             bail!("url cannot be empty");
@@ -213,7 +213,7 @@ impl Tool for WebFetchTool {
         };
         if ctx.dry {
             println!("web fetch {}", input.url);
-            return Ok(ToolRunResult::dry());
+            return Ok(None);
         }
 
         let url = reqwest::Url::parse("https://api.deepseek.com/v1/tools/fetch")?;
@@ -244,8 +244,8 @@ impl Tool for WebFetchTool {
         }
         // no need to be strict on result shape, return raw text if failed to parse
         let Ok(fetch_result) = serde_json::from_str::<WebFetchResult>(&response_body) else {
-            return Ok(ToolRunResult::from_value(
-                format!("---\nWeb fetch returned results with unexpected format.\n---\n{}", response_body.trim())));
+            return Ok(Some(ToolRunResult::text(format!(
+                "---\nWeb fetch returned results with unexpected format.\n---\n{}", response_body.trim()))));
         };
         let mut text_result = String::new();
         text_result.push_str("---\n");
@@ -261,6 +261,6 @@ impl Tool for WebFetchTool {
         writeln!(&mut text_result, "content: {}", normalize_text!(fetch_content))?;
 
         text_result.truncate(text_result.trim_ascii_end().len());
-        Ok(ToolRunResult::from_value(text_result))
+        Ok(Some(ToolRunResult::text(text_result)))
     }
 }

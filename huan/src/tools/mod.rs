@@ -1,7 +1,7 @@
 use std::path::Path;
 use anyhow::Result;
 use crate::session::{ContentBlock, Message, MessageId, Messages, Role};
-use crate::session::{ToolResultContentBlock, ToolUseContentBlock};
+use crate::session::{ToolResult, ToolUse};
 
 use schema::{Tool, ToolRunContext, ToolRunResult};
 pub use schema::ToolDefinition; // why can you use ToolDefinition variables when it is not reexported and schema is not pub?
@@ -36,7 +36,7 @@ macro_rules! declare_tools {
                 <$tool>::DEFINITION,
             )+
         ];
-        async fn dispatch(ctx: ToolRunContext<'_>, name: &str, input: &serde_json::Value) -> ToolRunResult {
+        async fn dispatch(ctx: ToolRunContext<'_>, name: &str, input: &serde_json::Value) -> Option<ToolRunResult> {
             match name {
                 $(
                     name if name == <$tool>::DEFINITION.name => match serde_json::from_value(input.clone()) {
@@ -44,10 +44,10 @@ macro_rules! declare_tools {
                             // normal result is here
                             Ok(result) => result,
                             // let-else don't have e if you think that looks better
-                            Err(e) => ToolRunResult::from_value(format!("Error: {}", e)),
+                            Err(e) => Some(ToolRunResult::text(format!("Error: {}", e))),
                         },
                         // let-else don't have e if you think that looks better
-                        Err(e) => ToolRunResult::from_value(format!("Error: failed to parse input: {}", e)),
+                        Err(e) => Some(ToolRunResult::text(format!("Error: failed to parse input: {}", e))),
                     },
                 )+
                 _ => unreachable!("nowadays you need error in request builder to make unknown tool go to here"),
@@ -77,18 +77,19 @@ pub struct ToolStepContext<'a> {
     pub thread: &'a [MessageId],
 }
 
-pub async fn run(ctx: ToolStepContext<'_>, blocks: &[&ToolUseContentBlock]) -> Result<Option<Message>> {
+pub async fn run(ctx: ToolStepContext<'_>, blocks: &[&ToolUse]) -> Result<Option<Message>> {
 
     // oh, non-return-Result function need join_all not try_join_all
     let results = futures::future::join_all(blocks.into_iter().map(async |block| {
         let runcx = ToolRunContext{ workspace: ctx.workspace, api_key: ctx.api_key, dry: ctx.dry };
         let result = dispatch(runcx, &block.name, &block.input).await;
-        result.value.map(|value| ToolResultContentBlock{ id: block.id.clone(), value, metadata: result.metadata })
+        result.map(|r| ToolResult{ id: block.id.clone(), content: r.content, metadata: r.metadata })
     })).await;
     
     if ctx.dry {
         // result is not none mean handler return before dry run return, likely error, may be early return success
-        results.into_iter().filter_map(|r| r).for_each(|r| println!("tool return before dry: {}: {}", r.id, r.value));
+        // TODO not debug display
+        results.into_iter().filter_map(|r| r).for_each(|r| println!("tool return before dry: {}: {:?}", r.id, r.content));
         return Ok(None);
     }
 

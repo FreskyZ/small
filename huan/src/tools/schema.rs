@@ -3,6 +3,8 @@ use anyhow::Result;
 use serde::{Serialize, Serializer};
 use serde::ser::SerializeMap as _;
 
+use crate::session::ToolResultContentBlock;
+
 // tool schema include json schema and trait that include name, json schema, types and handle functions
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -147,18 +149,20 @@ pub struct ToolRunContext<'a> {
 
 #[derive(Debug)]
 pub struct ToolRunResult {
-    // none for dry run return value
-    pub value: Option<String>,
+    pub content: Vec<ToolResultContentBlock>,
     pub metadata: Vec<(String, serde_json::Value)>,
 }
 impl ToolRunResult {
-    pub fn dry() -> Self { Self { value: None, metadata: Vec::new() } }
-    pub fn from_value(value: String) -> Self { Self { value: Some(value), metadata: Vec::new() } }
+    pub fn text(value: String) -> Self {
+        Self { content: vec![ToolResultContentBlock::Text { value }], metadata: Vec::new() }
+    }
 }
 
 // oh, you can attach everything about a tool into a trait
 pub trait Tool {
     const DEFINITION: &ToolDefinition;
     type Input;
-    async fn run(ctx: ToolRunContext<'_>, input: Self::Input) -> Result<ToolRunResult>;
+    // return None for dry run
+    // if you have collected metadata before dry run check, just print them inside if dry
+    async fn run(ctx: ToolRunContext<'_>, input: Self::Input) -> Result<Option<ToolRunResult>>;
 }

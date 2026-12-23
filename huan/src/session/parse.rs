@@ -7,8 +7,8 @@ use serde::{Serialize, Serializer, Deserialize, Deserializer};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Unexpected};
 use serde::de::{Error as DeserializeError, Visitor as DeserializeVisitor};
 use serde::ser::{Error as SerializeError, SerializeMap as _, SerializeSeq as _};
-use crate::session::{MessageId, Message, Messages, RequestConfig, ResponseMetadata, Session, ToolUseContentBlock};
-use crate::session::{Thinking, Role, AttachmentKind, ContentBlock, ToolResultContentBlock, AttachmentContentBlock};
+use crate::session::{MessageId, Message, Messages, RequestConfig, ResponseMetadata, Session, ToolUse};
+use crate::session::{Thinking, Role, AttachmentKind, ContentBlock, ToolResult, ToolResultContentBlock, Attachment};
 
 // session text representation, serializing and deserializing, see also docs/text-format.md
 
@@ -85,6 +85,12 @@ impl Serialize for Role {
     }
 }
 
+// serde_yaml_ng throws error on map.next_value::<&str>() when there is escape in string content,
+// that it cannot provide a str with same lifetime as deserialize input (the 'de lifetime you write everywhere
+// in this file), this is reasonable, the confusing part is that serde provides impl<T> Deserialize for Cow<T>,
+// but it calls T::Owned::deserialize, which always calls String::deserialize for map.next_value::<Cow<str>>()
+// with possible redundent allocation, the correct answer is this helper type, to make it more confusing, there
+// is #[serde(borrow)] for Cow<str> to use in derive macros, but why is this not available in impl Deserialize?
 struct CowStrDeserializeVisitor;
 impl<'de> DeserializeVisitor<'de> for CowStrDeserializeVisitor {
     type Value = Cow<'de, str>;
@@ -112,11 +118,193 @@ impl<'de> DeserializeSeed<'de> for CowStrDeserializeSeed {
     }
 }
 
-// to collect value from value+whitespace multiple keys, you must custom deserialize
-// include some validations here by the way to improve source location reporting compare to later validation function
-struct ContentBlockDeserializeVisitor(Role);
+fn deserialize_inline_json<'de, T: Deserialize<'de>, E: DeserializeError>(text: &'de str) -> Result<T, E> {
+    serde_json::from_str(text).map_err(|e| DeserializeError::custom(format!("invalid json value \"{}\", error: {}", text, e)))
+}
 
-impl<'de> DeserializeVisitor<'de> for ContentBlockDeserializeVisitor {
+// the operation of side load whitespaces now spread over text, think, tool result and tool result content text
+fn deserialize_long_text<E: DeserializeError>(value: Cow<str>, whitespace: Option<Vec<(usize, String)>>) -> Result<String, E> {
+    // check value before whitespace don't have trailing whitespaces
+    if value.trim_ascii_end().len() != value.len() {
+        return Err(E::custom("unexpected trailing whitespace in text content"));
+    } else if let Some(position) = value.find(" \n") {
+        return Err(E::custom(format!("unexpected intermediate trailing whitespace at byte position {}", position)));
+    }
+    // then merge whitespace records
+    if let Some(whitespace) = whitespace {
+        merge_trailing_whitespace_records(value.as_ref(), whitespace)
+            .map_err(|e| E::custom(format!("failed to side unload: {}", e)))
+    } else { Ok(value.into_owned()) }
+}
+fn serialize_long_text<S: Serializer>(map: &mut S::SerializeMap, key: &str, value: &str) -> Result<(), S::Error> {
+    let (trimmed_value, whitespace) = side_load_trailing_whitespaces(value);
+    if whitespace.is_empty() {
+        map.serialize_entry(key, value)
+    } else {
+        map.serialize_entry(key, &trimmed_value)?;
+        map.serialize_entry("whitespace", &serde_json::to_string(&whitespace).map_err(SerializeError::custom)?)
+    }
+}
+
+// tool result content block in tool-result's content field, can be text, image or tool-reference
+struct ToolResultContentBlockDeserializeVisitor;
+
+impl<'de> DeserializeVisitor<'de> for ToolResultContentBlockDeserializeVisitor {
+    type Value = ToolResultContentBlock;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("tool result content block")
+    }
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error> where A: MapAccess<'de> {
+        let mut kind: Option<&'static str> = None;
+        let mut value = None;
+        let mut whitespace = None;
+        let mut name = None;
+        let mut file_id = None;
+        let mut file_url = None;
+        let mut file_path = None;
+        while let Some(key) = map.next_key::<&str>()? {
+            match key {
+                "kind" => {
+                    kind = match map.next_value::<&str>()? {
+                        "text" => Some("text"),
+                        "image" => Some("image"),
+                        "tool-reference" => Some("tool-reference"),
+                        other => return Err(DeserializeError::unknown_variant(other, &["text", "image", "tool-reference"])),
+                    };
+                },
+                other if kind.is_none() => return Err(DeserializeError::unknown_field(other, &["kind before other fields"])),
+                "value" if kind == Some("text") => value = Some(map.next_value_seed(CowStrDeserializeSeed)?),
+                "whitespace" if kind == Some("text") => whitespace = Some(deserialize_inline_json(map.next_value()?)?),
+                "name" if kind == Some("tool-reference") => name = Some(map.next_value()?),
+                "id" if kind == Some("image") => file_id = Some(map.next_value()?),
+                "url" if kind == Some("image") => file_url = Some(map.next_value()?),
+                "path" if kind == Some("image") => file_path = Some(map.next_value()?),
+                other => return Err(DeserializeError::unknown_field(other, match kind {
+                    Some("text") => &["value", "whitespace"],
+                    Some("image") => &["id", "url", "path"],
+                    Some("tool-reference") => &["name"],
+                    _ => unreachable!("how do you reach here? {:?}", kind),
+                })),
+            }
+        }
+        let Some(kind) = kind else { return Err(DeserializeError::missing_field("kind")) };
+        match kind {
+            "text" => {
+                let Some(value) = value else { return Err(DeserializeError::missing_field("value")) };
+                Ok(ToolResultContentBlock::Text{ value: deserialize_long_text(value, whitespace)? })
+            },
+            "image" => {
+                if file_id.is_none() && file_url.is_none() && file_path.is_none() {
+                    return Err(DeserializeError::custom("image content require at least one of id, url or path"));
+                }
+                let kind = AttachmentKind::Image; // only support image for now
+                Ok(ToolResultContentBlock::Attachment(Attachment{ kind, file_id, url: file_url, file_path }))
+            },
+            "tool-reference" => {
+                let Some(name) = name else { return Err(DeserializeError::missing_field("name")) };
+                Ok(ToolResultContentBlock::ToolReference{ name })
+            },
+            _ => unreachable!("how do you reach here? {}", kind),
+        }
+    }
+}
+impl<'de> Deserialize<'de> for ToolResultContentBlock {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error> where D: Deserializer<'de> {
+        deserializer.deserialize_map(ToolResultContentBlockDeserializeVisitor)
+    }
+}
+
+// tool result content field can be plain text or a content block sequence
+// need this to avoid tool-result.content[0].value + tool-result.content[0].whitespace + tool-result.whitespace
+enum ToolResultContentDeserializeResult {
+    Plain(String),
+    ContentBlocks(Vec<ToolResultContentBlock>),
+}
+struct ToolResultContentDeserializeVisitor;
+impl<'de> DeserializeVisitor<'de> for ToolResultContentDeserializeVisitor {
+    type Value = ToolResultContentDeserializeResult;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("tool result content")
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> where E: DeserializeError {
+        Ok(ToolResultContentDeserializeResult::Plain(v.to_string()))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> where E: DeserializeError {
+        Ok(ToolResultContentDeserializeResult::Plain(v.to_string()))
+    }
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error> where A: SeqAccess<'de> {
+        let mut results = Vec::new();
+        while let Some(block) = seq.next_element()? {
+            results.push(block);
+        }
+        if results.is_empty() {
+            return Err(DeserializeError::custom("tool result content sequence cannot be empty"));
+        }
+        Ok(ToolResultContentDeserializeResult::ContentBlocks(results))
+    }
+}
+struct ToolResultContentDeserializeSeed;
+impl<'de> DeserializeSeed<'de> for ToolResultContentDeserializeSeed {
+    type Value = ToolResultContentDeserializeResult;
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error> where D: Deserializer<'de> {
+        deserializer.deserialize_any(ToolResultContentDeserializeVisitor)
+    }
+}
+
+struct ToolResultContentBlockSerializeHelper<'a>(&'a ToolResultContentBlock);
+
+impl<'a> Serialize for ToolResultContentBlockSerializeHelper<'a> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
+        let mut map = serializer.serialize_map(None)?;
+        match self.0 {
+            ToolResultContentBlock::Text{ value } => {
+                map.serialize_entry("kind", "text")?;
+                // you cannot infer this?
+                serialize_long_text::<S>(&mut map, "value", value)?;
+            },
+            ToolResultContentBlock::Attachment(Attachment{ kind, file_id, url, file_path }) => {
+                map.serialize_entry("kind", if kind.is_image() { "image" } else { "document" })?;
+                if let Some(file_id) = file_id {
+                    map.serialize_entry("id", file_id)?;
+                }
+                if let Some(file_url) = url {
+                    map.serialize_entry("url", file_url)?;
+                }
+                if let Some(file_path) = file_path {
+                    map.serialize_entry("path", file_path)?;
+                }
+            },
+            ToolResultContentBlock::ToolReference{ name } => {
+                map.serialize_entry("kind", "tool-reference")?;
+                map.serialize_entry("name", name)?;
+            },
+        }
+        map.end()
+    }
+}
+
+struct ToolResultContentSerializeHelper<'a>(&'a [ToolResultContentBlock]);
+
+impl<'a> Serialize for ToolResultContentSerializeHelper<'a> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for block in self.0 {
+            seq.serialize_element(&ToolResultContentBlockSerializeHelper(block))?;
+        }
+        seq.end()
+    }
+}
+
+// to collect value from value+whitespace multiple keys, you must custom deserialize
+// update: that's the old reason, now that there is too many reasons for custom deserialize,
+// like acceptting both plain text and sequence of blocks without really using another layer of enum
+// update: also accept plain integers, yaml don't accept this when expecting str although they look similar
+// like validation errors raised here have minimal source location information,
+// like cow<str> handling for long text, these may be implemented in derive macro style,
+// but that will result in I guess x3 lines of code configuring serde, will make original declaration unreadable
+struct MessageContentBlockDeserializeVisitor(Role);
+
+impl<'de> DeserializeVisitor<'de> for MessageContentBlockDeserializeVisitor {
     type Value = ContentBlock;
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("content block")
@@ -126,6 +314,7 @@ impl<'de> DeserializeVisitor<'de> for ContentBlockDeserializeVisitor {
         let mut name = None;
         let mut value = None;
         let mut whitespace = None;
+        let mut content = None;
         let mut file_id = None;
         let mut file_url = None;
         let mut file_path = None;
@@ -142,115 +331,113 @@ impl<'de> DeserializeVisitor<'de> for ContentBlockDeserializeVisitor {
                         ("think", Role::Assistant) => Some("think"),
                         ("tool-use", Role::Assistant) => Some("tool-use"),
                         ("tool-result", Role::User) => Some("tool-result"),
+                        ("tool-addition", Role::System) => Some("tool-addition"),
                         (other, _) => return Err(DeserializeError::unknown_variant(other, match self.0 {
-                            Role::System => &["text"], // system
+                            Role::System => &["text", "tool-addition"],
                             Role::User => &["text", "image", "document", "tool-result"],
                             Role::Assistant => &["text", "think", "tool-use"],
                         })),
                     };
                 },
                 other if kind.is_none() => return Err(DeserializeError::unknown_field(other, &["kind before other fields"])),
-                "name" if matches!(kind, Some("text" | "tool-use")) => name = Some(map.next_value()?),
-                // this also need cowstr similar to tool use input
+                "name" if matches!(kind, Some("text" | "tool-use" | "tool-addition")) => name = Some(map.next_value()?),
                 "value" if matches!(kind, Some("text" | "think" | "tool-result")) =>
                     value = Some(map.next_value_seed(CowStrDeserializeSeed)?),
                 // whitespace records is inline json
-                "whitespace" if matches!(kind, Some("text" | "think" | "tool-result")) => {
-                    let text = map.next_value::<&str>()?;
-                    whitespace = Some(serde_json::from_str::<Vec<(usize, String)>>(text)
-                        .map_err(|e| DeserializeError::custom(format!("invalid json value \"{}\", error: {}", text, e)))?);
-                }
+                "whitespace" if matches!(kind, Some("text" | "think" | "tool-result")) =>
+                    whitespace = Some(deserialize_inline_json(map.next_value()?)?),
                 "signature" if kind == Some("think") => signature = Some(map.next_value()?),
+                "content" if kind == Some("tool-result") =>
+                    content = Some(map.next_value_seed(ToolResultContentDeserializeSeed)?),
                 "id" if matches!(kind, Some("image" | "document")) => file_id = Some(map.next_value()?),
                 "url" if matches!(kind, Some("image" | "document")) => file_url = Some(map.next_value()?),
                 "path" if matches!(kind, Some("image" | "document")) => file_path = Some(map.next_value()?),
                 "id" if matches!(kind, Some("tool-use" | "tool-result")) => tool_use_id = Some(map.next_value()?),
                 // tool use input is inline json
-                "input" if kind == Some("tool-use") => {
-                    // // not this, sometimes underlying deserializer cannot provide a borrowed string,
-                    // // like when there is escape in the original text
-                    // tool_use_input = Some(serde_json::from_str::<serde_json::Value>(map.next_value::<&str>()?)
-                    // // not this, this calls generic impl<T> Deserialize for Cow<T>
-                    // // which calls T::Owned::deserialize which always calls String::deserialize and lose the str benefit
-                    // tool_use_input = Some(serde_json::from_str::<serde_json::Value>(map.next_value::<Cow<str>>()?.as_ref())
-                    // // the correct answer is this, serde has impl Deserializer for Cow<str>,
-                    // // and has #[serde(borrow)] for Cow<str> struct fields, but don't have this, why?
-                    let text = map.next_value_seed(CowStrDeserializeSeed)?;
-                    tool_use_input = Some(serde_json::from_str::<serde_json::Value>(text.as_ref())
-                        // invalid json value \"not json\", error: expected ident at line 1 column 2
-                        .map_err(|e| DeserializeError::custom(format!("invalid json value \"{}\", error: {}", text, e)))?);
-                }
+                "input" if kind == Some("tool-use") =>
+                    tool_use_input = Some(deserialize_inline_json(map.next_value_seed(CowStrDeserializeSeed)?.as_ref())?),
                 // no need to precisely read tool execution metadata
                 "metadata" if kind == Some("tool-result") => { map.next_value::<IgnoredAny>()?; },
                 other => return Err(DeserializeError::unknown_field(other, match kind {
-                    None => unreachable!(),
                     Some("text") => &["name", "value", "whitespace"],
                     Some("image") => &["id", "url", "path"],
                     Some("document") => &["id", "url", "path"],
                     Some("think") => &["value", "signature", "whitespace"],
                     Some("tool-use") => &["id", "name", "input"],
-                    Some("tool-result") => &["id", "value", "whitespace", "metadata"],
-                    Some(_) => unreachable!(),
+                    Some("tool-result") => &["id", "content", "whitespace", "metadata"],
+                    Some("tool-addition") => &["name"],
+                    _ => unreachable!("how do you reach this? {:?}", kind),
                 })),
             }
         }
 
         let Some(kind) = kind else { return Err(DeserializeError::missing_field("kind")) };
-        // tool-use don't use value, process first
-        if kind == "tool-use" {
-            let Some(id) = tool_use_id else { return Err(DeserializeError::missing_field("id")) };
-            let Some(name) = name else { return Err(DeserializeError::missing_field("name")) };
-            let Some(input) = tool_use_input else { return Err(DeserializeError::missing_field("input")) };
-            return Ok(ContentBlock::ToolUse(ToolUseContentBlock{ id, name, input }));
-        // attachment don't use value, process first, too
-        } else if matches!(kind, "image" | "document") {
-            if file_id.is_none() && file_url.is_none() && file_path.is_none() {
-                return Err(DeserializeError::custom(format!("{} content require at least one of id, url or path", kind)));
-            }
-            let kind = if kind == "image" { AttachmentKind::Image } else { AttachmentKind::Document };
-            return Ok(ContentBlock::Attachment(AttachmentContentBlock { kind, file_id, url: file_url, file_path }));
-        }
-
-        // check value before whitespace don't have trailing whitespaces
-        let Some(value) = value else { return Err(DeserializeError::missing_field("value")) };
-        if value.trim_ascii_end().len() != value.len() {
-            return Err(DeserializeError::custom("unexpected trailing whitespace in text content"));
-        } else if let Some(position) = value.find(" \n") {
-            return Err(DeserializeError::custom(format!("unexpected intermediate trailing whitespace at byte position {}", position)));
-        }
-        // then merge whitespace records
-        let value = if let Some(whitespace) = whitespace {
-            merge_trailing_whitespace_records(&value, whitespace)
-                .map_err(|e| DeserializeError::custom(format!("failed to side unload: {}", e)))?
-        } else { value.to_string() };
-
         match kind {
-            "text" => Ok(ContentBlock::Text{ name, value }),
-            "think" => Ok(ContentBlock::Thinking{
-                value,
-                // signature is not important in compatible api, no need to be too strict
-                signature: signature.unwrap_or_default(),
-            }),
-            "tool-result" => Ok(ContentBlock::ToolResult(ToolResultContentBlock{
-                id: tool_use_id.ok_or_else(|| DeserializeError::missing_field("id"))?,
-                value,
-                metadata: Vec::new(),
-            })),
-            _ => unreachable!(),
+            "text" => {
+                let Some(value) = value else { return Err(DeserializeError::missing_field("value")) };
+                Ok(ContentBlock::Text{ name, value: deserialize_long_text(value, whitespace)? })
+            },
+            "think" => {
+                let Some(value) = value else { return Err(DeserializeError::missing_field("value")) };
+                // signature is not important in compatible apis, no need to be strict
+                let signature = signature.unwrap_or_default();
+                Ok(ContentBlock::Thinking { value: deserialize_long_text(value, whitespace)?, signature })
+            },
+            "image" | "document" => {
+                if file_id.is_none() && file_url.is_none() && file_path.is_none() {
+                    return Err(DeserializeError::custom(format!("{} content require at least one of id, url or path", kind)));
+                }
+                let kind = if kind == "image" { AttachmentKind::Image } else { AttachmentKind::Document };
+                Ok(ContentBlock::Attachment(Attachment { kind, file_id, url: file_url, file_path }))
+            },
+            "tool-use" => {
+                let Some(id) = tool_use_id else { return Err(DeserializeError::missing_field("id")) };
+                let Some(name) = name else { return Err(DeserializeError::missing_field("name")) };
+                let Some(input) = tool_use_input else { return Err(DeserializeError::missing_field("input")) };
+                Ok(ContentBlock::ToolUse(ToolUse{ id, name, input }))
+            },
+            "tool-result" => {
+                let id = tool_use_id.ok_or_else(|| DeserializeError::missing_field("id"))?;
+                let content = match (value, content) {
+                    // normal plain text
+                    (None, Some(ToolResultContentDeserializeResult::Plain(value))) => vec![ToolResultContentBlock::Text {
+                        value: deserialize_long_text(Cow::Owned(value), whitespace)?,
+                    }],
+                    // normal content blocks should not have a whitespace outside
+                    (None, Some(_)) if whitespace.is_some() => 
+                        return Err(DeserializeError::custom("tool-result whitespace cannot be used with content blocks")),
+                    // normal content blocks for image or tool-reference
+                    (None, Some(ToolResultContentDeserializeResult::ContentBlocks(blocks))) => blocks,
+                    // old data
+                    (Some(value), None) => vec![ToolResultContentBlock::Text {
+                        value: deserialize_long_text(value, whitespace)?,
+                    }],
+                    // missing field
+                    (None, None) => return Err(DeserializeError::missing_field("content")),
+                    // not sure why will you write both
+                    (Some(_), Some(_)) => return Err(DeserializeError::custom("tool-result cannot have both value and content")),
+                };
+                Ok(ContentBlock::ToolResult(ToolResult{ id, content, metadata: Vec::new() }))
+            },
+            "tool-addition" => {
+                let Some(name) = name else { return Err(DeserializeError::missing_field("name")) };
+                Ok(ContentBlock::ToolAddition{ name })
+            },
+            _ => unreachable!("how do you reach this? {}", kind),
         }
     }
 }
-struct ContentBlockDeserializeSeed(Role);
-impl<'de> DeserializeSeed<'de> for ContentBlockDeserializeSeed {
+struct MessageContentBlockDeserializeSeed(Role);
+impl<'de> DeserializeSeed<'de> for MessageContentBlockDeserializeSeed {
     type Value = ContentBlock;
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error> where D: Deserializer<'de> {
-        deserializer.deserialize_map(ContentBlockDeserializeVisitor(self.0))
+        deserializer.deserialize_map(MessageContentBlockDeserializeVisitor(self.0))
     }
 }
 
-struct ContentDeserializeVisitor(Role);
+struct MessageContentDeserializeVisitor(Role);
 
-impl<'de> DeserializeVisitor<'de> for ContentDeserializeVisitor {
+impl<'de> DeserializeVisitor<'de> for MessageContentDeserializeVisitor {
     type Value = Vec<ContentBlock>;
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("message content")
@@ -264,39 +451,38 @@ impl<'de> DeserializeVisitor<'de> for ContentDeserializeVisitor {
     }
     fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error> where A: SeqAccess<'de> {
         let mut results = Vec::new();
-        while let Some(element) = seq.next_element_seed(ContentBlockDeserializeSeed(self.0))? {
-            results.push(element);
+        while let Some(block) = seq.next_element_seed(MessageContentBlockDeserializeSeed(self.0))? {
+            results.push(block);
+        }
+        // but you cannot delete all elements to make it empty sequence,
+        // that will become null, you need explicit `content: []` to make it empty seq
+        if results.is_empty() {
+            return Err(DeserializeError::custom("content sequence cannot be empty"));
         }
         Ok(results)
     }
 }
-struct ContentDeserializeSeed(Role);
-impl<'de> DeserializeSeed<'de> for ContentDeserializeSeed {
+struct MessageContentDeserializeSeed(Role);
+impl<'de> DeserializeSeed<'de> for MessageContentDeserializeSeed {
     type Value = Vec<ContentBlock>;
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error> where D: Deserializer<'de> {
-        deserializer.deserialize_any(ContentDeserializeVisitor(self.0))
+        deserializer.deserialize_any(MessageContentDeserializeVisitor(self.0))
     }
 }
 
 // to map value into value+whitespace 2 map keys, you must use a custom serialize
-struct ContentBlockSerializeHelper<'a>(&'a ContentBlock);
+struct MessageContentBlockSerializeHelper<'a>(&'a ContentBlock);
 
-impl<'a> Serialize for ContentBlockSerializeHelper<'a> {
+impl<'a> Serialize for MessageContentBlockSerializeHelper<'a> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
         let mut map = serializer.serialize_map(None)?;
         match self.0 {
             ContentBlock::Text{ name, value } => {
                 map.serialize_entry("kind", "text")?;
                 if let Some(name) = name { map.serialize_entry("name", name)?; }
-                let (trimmed_value, whitespace) = side_load_trailing_whitespaces(value);
-                if whitespace.is_empty() {
-                    map.serialize_entry("value", &value)?;
-                } else {
-                    map.serialize_entry("value", &trimmed_value)?;
-                    map.serialize_entry("whitespace", &serde_json::to_string(&whitespace).map_err(SerializeError::custom)?)?;
-                }
+                serialize_long_text::<S>(&mut map, "value", value)?;
             },
-            ContentBlock::Attachment(AttachmentContentBlock{ kind, file_id, url, file_path }) => {
+            ContentBlock::Attachment(Attachment{ kind, file_id, url, file_path }) => {
                 map.serialize_entry("kind", if kind.is_image() { "image" } else { "document" })?;
                 if let Some(file_id) = file_id {
                     map.serialize_entry("id", file_id)?;
@@ -310,46 +496,46 @@ impl<'a> Serialize for ContentBlockSerializeHelper<'a> {
             },
             ContentBlock::Thinking{ value, signature } => {
                 map.serialize_entry("kind", "think")?;
-                let (trimmed_value, whitespace) = side_load_trailing_whitespaces(value);
-                if whitespace.is_empty() {
-                    map.serialize_entry("value", &value)?;
-                } else {
-                    map.serialize_entry("value", &trimmed_value)?;
-                    map.serialize_entry("whitespace", &serde_json::to_string(&whitespace).map_err(SerializeError::custom)?)?;
-                }
+                serialize_long_text::<S>(&mut map, "value", value)?;
                 map.serialize_entry("signature", signature)?;
             },
-            ContentBlock::ToolUse(ToolUseContentBlock{ id, name, input }) => {
+            ContentBlock::ToolUse(ToolUse{ id, name, input }) => {
                 map.serialize_entry("kind", "tool-use")?;
                 map.serialize_entry("id", id)?;
                 map.serialize_entry("name", name)?;
                 map.serialize_entry("input", &serde_json::to_string(input).map_err(SerializeError::custom)?)?;
             },
-            ContentBlock::ToolResult(ToolResultContentBlock{ id, value, metadata }) => {
+            ContentBlock::ToolResult(ToolResult{ id, content, metadata }) => {
                 map.serialize_entry("kind", "tool-result")?;
                 map.serialize_entry("id", id)?;
-                let (trimmed_value, whitespace) = side_load_trailing_whitespaces(value);
-                if whitespace.is_empty() {
-                    map.serialize_entry("value", &value)?;
+                // most tool results use plain text, should serialize plain text into plain text,
+                // this is not same as message content, that mainly serves assistant message and
+                // result assistant messages nearly always have multiple content blocks
+                if content.len() == 1 && let ToolResultContentBlock::Text { value } = &content[0] {
+                    // prefer content over value
+                    serialize_long_text::<S>(&mut map, "content", value)?;
                 } else {
-                    map.serialize_entry("value", &trimmed_value)?;
-                    map.serialize_entry("whitespace", &serde_json::to_string(&whitespace).map_err(SerializeError::custom)?)?;
+                    map.serialize_entry("content", &ToolResultContentSerializeHelper(content))?;
                 }
                 if !metadata.is_empty() {
                     map.serialize_entry("metadata", &serde_json::to_string(&metadata).map_err(SerializeError::custom)?)?;
                 }
             },
+            ContentBlock::ToolAddition{ name } => {
+                map.serialize_entry("kind", "tool-addition")?;
+                map.serialize_entry("name", name)?;
+            },
         }
         map.end()
     }
 }
-struct ContentSerializeHelper<'a>(&'a [ContentBlock]);
+struct MessageContentSerializeHelper<'a>(&'a [ContentBlock]);
 
-impl<'a> Serialize for ContentSerializeHelper<'a> {
+impl<'a> Serialize for MessageContentSerializeHelper<'a> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
         let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
         for element in self.0 {
-            seq.serialize_element(&ContentBlockSerializeHelper(element))?;
+            seq.serialize_element(&MessageContentBlockSerializeHelper(element))?;
         }
         seq.end()
     }
@@ -505,7 +691,7 @@ impl<'de> DeserializeVisitor<'de> for MessageDeserializeVisitor {
         let mut system_message_ids = None;
         while let Some(key) = map.next_key::<&str>()? {
             match key {
-                "content" => content = Some(map.next_value_seed(ContentDeserializeSeed(self.0.role))?),
+                "content" => content = Some(map.next_value_seed(MessageContentDeserializeSeed(self.0.role))?),
                 "system" if self.0.role.is_user() =>
                     system_message_ids = Some(map.next_value_seed(SystemMessageIdsDeserializeSeed)?),
                 "request" if self.0.role.is_user() => request_config = Some(map.next_value()?),
@@ -587,7 +773,7 @@ impl<'a> Serialize for MessageSerializeHelper<'a> {
             + if self.0.request_config.is_some() { 1 } else { 0 }
             + if self.0.response_metadata.is_some() { 1 } else { 0 };
         let mut map = serializer.serialize_map(Some(size))?;
-        map.serialize_entry("content", &ContentSerializeHelper(&self.0.content))?;
+        map.serialize_entry("content", &MessageContentSerializeHelper(&self.0.content))?;
         if !self.0.system_message_ids.is_empty() {
             // this collect seems not efficient, and will result in block style values
             // but currently nothing is generating such message so ok
@@ -768,7 +954,7 @@ pub fn validate(original_value: &str, deserialize_result: SessionDeserializeResu
             .unwrap_or_default();
         let mut tool_result_ids = HashSet::new();
         for (block_index, block) in message.content.iter().enumerate() {
-            if let ContentBlock::ToolResult(ToolResultContentBlock{ id, .. }) = block {
+            if let ContentBlock::ToolResult(ToolResult{ id, .. }) = block {
                 if !tool_result_ids.insert(id) {
                     raise!("message[{}].content[{}]: duplicate tool result id {}", message.id, block_index, id);
                 }

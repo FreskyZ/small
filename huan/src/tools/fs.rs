@@ -29,7 +29,7 @@ impl Tool for ReadFileTool {
     };
     type Input = ReadFileInput;
     // TODO change fs operations to async
-    async fn run(ctx: ToolRunContext<'_>, input: ReadFileInput) -> Result<ToolRunResult> {
+    async fn run(ctx: ToolRunContext<'_>, input: ReadFileInput) -> Result<Option<ToolRunResult>> {
     
         if input.path.is_empty() {
             bail!("path cannot be empty");
@@ -65,9 +65,9 @@ impl Tool for ReadFileTool {
             skipped_buffer.clear();
             match reader.read_line(&mut skipped_buffer) {
                 // offset out of range
-                Ok(0) => return Ok(ToolRunResult::from_value(format!(
+                Ok(0) => return Ok(Some(ToolRunResult::text(format!(
                     "---\nRead {} out of range, file contains {} lines of content.\n---",
-                    file_path.display(), skipped_lines))),
+                    file_path.display(), skipped_lines)))),
                 Ok(_) => skipped_lines += 1,
                 // this may happen when e.g. invalid utf8
                 Err(e) => bail!("failed to read file {}: {}", file_path.display(), e),
@@ -117,7 +117,7 @@ impl Tool for ReadFileTool {
         if ctx.dry {
             println!("read {} skipped {} read {}", file_path.display(), skipped_lines, read_lines);
         }
-        Ok(ToolRunResult::from_value(format!("{}{}", front_matter, read_result.trim_ascii())))
+        Ok(Some(ToolRunResult::text(format!("{}{}", front_matter, read_result.trim_ascii()))))
     }
 }
 
@@ -140,7 +140,7 @@ impl Tool for WriteFileTool {
     };
     type Input = WriteFileInput;
     // TODO change fs operations to async
-    async fn run(ctx: ToolRunContext<'_>, input: WriteFileInput) -> Result<ToolRunResult> {
+    async fn run(ctx: ToolRunContext<'_>, input: WriteFileInput) -> Result<Option<ToolRunResult>> {
         
         if input.path.is_empty() {
             bail!("path cannot be empty");
@@ -166,7 +166,7 @@ impl Tool for WriteFileTool {
 
         if ctx.dry {
             println!("will write file {}\n{}", file_path.display(), input.content);
-            return Ok(ToolRunResult::dry());
+            return Ok(None);
         }
         let mut file = fs::File::create(&file_path)?;
         file.write_all(input.content.as_bytes())
@@ -178,7 +178,8 @@ impl Tool for WriteFileTool {
             bail!("how do you achieve this?"); // by TOCTOU, create symlink after validation before write
         }
 
-        Ok(ToolRunResult::from_value(format!("Write to {} with {} bytes of content.", result_file_path.display(), input.content.len())))
+        Ok(Some(ToolRunResult::text(format!(
+            "Write to {} with {} bytes of content.", result_file_path.display(), input.content.len()))))
     }
 }
 
@@ -200,7 +201,8 @@ impl Tool for EditFileTool {
         name: "edit",
         description: concat!(
             "Edit a single file using exact text replacement. Every edits[].old must match a unique, non-overlapping region of the original file.",
-            "If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.",
+            "If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. ",
+            "Do not include large unchanged regions just to connect distant changes.",
         ),
         input_schema: JsonSchema::object(&[
             ("path", JsonSchema::string("The path of the file to edit.")),
@@ -214,7 +216,7 @@ impl Tool for EditFileTool {
     };
     type Input = EditFileInput;
     // TODO change fs operations to async
-    async fn run(ctx: ToolRunContext<'_>, input: EditFileInput) -> Result<ToolRunResult> {
+    async fn run(ctx: ToolRunContext<'_>, input: EditFileInput) -> Result<Option<ToolRunResult>> {
 
         if input.path.is_empty() {
             bail!("path cannot be empty");
@@ -281,7 +283,7 @@ impl Tool for EditFileTool {
                 println!("----- OLD -----\n{old}\n---------------\nOLD ^^^ vvv NEW\n---------------\n{new}\n----- NEW -----",
                     old=edit.old, new=edit.new);
             }
-            return Ok(ToolRunResult::dry());
+            return Ok(None);
         }
 
         // concat segments in one batch: reserve once, append slices and replacements, no per-iteration allocation
@@ -298,6 +300,6 @@ impl Tool for EditFileTool {
 
         fs::write(&file_path, &new_content)
             .with_context(|| format!("failed to write file {}", file_path.display()))?;
-        Ok(ToolRunResult::from_value(format!("Edit {} replace {} batches of content.", file_path.display(), input.edits.len())))
+        Ok(Some(ToolRunResult::text(format!("Edit {} replace {} batches of content.", file_path.display(), input.edits.len()))))
     }
 }
