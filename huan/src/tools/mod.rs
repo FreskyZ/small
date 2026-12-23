@@ -1,6 +1,6 @@
-use std::path::Path;
 use anyhow::Result;
-use crate::session::{ContentBlock, Message, MessageId, Messages, Role};
+use crate::agent::AgentContext;
+use crate::session::{ContentBlock, Message, MessageId, Role};
 use crate::session::{ToolResult, ToolUse};
 
 use schema::{Tool, ToolRunContext, ToolRunResult};
@@ -68,20 +68,11 @@ declare_tools!{
     more_fs::DeepseekFileDeleteTool,
 }
 
-pub struct ToolStepContext<'a> {
-    pub workspace: &'a Path,
-    pub messages: &'a Messages,
-    // currently all these web services use api key
-    pub api_key: Option<&'a str>,
-    pub dry: bool,
-    pub thread: &'a [MessageId],
-}
-
-pub async fn run(ctx: ToolStepContext<'_>, blocks: &[&ToolUse]) -> Result<Option<Message>> {
+pub async fn run(ctx: &AgentContext, blocks: &[&ToolUse]) -> Result<Option<Message>> {
 
     // oh, non-return-Result function need join_all not try_join_all
     let results = futures::future::join_all(blocks.into_iter().map(async |block| {
-        let runcx = ToolRunContext{ workspace: ctx.workspace, api_key: ctx.api_key, dry: ctx.dry };
+        let runcx = ToolRunContext{ workspace: &ctx.workspace, api_key: Some(&ctx.api_key), dry: ctx.dry };
         let result = dispatch(runcx, &block.name, &block.input).await;
         result.map(|r| ToolResult{ id: block.id.clone(), content: r.content, metadata: r.metadata })
     })).await;

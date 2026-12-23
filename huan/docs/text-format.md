@@ -68,26 +68,28 @@ The session text file is an YAML document, it contains these top level keys,
   referenced by user message without using parent-id
 
 If you are not familiar with llm conversation conventions, assistant message's parent need to be a user message,
-user message's parent normally is assistant message if have value, the parent relationship forms a tree structure
+user message's parent normally is assistant message if have value. The parent relationship forms a tree structure
 between messages, or a forest because there may be multiple root messages in a session. A sequence of messages
-descending from a root message to a specific node is called a thread, which are the messages included in an llm
-api invocation. A subsequence start from a user message without tool-result blocks end with an assistant message
-without tool-use blocks is called a turn, if a subsequence does not have such ending message, it is an incomplete
-turn.
+descending from a root message to a specific message is called a thread in this program, or the actual messages
+sequence sent to an llm api. A subsequence starting from a user message without tool-result block, ending with
+an assistant message without tool-use block is called a turn in this program, if a subsequence does not ends with
+such message, it is called incomplete. Additionally, the action to generate an assistant message from a thread or
+generate a tool-result user message from a tool-use assistant message is called step, it is not strictly used in
+this program and may refer to other meanings.
 
 There may be system message before the first user message in a thread, some llm providers support intermediate
-system message that can appear in the middle of a thread, this does not break user-assistant or assistant-user
-parent relationship if system messages are skipped in the check.
+system message that can appear in the middle of a thread, to make things easy to understand, a message thread
+only contains user and assistant messages, and system messages are referenced by user message.
 
 A message object is a map with these keys,
 
 - `content`: required, plain text or a sequence of content blocks, this program always generate content block
   sequences for new assistant message, but don't forbid you to fake an assistant message that uses plain text
   content, but why do you do that?
-- `system`: optional related system message ids for user message, user message's system messages normally render
-  before the user message, but will render after tool-result user message. this supports system messages in the
-  middle of conversation and multiple continuous system messages without complex definition of "first non-system
-  ancestor message must be user/assistant", "a turn's last non system message is incomplete" etc.
+- `system`: optional related system message ids for user message, for most common scenario, add a `system: 1`
+  key to first user message to have one system message in conversation. use `system: [1, 2, 3]` to reference
+  multiple system messages, they normally render before the user message, but will render after if user message
+  is tool-result message.
 - `request`: optional request config object in user message, affects additional properties in request object
   sent to llm conversation api, keys include
   - `model`: model name, currently default to deepseek-flash
@@ -138,7 +140,7 @@ Content block type is determined by the `kind` key, include
   - `name`: revealed tool name
 
 The actual request config is determined by the first message in a thread, if it does not have a request config
-object or missing some properties, default value is selected, later messages can overwrite the default values,
+object or missing some properties, default values are selected, later messages can overwrite some default values,
 this may be inconvenient to track request config value for specific user message while casually reading, but it's
 better than requiring manually maintaining an explicit request config object for all user messages. currently,
 
@@ -147,5 +149,16 @@ better than requiring manually maintaining an explicit request config object for
 - not allow changing `tools` and `lazy-tools` in the middle of a thread
 - `title-suggestion` is only applied if there is only user message or with 1 more system message in the thread
   and don't have tool calls (chitchat session)
+
+The generated large chunks of text may be equiped with a `whitespace` field, the main point of this is preserving
+cache of llm services which requires per byte exact match while fighting against libyaml's error on not rendering
+content with trailing whitespaces literally which is very inconvenient when using the yaml file as ui, user input
+content normally don't need this, you just remove trailing whitespaces if has error, see more at docs/whitespace.md,
+fields with mechanism include:
+
+- message content `text` block's `value`,
+- message content `think` block's `value`,
+- message content `tool-result` block's text `content`,
+- message content `tool-result` block content `text` block's `value`.
 
 The detailed keys, values and requirements are subject to change in this development stage of the program.

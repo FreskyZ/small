@@ -1,5 +1,5 @@
 use crate::session::tests::make;
-use crate::session::{RequestConfig, ToolResult, ToolUse};
+use crate::session::{ToolResult, ToolUse};
 use super::*;
 
 #[test]
@@ -213,7 +213,7 @@ fn test_get_request_config() {
             let session = make!(session "name": [$($message,)+]);
             let thread = get_thread(&session.messages, None, None)
                 .unwrap_or_else(|error| panic!("unexpected error: {:#}", error));
-            let expect = crate::cortex::RequestConfig {
+            let expect = RequestConfig {
                 model: $model.to_string(),
                 thinking: make!(thinking_mode $thinking).expect("resolved thinking cannot be none"),
                 title_suggestion: $title,

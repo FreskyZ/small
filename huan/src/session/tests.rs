@@ -179,7 +179,7 @@ macro_rules! make {
         tools: $tools:expr,
         lazy-tools: $lazy_tools:expr,
         title-suggestion: $title_suggestion:expr $(,)?
-    ) => (RequestConfig {
+    ) => (crate::session::RequestConfig {
         model: $model.map(str::to_string),
         thinking: make!(thinking_mode $thinking),
         tool_names: $tools.map(|names: Vec<&str>| names.iter().map(|name| name.to_string()).collect()),

@@ -108,10 +108,11 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
     let session_file_path = fs::canonicalize(session_file_path)?;
     println!("input path {}", session_file_path.display());
 
-    let mut session_text = fs::read_to_string(&session_file_path)?;
+    let session_text = fs::read_to_string(&session_file_path)?;
     let session: Session = session_text.parse()?;
     println!("read session {}", session.name);
 
+    let base_url = command.base_url.unwrap_or("https://api.deepseek.com/anthropic".to_string());
     // although single tool step don't require an api key,
     // but nowadays this program nearly always run agentic loops, so make this always required
     let Ok(api_key) = std::env::var("HUAN_API_KEY") else { bail!("missing env var HUAN_API_KEY") };
@@ -124,25 +125,28 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
     let workspace = fs::canonicalize(workspace)?;
     println!("workspace {}", workspace.display());
 
-    let mut messages = session.messages;
+    let messages = session.messages;
     // determine a message linked list to run
-    let mut thread = agent::get_thread(&messages, command.message_id, command.fork_message_id)?;
+    let thread = agent::get_thread(&messages, command.message_id, command.fork_message_id)?;
     // this is currently immutable
     let request_config = agent::get_request_config(&messages, &thread)?;
     // this is currently immutable, will not add new file content block in the middle of a turn
     let inline_files = agent::prepare_attachment_blocks(&messages, &workspace, &thread)?;
 
+    let mut ctx = agent::AgentContext {
+        base_url, api_key, dry: !command.not_dry, session_text,
+        workspace, messages, thread, request_config, inline_files,
+    };
+
     /* THE LOOP */ loop {
-        // unwrap: thread is not empty
-        // unwrap: id in thread all comes from real message object's id
-        let current_message = messages.get(*thread.last().unwrap()).unwrap();
+        let current_message = ctx.current_message();
 
         let tool_use_blocks = if current_message.role.is_assistant() {
             current_message.content.iter()
                 .filter_map(|b| match b { ContentBlock::ToolUse(r#use) => Some(r#use), _ => None }).collect()
         } else if /* is user && */ let Some(parent_id) = current_message.parent_id {
             // unwrap: validated parent id exist
-            let parent_message = messages.get(parent_id).unwrap();
+            let parent_message = ctx.messages.get(parent_id).unwrap();
             parent_message.content.iter().filter_map(|b| match b {
                 ContentBlock::ToolUse(r#use) if !current_message.content.iter()
                     .any(|b| matches!(b, ContentBlock::ToolResult(result) if r#use.id == result.id)) => Some(r#use),
@@ -154,24 +158,10 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
 
         let result_message = if tool_use_blocks.is_empty() {
             println!("run think step for message {}", current_message.id);
-            cortex::run(cortex::ThinkStepContext {
-                messages: &messages,
-                base_url: command.base_url.as_deref().unwrap_or("https://api.deepseek.com/anthropic"),
-                api_key: &api_key,
-                dry: !command.not_dry,
-                request_config: &request_config,
-                thread: &thread,
-                files: &inline_files,
-            }).await?
+            cortex::run(&ctx).await?
         } else {
             println!("run tools step for message {}", current_message.id);
-            tools::run(tools::ToolStepContext {
-                workspace: &workspace,
-                messages: &messages,
-                api_key: Some(&api_key),
-                dry: !command.not_dry,
-                thread: &thread,
-            }, &tool_use_blocks).await?
+            tools::run(&ctx, &tool_use_blocks).await?
         };
 
         let Some(result_message) = result_message else {
@@ -182,21 +172,21 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
         let end_turn = result_message.is_complete_turn();
         
         let result_message_text = result_message.to_string()?;
-        session_text.push('\n');
-        session_text.push_str(&result_message_text);
-        match fs::write(&session_file_path, &session_text) {
+        ctx.session_text.push('\n');
+        ctx.session_text.push_str(&result_message_text);
+        match fs::write(&session_file_path, &ctx.session_text) {
             Ok(_) => println!("append session {}", session_file_path.display()),
             // write failure should abort
             Err(e) => { println!("result message\n{}", result_message_text); bail!("failed to write file? {}", e); }
         }
 
-        if current_message.role.is_user() && result_message.role.is_user() {
+        if ctx.current_message().role.is_user() && result_message.role.is_user() {
             println!("this step completes incompleted tool-result message, for now you have to manually merge them");
             break;
         } else {
-            thread.push(result_message.id);
+            ctx.thread.push(result_message.id);
             // if you can always maintain session.messages max index == max message id, use this is enough for saving new message
-            messages.push(result_message);
+            ctx.messages.push(result_message);
         }
 
         if end_turn { println!("end turn"); break; }

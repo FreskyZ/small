@@ -1,9 +1,9 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
-use crate::session::{ContentBlock, MessageId, Messages, Thinking};
+use crate::session::{ContentBlock, Message, MessageId, Messages, Thinking, ToolResultContentBlock};
 use crate::cortex::FileContent;
-use crate::tools::ALL_DEFINITIONS;
+use crate::tools::{ALL_DEFINITIONS, ToolDefinition};
 
 // detailed logics for agent loop
 // // although I'd like to keep them in main.rs, but main.rs's separate file unit test module
@@ -11,6 +11,34 @@ use crate::tools::ALL_DEFINITIONS;
 
 #[cfg(test)]
 mod tests;
+
+// filled version of crate::session::RequestConfig
+#[derive(Debug, PartialEq)]
+pub struct RequestConfig {
+    pub model: String,
+    pub thinking: Thinking,
+    pub title_suggestion: bool,
+    pub tool_definitions: Vec<&'static ToolDefinition>,
+    pub lazy_tool_definitions: Vec<&'static ToolDefinition>,
+}
+pub struct AgentContext {
+    pub base_url: String,
+    pub api_key: String,
+    pub dry: bool,
+    pub session_text: String,
+    pub workspace: PathBuf,
+    pub messages: Messages,
+    pub thread: Vec<MessageId>,
+    pub request_config: RequestConfig,
+    pub inline_files: Vec<FileContent>,
+}
+impl AgentContext {
+    pub fn current_message(&self) -> &Message {
+        // unwrap: thread is not empty
+        // unwrap: id in thread all comes from real message object's id
+        self.messages.get(*self.thread.last().unwrap()).unwrap()
+    }
+}
 
 pub fn get_thread(messages: &Messages, indicate_message_id: Option<usize>, fork_message_id: Option<usize>) -> Result<Vec<MessageId>> {
 
@@ -71,7 +99,7 @@ pub fn get_thread(messages: &Messages, indicate_message_id: Option<usize>, fork_
     Ok(thread)
 }
 
-pub fn get_request_config<'a>(messages: &Messages, thread: &[MessageId]) -> Result<crate::cortex::RequestConfig> {
+pub fn get_request_config<'a>(messages: &Messages, thread: &[MessageId]) -> Result<RequestConfig> {
 
     let mut tool_definitions = Vec::new();
     let mut lazy_tool_definitions = Vec::new();
@@ -126,7 +154,7 @@ pub fn get_request_config<'a>(messages: &Messages, thread: &[MessageId]) -> Resu
             title_suggestion = true;
         }
     }
-    Ok(crate::cortex::RequestConfig {
+    Ok(RequestConfig {
         model: model.to_string(),
         thinking,
         title_suggestion,
@@ -139,38 +167,67 @@ pub fn prepare_attachment_blocks(messages: &Messages, workspace: &Path, thread: 
     let mut results = Vec::<FileContent>::new();
     for &message_id in thread {
         let Some(message) = messages.get(message_id) else { continue };
+
+        // this is insane
+        // for (path, attachment) in message.content.iter().enumerate()
+        //     .filter_map(|(block_index, block)| match block {
+        //         ContentBlock::Attachment(attachment) => Some((format!(".content[{}]", block_index), attachment)),
+        //         _ => None,
+        //     }).chain(message.content.iter().enumerate()
+        //     .flat_map(|(block_index, block)| match block {
+        //         ContentBlock::ToolResult(result) => result.content.iter().enumerate().filter_map(|block_index2, block| match block {
+        //             ToolResultContentBlock::Attachment(attachment) => Some((format!(".content[{}].content[{}]", block_index, block_index2), attachment)),
+        //             _ => None,
+        //         }).collect::<Vec<_>>(),
+        //         _ => Vec::new(),
+        //     }))
+
+        // (attachment, source location as (block index 1, block index 2))
+        let mut attachments = Vec::new();
         for (block_index, block) in message.content.iter().enumerate() {
-            let ContentBlock::Attachment(block) = block else { continue };
+            match block {
+                ContentBlock::Attachment(attachment) => attachments.push((attachment, (block_index, None))),
+                ContentBlock::ToolResult(result) => for (block_index2, block) in result.content.iter().enumerate() {
+                    if let ToolResultContentBlock::Attachment(attachment) = block {
+                        attachments.push((attachment, (block_index, Some(block_index2))));
+                    }
+                },
+                _ => {},
+            }
+        }
+        for (attachment, source_location) in attachments {
             // skip file id and url
-            if block.file_id.is_some() || block.url.is_some() { continue };
-            let Some(input_path) = &block.file_path else { bail!("all fields are empty?") };
+            if attachment.file_id.is_some() || attachment.url.is_some() { continue };
+            let Some(input_path) = &attachment.file_path else { bail!("all fields are empty?") };
+            let source_location = format!("message[{}].content[{}]{}", message.id, source_location.0,
+                if let Some(block_index2) = source_location.1 { format!(".content[{}]", block_index2) } else { String::new() });
 
             // not allow duplicate path in a thread, not care different literal value point to the same item
             if results.iter().any(|r| &r.path == input_path) {
-                bail!("message[{}].content[{}]: duplicate path {} in thread", message.id, block_index, input_path);
+                bail!("{}: duplicate path {} in thread", source_location, input_path);
             }
             let file_path = workspace.join(input_path);
             let content = fs::read(&file_path).with_context(|| format!("failed to read {}", file_path.display()))?;
-            if block.kind.is_image() {
+            if attachment.kind.is_image() {
                 let Some(inferred_type) = infer::get(&content) else {
-                    bail!("message[{}].content[{}]: cannot infer file type from content? the file may be corrupted?", message.id, block_index);
+                    bail!("{}: cannot infer file type from content? the file may be corrupted?", source_location);
                 };
                 let inferred_media_type = inferred_type.mime_type();
                 if !matches!(inferred_media_type, "image/jpeg" | "image/png" | "image/gif" | "image/webp") {
-                    bail!("message[{}].content[{}]: unsupported media type {}", message.id, block_index, inferred_media_type);
+                    bail!("{}: unsupported media type {}", source_location, inferred_media_type);
                 }
                 let inferred_extension = inferred_type.extension();
                 let actual_extension = file_path.extension().and_then(|v| v.to_str()).unwrap_or("");
                 if inferred_extension != actual_extension {
                     // this is a warning
-                    println!("message[{}].content[{}]: inferred ext is not same as actual ext? {} != {}", message.id, block_index, inferred_extension, actual_extension);
+                    println!("{}: inferred ext is not same as actual ext? {} != {}", source_location, inferred_extension, actual_extension);
                 }
                 results.push(FileContent { path: input_path.clone(), media_type: inferred_media_type, content });
             } else {
                 // the `infer` crate don't work with generic plain text, it only checks text files with special headers, like <DOCTYPE, <?xml and #!
                 // validate utf8 instead
                 if str::from_utf8(&content).is_err() {
-                    bail!("message[{}].content[{}]: currently require valid utf8 for inline document files", message.id, block_index);
+                    bail!("{}: currently require valid utf8 for inline document files", source_location);
                 }
                 results.push(FileContent { path: input_path.clone(), media_type: "text/plain", content });
             }
