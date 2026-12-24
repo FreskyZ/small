@@ -404,7 +404,7 @@ impl<'de> DeserializeVisitor<'de> for MessageContentBlockDeserializeVisitor {
                         value: deserialize_long_text(Cow::Owned(value), whitespace)?,
                     }],
                     // normal content blocks should not have a whitespace outside
-                    (None, Some(_)) if whitespace.is_some() => 
+                    (None, Some(_)) if whitespace.is_some() =>
                         return Err(DeserializeError::custom("tool-result whitespace cannot be used with content blocks")),
                     // normal content blocks for image or tool-ref
                     (None, Some(ToolResultContentDeserializeResult::ContentBlocks(blocks))) => blocks,
@@ -586,7 +586,7 @@ impl<'de> DeserializeVisitor<'de> for RequestConfigDeserializeVisitor {
                 "lazy-tools" => lazy_tool_names = Some(map.next_value::<Vec<String>>()?),
                 "title-suggestion" => title_suggestion = Some(map.next_value()?),
                 other => return Err(DeserializeError::unknown_field(other,
-                    &["model", "thinking", "tools", "title-suggestion"])),
+                    &["model", "thinking", "tools", "lazy-tools", "title-suggestion"])),
             }
         }
         if let (Some(tool_names), Some(lazy_tool_names)) = (&tool_names, &lazy_tool_names) {
@@ -705,7 +705,26 @@ impl<'de> DeserializeVisitor<'de> for MessageDeserializeVisitor {
             }
         }
         let Some(content) = content else { return Err(DeserializeError::missing_field("content")) };
+        let mut tool_blocks_count = 0;
+        let mut tool_ids = Vec::new();
+        for block in &content {
+            // can insert them into same id list because tool-use and tool-result don't appear in same message
+            if let ContentBlock::ToolUse(ToolUse{ id, .. })
+                | ContentBlock::ToolResult(ToolResult{ id, .. }) = block
+            {
+                tool_ids.push(id);
+                tool_blocks_count += 1;
+            }
+        }
+        tool_ids.sort_unstable();
+        tool_ids.dedup();
+        if tool_blocks_count != tool_ids.len() {
+            return Err(DeserializeError::custom("duplicate tool ids in single message"));
+        }
         let system_message_ids = if let Some(ids) = system_message_ids {
+            if ({ let mut v = ids.clone(); v.sort_unstable(); v.dedup(); v }).len() != ids.len() {
+                return Err(DeserializeError::custom("duplicate referenced system message id"));
+            }
             let input_length = ids.len();
             let nz_ids = ids.into_iter().filter_map(MessageId::new).collect::<Vec<_>>();
             if input_length != nz_ids.len() { return Err(DeserializeError::custom("contains invalid system id")) }
@@ -738,7 +757,7 @@ impl MessageDeserializeSeed {
 
         let parent_id = split.next().map(|pid| {
             let pid = pid.parse::<usize>()
-                .map_err(|_| E::custom("invalid message parent id, expected positive integer"))?;
+                .map_err(|_| E::custom("invalid parent message id, expected positive integer"))?;
             let pid = MessageId::new(pid)
                 .ok_or_else(|| E::custom("invalid parent message id 0, expected positive value"))?;
             if id == pid {
@@ -747,6 +766,9 @@ impl MessageDeserializeSeed {
             Ok(pid)
         }).transpose()?;
 
+        if split.next().is_some() {
+            return Err(E::custom("invalid parent message id, expected positive integer"));
+        }
         // intermediate system messages (also leading system messages) are not part of
         // message linked list but referenced by user message, should not have parent message
         if role.is_system() && parent_id.is_some() {

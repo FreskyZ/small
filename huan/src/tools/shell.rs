@@ -8,6 +8,14 @@ use super::schema::{ToolRunContext, ToolRunResult, Tool};
 // the shell tool
 // // why do many agents call this terminal tool? an cli application is not a pseudo terminal
 
+// compare to assistant message's must be byte level same as original value, this can modify directly,
+// include trim, trim inside lines and replace \t
+// TODO check whether ai is ok to see git result without \t
+macro_rules! normalize_text { ($value:expr) => {
+    // str::replace always create new string, so should be after split.map.join instead of inside map
+    $value.trim_ascii().lines().map(|v| v.trim_ascii_end()).collect::<Vec<_>>().join("\n").replace('\t', "  ")
+} }
+
 #[derive(Deserialize)]
 pub struct RunShellInput {
     pub command: String,
@@ -41,18 +49,21 @@ impl Tool for RunShellTool {
         command.current_dir(&ctx.workspace);
         let output = command.output()?;
 
+        let stdout = normalize_text!(String::from_utf8_lossy_owned(output.stdout));
+        let stderr = normalize_text!(String::from_utf8_lossy_owned(output.stderr));
+
         let mut result = String::new();
         result.push_str("---\n");
         write!(&mut result, "Run command completed with {}", output.status)?;
-        write!(&mut result, ", stdout {} bytes of content", output.stdout.len())?;
-        if !output.stderr.is_empty() {
-            write!(&mut result, ", stderr {} bytes of content", output.stderr.len())?;
+        write!(&mut result, ", stdout {} bytes of content", stdout.len())?;
+        if !stderr.is_empty() {
+            write!(&mut result, ", stderr {} bytes of content", stderr.len())?;
         }
         result.push_str("\n---\n");
-        result.push_str(&String::from_utf8_lossy_owned(output.stdout));
-        if !output.stderr.is_empty() {
-            result.push_str("------\nSTDERR\n------\n");
-            result.push_str(&String::from_utf8_lossy_owned(output.stderr));
+        result.push_str(&stdout);
+        if !stderr.is_empty() {
+            result.push_str("\n------\nSTDERR\n------\n");
+            result.push_str(&stderr);
         }
         // trim inplace
         result.truncate(result.trim_ascii_end().len());

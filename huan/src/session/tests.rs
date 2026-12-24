@@ -811,32 +811,6 @@ fn test_read_whitespace_side_load() {
             make!(result "call-1": [make!(result_text "hello  ")]),
         ]),
     ]));
-    read_case!([
-        "name: whitespace tool result content",
-        "user 1:",
-        "  content: start",
-        "assistant 2>1:",
-        "  content:",
-        "  - kind: tool-use",
-        "    id: call-1",
-        "    name: read-file",
-        "    input: '{}'",
-        "user 3>2:",
-        "  content:",
-        "  - kind: tool-result",
-        "    id: call-1",
-        "    content:",
-        "    - kind: text",
-        "      value: |-",
-        "        hello",
-        "      whitespace: '[[0,\"  \"]]'",
-    ] to be make!(session "whitespace tool result content": [
-        make!(message user 1, content: [make!(text "start")]),
-        make!(message assistant 2>1, content: [make!(use "call-1": "read-file")]),
-        make!(message user 3>2, content: [
-            make!(result "call-1": [make!(result_text "hello  ")]),
-        ]),
-    ]));
 }
 
 #[test]
@@ -846,7 +820,7 @@ fn test_read_error_session_level() {
         "user 1:",
         "  content: hello",
     ] to error "missing field `name`");
-    
+
     read_case!([
         "name: [not a string]",
         "user 1:",
@@ -870,7 +844,7 @@ fn test_read_error_session_level() {
         "user 1:",
         "  content: hi",
     ] to error "unknown field `unknown`, expected one of `name`, `workspace`, `metadata`, `system`, `user`, `assistant`");
-    
+
     read_case!([
         "name: unknown field",
         "unknown 1:",
@@ -891,17 +865,37 @@ fn test_read_error_message_key() {
         "user 0:",
         "  content: hi",
     ] to error "invalid message id 0, expected positive value");
+    read_case!([
+        "name: invalid message id",
+        "user -1:",
+        "  content: hi",
+    ] to error "invalid message id, expected positive integer");
 
     read_case!([
         "name: invalid parent message id",
         "assistant 2>abc:",
         "  content: hi",
-    ] to error "invalid message parent id, expected positive integer");
+    ] to error "invalid parent message id, expected positive integer");
     read_case!([
         "name: invalid parent message id",
         "user 1>0:",
         "  content: hi",
     ] to error "invalid parent message id 0, expected positive value");
+    read_case!([
+        "name: invalid parent message id",
+        "assistant 1>2>3:",
+        "  content: hi",
+    ] to error "invalid parent message id, expected positive integer");
+    read_case!([
+        "name: invalid parent message id",
+        "user 1>-1:",
+        "  content: hi",
+    ] to error "invalid parent message id, expected positive integer");
+    read_case!([
+        "name: invalid parent message id",
+        "user 1>:",
+        "  content: hi",
+    ] to error "invalid parent message id, expected positive integer");
 
     read_case!([
         "name: system message parent id",
@@ -1146,6 +1140,21 @@ fn test_read_error_content_level() {
         "    input: '{}'",
         "    value: extra",
     ] to error "assistant 2>1.content[0]: unknown field `value`, expected one of `id`, `name`, `input` at ...");
+    read_case!([
+        "name: duplicate tool use ids",
+        "user 1:",
+        "  content: hi",
+        "assistant 2>1:",
+        "  content:",
+        "  - kind: tool-use",
+        "    id: call-1",
+        "    name: read-file",
+        "    input: '{}'",
+        "  - kind: tool-use",
+        "    id: call-1",
+        "    name: read-file",
+        "    input: '{}'",
+    ] to error "assistant 2>1: duplicate tool ids in single message at ...");
 
     read_case!([
         "name: tool use invalid json",
@@ -1221,6 +1230,18 @@ fn test_read_error_tool_result() {
         "    content: result",
         "    name: nope",
     ] to error "user 1.content[0]: unknown field `name`, expected one of `id`, `content`, `whitespace`, `metadata` at ...");
+
+    read_case!([
+        "name: duplicate tool result ids",
+        "user 1:",
+        "  content:",
+        "  - kind: tool-result",
+        "    id: call-1",
+        "    content: result",
+        "  - kind: tool-result",
+        "    id: call-1",
+        "    content: result",
+    ] to error "user 1: duplicate tool ids in single message at ...");
 
     // tool-result content block
     read_case!([
@@ -1362,7 +1383,7 @@ fn test_read_error_request_config() {
         "  content: hi",
         "  request:",
         "    unknown: true",
-    ] to error "user 1.request: unknown field `unknown`, expected one of `model`, `thinking`, `tools`, `title-suggestion` at ...");
+    ] to error "user 1.request: unknown field `unknown`, expected one of `model`, `thinking`, `tools`, `lazy-tools`, `title-suggestion` at ...");
 
     read_case!([
         "name: request config",
@@ -1385,7 +1406,7 @@ fn test_read_error_request_config() {
         "  request:",
         "    tools: read",
     ] to error "user 1.request.tools: invalid type: string \"read\", expected a sequence at ...");
-    
+
     read_case!([
         "name: request config",
         "user 1:",
@@ -1414,7 +1435,7 @@ macro_rules! validation_case {
     // use 0 to fill gaps in expected sparse message id list
     ([$($message:expr,)+] to be [$($id:literal),+] and ok) =>
         (run_validation_case(vec![$($message,)+], vec![$($id),+], Vec::new()));
-    ([$($message:expr,)+] to be [$($id:literal),+] and [$($error:expr),+$(,)?]) => 
+    ([$($message:expr,)+] to be [$($id:literal),+] and [$($error:expr),+$(,)?]) =>
         (run_validation_case(vec![$($message,)+], vec![$($id),+], vec![$($error,)+]));
 }
 
@@ -1430,6 +1451,26 @@ fn test_validation_basic() {
     validation_case!([
         make!(message user 1, content: [make!(text "first")]),
         make!(message user 1, content: [make!(text "second")]),
+    ] to be [0, 1] and [
+        "message[1]: duplicate message id",
+    ]);
+
+    // different role use same id space
+    validation_case!([
+        make!(message user 1, content: [make!(text "first")]),
+        make!(message assistant 1>1, content: [make!(text "second")]),
+    ] to be [0, 1] and [
+        "message[1]: duplicate message id",
+    ]);
+    validation_case!([
+        make!(message system 1, content: [make!(text "first")]),
+        make!(message user 1, content: [make!(text "second")]),
+    ] to be [0, 1] and [
+        "message[1]: duplicate message id",
+    ]);
+    validation_case!([
+        make!(message system 1, content: [make!(text "first")]),
+        make!(message assistant 1>1, content: [make!(text "second")]),
     ] to be [0, 1] and [
         "message[1]: duplicate message id",
     ]);
@@ -1727,6 +1768,7 @@ fn test_write() {
                 make!(result_image id: Some("file-id-1"), url: None, path: Some("test.jpg")),
             ]),
             make!(result "call-2": [make!(tool-ref "read-file"), make!(tool-ref "write-file")]),
+            make!(result "call-3": "plain"),
         ]), [
             "user 4>3:",
             "  content:",
@@ -1745,6 +1787,9 @@ fn test_write() {
             "      name: read-file",
             "    - kind: tool-ref",
             "      name: write-file",
+            "  - kind: tool-result",
+            "    id: call-3",
+            "    content: plain",
             "",
         ],
     );

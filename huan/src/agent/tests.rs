@@ -231,6 +231,7 @@ fn test_get_request_config() {
             assert_eq!(error, $error);
         }};
     }
+    // TODO test tool state management
 
     // defaults when no request config is present
     case!([

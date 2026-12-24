@@ -24,7 +24,6 @@ impl ToolState {
     pub fn is_lazy(self) -> bool {
         matches!(self, Self::LazyLoaded | Self::LazyNotLoaded)
     }
-    #[allow(dead_code)] // TODO is this needed?
     pub fn is_loaded(self) -> bool {
         matches!(self, Self::NotLazy | Self::LazyLoaded)
     }
@@ -133,7 +132,7 @@ pub fn get_request_config<'a>(messages: &Messages, thread: &[MessageId]) -> Resu
         // unwrap: thread message id are all valid
         let message = messages.get(message_id).unwrap();
         let Some(request_config) = &message.request_config else { continue };
-    
+
         if message.id == thread[0] {
             const EMPTY: &Vec<String> = &Vec::new();
             for (tool_name, state) in request_config.tool_names.as_ref()

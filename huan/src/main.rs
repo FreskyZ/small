@@ -33,6 +33,7 @@ enum Command {
         #[command(flatten)]
         command: RunCommand,
     },
+    Man,
     #[command(about = "migrate something")]
     Migrate,
 }
@@ -50,12 +51,15 @@ struct RunCommand {
     base_url: Option<String>,
 }
 
+static DOC_TEXT_FORMAT: &str = include_str!("../docs/text-format.md");
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let command = CommandParser::parse();
     match command.command {
         Command::New{ file_path } => handle_new_session_file(file_path)?,
         Command::Run{ file_path, command } => run(file_path, command).await?,
+        Command::Man => println!("{}", DOC_TEXT_FORMAT),
         Command::Migrate => migrate()?,
     }
     Ok(())
@@ -171,7 +175,7 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
         };
         println!("result message {}", result_message.id);
         let end_turn = result_message.is_complete_turn();
-        
+
         // update tool state
         if result_message.role.is_user() {
             for block in &result_message.content {

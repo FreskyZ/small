@@ -127,22 +127,22 @@ async fn read_file() {
 
     // limit and offset
     case!(workspace, expect read("normal.txt", Some(0), None) to error "limit 0 out of range");
-    case!(workspace, expect read("normal.txt", Some(3), None) to be 
+    case!(workspace, expect read("normal.txt", Some(3), None) to be
         format!("---\nRead {} lines 1 to 3, did not reach end of file.\n---\nline 1\nline 2\nline 3", workspace.join("normal.txt").display()));
     case!(workspace, expect read("normal.txt", None, Some(4)) to be
         format!("---\nRead {} lines 5 to 5, end of file.\n---\nline 5", workspace.join("normal.txt").display()));
-    case!(workspace, expect read("normal.txt", Some(3), Some(1)) to be 
+    case!(workspace, expect read("normal.txt", Some(3), Some(1)) to be
         format!("---\nRead {} lines 2 to 4, did not reach end of file.\n---\nline 2\nline 3\nline 4", workspace.join("normal.txt").display()));
 
     // limit overflow result in normal read to end
-    case!(workspace, expect read("normal.txt", Some(100), None) to be 
+    case!(workspace, expect read("normal.txt", Some(100), None) to be
         format!("---\nRead {} lines 1 to 5, end of file.\n---\nline 1\nline 2\nline 3\nline 4\nline 5", workspace.join("normal.txt").display()));
     // offset overflow result in read nothing
     case!(workspace, expect read("normal.txt", None, Some(10)) to be
         format!("---\nRead {} out of range, file contains 5 lines of content.\n---", workspace.join("normal.txt").display()));
-    
+
     // limit + offset = exact length should return eof
-    case!(workspace, expect read("normal.txt", Some(1), Some(4)) to be 
+    case!(workspace, expect read("normal.txt", Some(1), Some(4)) to be
         format!("---\nRead {} lines 5 to 5, end of file.\n---\nline 5", workspace.join("normal.txt").display()));
 
     // don't really create a arbitrarily large file to test arbitrary truncate at arbirarily large boundary in a unit test
@@ -286,7 +286,7 @@ async fn edit_file() {
     // not exist path
     case!(workspace, expect edit("not-exist.txt", &[("any", "any")]) to error
         format!("failed to resolve path {}", workspace.join("not-exist.txt").display()));
-    // not regular file    
+    // not regular file
     fs::create_dir(workspace.join("dir")).expect("failed to create test directory?");
     // TODO this error message is not written in my code
     case!(workspace, expect edit("dir", &[("any", "any")]) to error format!("{} is not a regular file", workspace.join("dir").display()));
@@ -347,10 +347,10 @@ async fn run_shell() {
 
     // normal stdout
     case!(workspace, expect shell("echo hello") to be
-        "---\nRun command completed with exit status: 0, stdout 6 bytes of content\n---\nhello");
+        "---\nRun command completed with exit status: 0, stdout 5 bytes of content\n---\nhello");
     // stderr
     case!(workspace, expect shell("echo output && echo warning >&2") to be concat!(
-        "---\nRun command completed with exit status: 0, stdout 7 bytes of content, stderr 8 bytes of content\n---\n",
+        "---\nRun command completed with exit status: 0, stdout 6 bytes of content, stderr 7 bytes of content\n---\n",
         "output\n",
         "------\nSTDERR\n------\nwarning",
     ));
