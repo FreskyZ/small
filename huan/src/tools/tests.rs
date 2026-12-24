@@ -320,7 +320,16 @@ async fn run_shell() {
         ($workspace:expr, expect shell($command:expr) to be $expect:expr) => {{
             let result = RunShellTool::run(
                 $workspace.ctx(),
-                RunShellInput{ command: $command.to_string(), description: "test".to_string() },
+                RunShellInput{ command: $command.to_string(), description: "test".to_string(), timeout: None },
+            ).await.expect("unexpected error").expect("not dry");
+            assert_eq!(result.content.len(), 1);
+            let ToolResultContentBlock::Text{ value } = &result.content[0] else { panic!("unexpected non text result") };
+            assert_eq!(*value, $expect);
+        }};
+        ($workspace:expr, expect shell($command:expr, timeout $timeout:expr) to be $expect:expr) => {{
+            let result = RunShellTool::run(
+                $workspace.ctx(),
+                RunShellInput{ command: $command.to_string(), description: "test".to_string(), timeout: Some($timeout) },
             ).await.expect("unexpected error").expect("not dry");
             assert_eq!(result.content.len(), 1);
             let ToolResultContentBlock::Text{ value } = &result.content[0] else { panic!("unexpected non text result") };
@@ -337,7 +346,7 @@ async fn run_shell() {
         ($workspace:expr, expect dry shell($command:expr) to be noop) => {{
             let result = RunShellTool::run(
                 $workspace.dry_ctx(),
-                RunShellInput{ command: $command.to_string(), description: "test".to_string() },
+                RunShellInput{ command: $command.to_string(), description: "test".to_string(), timeout: None },
             ).await.expect("unexpected error");
             assert!(result.is_none());
         }};
@@ -360,6 +369,11 @@ async fn run_shell() {
     // dry run
     case!(workspace, expect dry shell("touch new-file.txt") to be noop);
     assert!(!workspace.exists("new-file.txt"));
+
+    // timeout kills the process group and returns partial info
+    // set this timeout to something more to feel the unit tests run for long time and must be running something useful
+    case!(workspace, expect shell("sleep 30", timeout 1) to be 
+        "---\nRun command timed out after 1s, killed process group, stdout 0 bytes of content\n---");
 
     // no workspace restriction in this shell tool
 }

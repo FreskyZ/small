@@ -1,8 +1,7 @@
 use std::fmt::Write as _;
-use std::fs;
-use std::io::{Read as _, Write as _, BufRead as _, BufReader};
 use anyhow::{bail, Result, Context as _};
 use serde::Deserialize;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::MAX_CONTENT_BYTES;
 use super::schema::{ToolDefinition, JsonSchema};
@@ -28,21 +27,20 @@ impl Tool for ReadFileTool {
         ], &["path"]),
     };
     type Input = ReadFileInput;
-    // TODO change fs operations to async
     async fn run(ctx: ToolRunContext<'_>, input: ReadFileInput) -> Result<Option<ToolRunResult>> {
-    
+
         if input.path.is_empty() {
             bail!("path cannot be empty");
         }
         let file_path = ctx.workspace.join(input.path);
 
         // canonicalize ., .. and symlinks, checks file exist by the way
-        let file_path = fs::canonicalize(&file_path)
+        let file_path = tokio::fs::canonicalize(&file_path).await
             .with_context(|| format!("failed to resolve path {}", file_path.display()))?;
         if !file_path.starts_with(&ctx.workspace) {
             bail!("cannot read file out of workspace");
         }
-        let file_metadata = fs::metadata(&file_path)
+        let file_metadata = tokio::fs::metadata(&file_path).await
             .with_context(|| format!("failed to stat file {}", file_path.display()))?;
         if !file_metadata.is_file() {
             bail!("{} is not a regular file", file_path.display())
@@ -54,16 +52,16 @@ impl Tool for ReadFileTool {
             bail!("limit {} out of range", limit);
         }
 
-        let file = fs::File::open(&file_path)
+        let file = tokio::fs::File::open(&file_path).await
             .with_context(|| format!("failed to open file {}", file_path.display()))?;
-        let mut reader = BufReader::new(file);
+        let mut reader = tokio::io::BufReader::new(file);
 
         let mut skipped_lines = 0;
         // use this capacity assume text files normally wrap before screen width
         let mut skipped_buffer = String::with_capacity(200);
         while skipped_lines < offset {
             skipped_buffer.clear();
-            match reader.read_line(&mut skipped_buffer) {
+            match reader.read_line(&mut skipped_buffer).await {
                 // offset out of range
                 Ok(0) => return Ok(Some(ToolRunResult::text(format!(
                     "---\nRead {} out of range, file contains {} lines of content.\n---",
@@ -78,7 +76,7 @@ impl Tool for ReadFileTool {
         let mut read_result = String::new();
         let mut read_to_end = false;
         for _ in 0..limit {
-            match reader.read_line(&mut read_result) {
+            match reader.read_line(&mut read_result).await {
                 Err(e) => bail!("failed to read file {}: {}", file_path.display(), e),
                 Ok(0) => { read_to_end = true; break; },
                 Ok(_) => { read_lines += 1; if read_result.len() > MAX_CONTENT_BYTES { break; } },
@@ -89,7 +87,7 @@ impl Tool for ReadFileTool {
         // I guess this may be encountered when ai run some commands to get line count and read exactly to end
         if !read_to_end {
             let mut remaining_buffer = [0];
-            match reader.read(&mut remaining_buffer) {
+            match reader.read(&mut remaining_buffer).await {
                 Err(e) => bail!("failed to read file {}: {}", file_path.display(), e),
                 Ok(0) => read_to_end = true,
                 Ok(_) => {} // really have something more
@@ -132,6 +130,7 @@ impl Tool for WriteFileTool {
 
     const DEFINITION: &ToolDefinition = &ToolDefinition {
         name: "write",
+        // can you notice why write is searched when model search_tools for read?
         description: "Write contents to a file. The file is created if not exist, truncated if already exist, parent directories are created if not exist.",
         input_schema: JsonSchema::object(&[
             ("path", JsonSchema::string("The path of the file to write.")),
@@ -139,9 +138,8 @@ impl Tool for WriteFileTool {
         ], &["path", "content"]),
     };
     type Input = WriteFileInput;
-    // TODO change fs operations to async
     async fn run(ctx: ToolRunContext<'_>, input: WriteFileInput) -> Result<Option<ToolRunResult>> {
-        
+
         if input.path.is_empty() {
             bail!("path cannot be empty");
         }
@@ -156,7 +154,7 @@ impl Tool for WriteFileTool {
             bail!("cannot write file out of workspace");
         }
         if let Some(parent_path) = file_path.parent() {
-            fs::create_dir_all(parent_path).with_context(||
+            tokio::fs::create_dir_all(parent_path).await.with_context(||
                 format!("failed to create parent directory {}", parent_path.display()))?;
         }
 
@@ -168,11 +166,11 @@ impl Tool for WriteFileTool {
             println!("will write file {}\n{}", file_path.display(), input.content);
             return Ok(None);
         }
-        let mut file = fs::File::create(&file_path)?;
-        file.write_all(input.content.as_bytes())
+        let mut file = tokio::fs::File::create(&file_path).await?;
+        file.write_all(input.content.as_bytes()).await
             .with_context(|| format!("failed to write file {}", file_path.display()))?;
         // canonicalize after write
-        let result_file_path = fs::canonicalize(&file_path)
+        let result_file_path = tokio::fs::canonicalize(&file_path).await
             .with_context(|| format!("failed to resolve path {} after write", file_path.display()))?;
         if !result_file_path.starts_with(&ctx.workspace) {
             bail!("how do you achieve this?"); // by TOCTOU, create symlink after validation before write
@@ -215,7 +213,6 @@ impl Tool for EditFileTool {
         ], &["path", "edits"]),
     };
     type Input = EditFileInput;
-    // TODO change fs operations to async
     async fn run(ctx: ToolRunContext<'_>, input: EditFileInput) -> Result<Option<ToolRunResult>> {
 
         if input.path.is_empty() {
@@ -226,12 +223,12 @@ impl Tool for EditFileTool {
         let file_path = ctx.workspace.join(input.path);
 
         // canonicalize ., .. and symlinks, checks file exist by the way
-        let file_path = fs::canonicalize(&file_path)
+        let file_path = tokio::fs::canonicalize(&file_path).await
             .with_context(|| format!("failed to resolve path {}", file_path.display()))?;
         if !file_path.starts_with(&ctx.workspace) {
             bail!("cannot edit file out of workspace");
         }
-        let file_metadata = fs::metadata(&file_path)
+        let file_metadata = tokio::fs::metadata(&file_path).await
             .with_context(|| format!("failed to stat file {}", file_path.display()))?;
         if !file_metadata.is_file() {
             bail!("{} is not a regular file", file_path.display())
@@ -249,7 +246,7 @@ impl Tool for EditFileTool {
             }
         }
 
-        let original_content = fs::read_to_string(&file_path)
+        let original_content = tokio::fs::read_to_string(&file_path).await
             .with_context(|| format!("failed to read file {}", file_path.display()))?;
 
         // collect regions against the original content, since edits never touch each other
@@ -298,7 +295,7 @@ impl Tool for EditFileTool {
         }
         new_content.push_str(&original_content[last_end_position..]);
 
-        fs::write(&file_path, &new_content)
+        tokio::fs::write(&file_path, &new_content).await
             .with_context(|| format!("failed to write file {}", file_path.display()))?;
         Ok(Some(ToolRunResult::text(format!("Edit {} replace {} batches of content.", file_path.display(), input.edits.len()))))
     }

@@ -572,6 +572,7 @@ dependencies = [
  "futures",
  "futures-util",
  "infer",
+ "libc",
  "regex",
  "reqwest",
  "serde",
