@@ -1,5 +1,5 @@
 use crate::session::tests::make;
-use crate::session::{RequestConfig, ToolResult, ToolUse};
+use crate::session::{ToolResult, ToolUse};
 use super::*;
 
 #[test]
@@ -200,25 +200,23 @@ fn test_get_thread() {
 #[test]
 fn test_get_request_config() {
 
-    fn definitions(names: &[&str]) -> Vec<&'static crate::tools::ToolDefinition> {
-        names.iter().map(|name| {
-            crate::tools::ALL_DEFINITIONS.iter().copied()
-                .find(|definition| definition.name == *name)
-                .unwrap_or_else(|| panic!("unknown test tool name: {}", name))
-        }).collect()
-    }
-
     macro_rules! case {
-        ([$($message:expr,)+] to config $model:literal, $thinking:tt, title $title:literal, tools [$($tool:ident),*], lazy [$($lazy_tool:ident),*]) => {{
+        (@lazy not_lazy) => (ToolState::NotLazy);
+        (@lazy lazy) => (ToolState::LazyNotLoaded);
+        (@lazy lazy_loaded) => (ToolState::LazyLoaded);
+
+        ([$($message:expr,)+] to be $model:literal $thinking:tt, title $title:literal and [$($tool:ident $lazy:tt),*]) => {{
             let session = make!(session "name": [$($message,)+]);
             let thread = get_thread(&session.messages, None, None)
                 .unwrap_or_else(|error| panic!("unexpected error: {:#}", error));
-            let expect = crate::cortex::RequestConfig {
+            let expect = RequestConfig {
                 model: $model.to_string(),
-                thinking: make!(thinking_mode $thinking).expect("resolved thinking cannot be none"),
+                thinking: make!(thinking_mode $thinking).expect("why do you write a none here?"),
                 title_suggestion: $title,
-                tool_definitions: definitions(&[$(stringify!($tool)),*]),
-                lazy_tool_definitions: definitions(&[$(stringify!($lazy_tool)),*]),
+                tools: vec![$(ToolAndState {
+                    definition: crate::tools::ALL_DEFINITIONS.iter().copied().find(|d| d.name == stringify!($tool)).expect("expect tool name not found"),
+                    state: case!(@lazy $lazy),
+                }),*],
             };
             let actual = get_request_config(&session.messages, &thread)
                 .unwrap_or_else(|error| panic!("unexpected error: {:#}", error));
@@ -237,7 +235,7 @@ fn test_get_request_config() {
     // defaults when no request config is present
     case!([
         make!(message user 1, content: [make!(text "hi")]),
-    ] to config "deepseek-flash", false, title false, tools [], lazy []);
+    ] to be "deepseek-flash" false, title false and []);
 
     // all fields on the first message are resolved to tool definitions
     case!([
@@ -248,7 +246,7 @@ fn test_get_request_config() {
             lazy-tools: Some(vec!["write", "edit"]),
             title-suggestion: true,
         )),
-    ] to config "deepseek-pro", high, title false, tools [read, shell], lazy [write, edit]);
+    ] to be "deepseek-pro" high, title false and [read not_lazy, shell not_lazy, write lazy, edit lazy]);
 
     // title suggestion is enabled only for single message threads without tools
     case!([
@@ -259,7 +257,7 @@ fn test_get_request_config() {
             lazy-tools: None,
             title-suggestion: true,
         )),
-    ] to config "deepseek-flash", false, title true, tools [], lazy []);
+    ] to be "deepseek-flash" false, title true and []);
 
     // title suggestion is disabled when thread has more than one message
     case!([
@@ -272,7 +270,7 @@ fn test_get_request_config() {
         )),
         make!(message assistant 2>1, content: [make!(text "reply")]),
         make!(message user 3>2, content: [make!(text "again")]),
-    ] to config "deepseek-flash", false, title false, tools [], lazy []);
+    ] to be "deepseek-flash" false, title false and []);
 
     // later messages override model and inherit unspecified fields
     case!([
@@ -291,7 +289,7 @@ fn test_get_request_config() {
             lazy-tools: None,
             title-suggestion: false,
         )),
-    ] to config "model-b", false, title false, tools [read, shell], lazy []);
+    ] to be "model-b" false, title false and [read not_lazy, shell not_lazy]);
 
     // later request config without model keeps previous model
     case!([
@@ -310,7 +308,7 @@ fn test_get_request_config() {
             lazy-tools: None,
             title-suggestion: false,
         )),
-    ] to config "model-a", false, title false, tools [], lazy []);
+    ] to be "model-a" false, title false and []);
 
     // model can be set by a later message when the first has no request config
     case!([
@@ -323,7 +321,7 @@ fn test_get_request_config() {
             lazy-tools: None,
             title-suggestion: false,
         )),
-    ] to config "late-model", false, title false, tools [], lazy []);
+    ] to be "late-model" false, title false and []);
 
     // thinking can change on a later message without tool results
     case!([
@@ -342,7 +340,7 @@ fn test_get_request_config() {
             lazy-tools: None,
             title-suggestion: false,
         )),
-    ] to config "deepseek-flash", true, title false, tools [read], lazy []);
+    ] to be "deepseek-flash" true, title false and [read not_lazy]);
 
     // thinking effort can change on a tool result message while switch stays enabled
     case!([
@@ -361,7 +359,7 @@ fn test_get_request_config() {
             lazy-tools: None,
             title-suggestion: false,
         )),
-    ] to config "deepseek-flash", max, title false, tools [read], lazy []);
+    ] to be "deepseek-flash" max, title false and [read not_lazy]);
 
     // same thinking switch on a tool result message is allowed
     // ?
@@ -381,39 +379,7 @@ fn test_get_request_config() {
             lazy-tools: None,
             title-suggestion: false,
         )),
-    ] to config "deepseek-flash", false, title false, tools [read], lazy []);
-
-    // tool list can be repeated in a different order
-    case!([
-        make!(message user 1, content: [make!(text "hi")], request: make!(request
-            model: None,
-            thinking: none,
-            tools: Some(vec!["read", "shell"]),
-            lazy-tools: None,
-            title-suggestion: false,
-        )),
-        make!(message assistant 2>1, content: [make!(text "reply")]),
-        make!(message user 3>2, content: [make!(text "again")], request: make!(request
-            model: None,
-            thinking: none,
-            tools: Some(vec!["shell", "read"]),
-            lazy-tools: None,
-            title-suggestion: false,
-        )),
-    ] to config "deepseek-flash", false, title false, tools [read, shell], lazy []);
-
-    // empty tool list is unchanged by a later empty tool list
-    case!([
-        make!(message user 1, content: [make!(text "hi")]),
-        make!(message assistant 2>1, content: [make!(text "reply")]),
-        make!(message user 3>2, content: [make!(text "again")], request: make!(request
-            model: None,
-            thinking: none,
-            tools: Some(vec![]),
-            lazy-tools: None,
-            title-suggestion: false,
-        )),
-    ] to config "deepseek-flash", false, title false, tools [], lazy []);
+    ] to be "deepseek-flash" false, title false and [read not_lazy]);
 
     // unknown tool names in the first message
     case!([
@@ -424,7 +390,7 @@ fn test_get_request_config() {
             lazy-tools: None,
             title-suggestion: false,
         )),
-    ] to error "unknown tool name nope");
+    ] to error "message[1]: unknown tool name nope");
 
     // unknown lazy tool names in the first message
     case!([
@@ -435,28 +401,9 @@ fn test_get_request_config() {
             lazy-tools: Some(vec!["nope"]),
             title-suggestion: false,
         )),
-    ] to error "unknown tool name nope");
+    ] to error "message[1]: unknown tool name nope");
 
-    // cannot change tool list in the middle of a thread
-    case!([
-        make!(message user 1, content: [make!(text "hi")], request: make!(request
-            model: None,
-            thinking: none,
-            tools: Some(vec!["read"]),
-            lazy-tools: None,
-            title-suggestion: false,
-        )),
-        make!(message assistant 2>1, content: [make!(text "reply")]),
-        make!(message user 3>2, content: [make!(text "again")], request: make!(request
-            model: None,
-            thinking: none,
-            tools: Some(vec!["read", "write"]),
-            lazy-tools: None,
-            title-suggestion: false,
-        )),
-    ] to error "message[3]: cannot change tool list in the middle of a thread");
-
-    // cannot replace tool list in the middle of a thread
+    // cannot set tool list in the middle of a thread
     case!([
         make!(message user 1, content: [make!(text "hi")], request: make!(request
             model: None,
@@ -473,9 +420,7 @@ fn test_get_request_config() {
             lazy-tools: None,
             title-suggestion: false,
         )),
-    ] to error "message[3]: cannot change tool list in the middle of a thread");
-
-    // cannot add tools in the middle of a thread
+    ] to error "message[3]: cannot set tool list in the middle of a thread");
     case!([
         make!(message user 1, content: [make!(text "hi")]),
         make!(message assistant 2>1, content: [make!(text "reply")]),
@@ -486,7 +431,35 @@ fn test_get_request_config() {
             lazy-tools: None,
             title-suggestion: false,
         )),
-    ] to error "message[3]: cannot change tool list in the middle of a thread");
+    ] to error "message[3]: cannot set tool list in the middle of a thread");
+    case!([
+        make!(message user 1, content: [make!(text "hi")], request: make!(request
+            model: None,
+            thinking: none,
+            tools: Some(vec!["read"]),
+            lazy-tools: None,
+            title-suggestion: false,
+        )),
+        make!(message assistant 2>1, content: [make!(text "reply")]),
+        make!(message user 3>2, content: [make!(text "again")], request: make!(request
+            model: None,
+            thinking: none,
+            tools: Some(vec!["read", "write"]),
+            lazy-tools: None,
+            title-suggestion: false,
+        )),
+    ] to error "message[3]: cannot set tool list in the middle of a thread");
+    case!([
+        make!(message user 1, content: [make!(text "hi")]),
+        make!(message assistant 2>1, content: [make!(text "reply")]),
+        make!(message user 3>2, content: [make!(text "again")], request: make!(request
+            model: None,
+            thinking: none,
+            tools: Some(vec![]),
+            lazy-tools: None,
+            title-suggestion: false,
+        )),
+    ] to error "message[3]: cannot set tool list in the middle of a thread");
 
     // cannot enable thinking on a tool result message
     case!([

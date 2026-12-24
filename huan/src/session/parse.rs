@@ -146,7 +146,7 @@ fn serialize_long_text<S: Serializer>(map: &mut S::SerializeMap, key: &str, valu
     }
 }
 
-// tool result content block in tool-result's content field, can be text, image or tool-reference
+// tool result content block in tool-result's content field, can be text, image or tool-ref
 struct ToolResultContentBlockDeserializeVisitor;
 
 impl<'de> DeserializeVisitor<'de> for ToolResultContentBlockDeserializeVisitor {
@@ -168,21 +168,21 @@ impl<'de> DeserializeVisitor<'de> for ToolResultContentBlockDeserializeVisitor {
                     kind = match map.next_value::<&str>()? {
                         "text" => Some("text"),
                         "image" => Some("image"),
-                        "tool-reference" => Some("tool-reference"),
-                        other => return Err(DeserializeError::unknown_variant(other, &["text", "image", "tool-reference"])),
+                        "tool-ref" => Some("tool-ref"),
+                        other => return Err(DeserializeError::unknown_variant(other, &["text", "image", "tool-ref"])),
                     };
                 },
                 other if kind.is_none() => return Err(DeserializeError::unknown_field(other, &["kind before other fields"])),
                 "value" if kind == Some("text") => value = Some(map.next_value_seed(CowStrDeserializeSeed)?),
                 "whitespace" if kind == Some("text") => whitespace = Some(deserialize_inline_json(map.next_value()?)?),
-                "name" if kind == Some("tool-reference") => name = Some(map.next_value()?),
+                "name" if kind == Some("tool-ref") => name = Some(map.next_value()?),
                 "id" if kind == Some("image") => file_id = Some(map.next_value()?),
                 "url" if kind == Some("image") => file_url = Some(map.next_value()?),
                 "path" if kind == Some("image") => file_path = Some(map.next_value()?),
                 other => return Err(DeserializeError::unknown_field(other, match kind {
                     Some("text") => &["value", "whitespace"],
                     Some("image") => &["id", "url", "path"],
-                    Some("tool-reference") => &["name"],
+                    Some("tool-ref") => &["name"],
                     _ => unreachable!("how do you reach here? {:?}", kind),
                 })),
             }
@@ -200,7 +200,7 @@ impl<'de> DeserializeVisitor<'de> for ToolResultContentBlockDeserializeVisitor {
                 let kind = AttachmentKind::Image; // only support image for now
                 Ok(ToolResultContentBlock::Attachment(Attachment{ kind, file_id, url: file_url, file_path }))
             },
-            "tool-reference" => {
+            "tool-ref" => {
                 let Some(name) = name else { return Err(DeserializeError::missing_field("name")) };
                 Ok(ToolResultContentBlock::ToolReference{ name })
             },
@@ -275,7 +275,7 @@ impl<'a> Serialize for ToolResultContentBlockSerializeHelper<'a> {
                 }
             },
             ToolResultContentBlock::ToolReference{ name } => {
-                map.serialize_entry("kind", "tool-reference")?;
+                map.serialize_entry("kind", "tool-ref")?;
                 map.serialize_entry("name", name)?;
             },
         }
@@ -331,16 +331,16 @@ impl<'de> DeserializeVisitor<'de> for MessageContentBlockDeserializeVisitor {
                         ("think", Role::Assistant) => Some("think"),
                         ("tool-use", Role::Assistant) => Some("tool-use"),
                         ("tool-result", Role::User) => Some("tool-result"),
-                        ("tool-addition", Role::System) => Some("tool-addition"),
+                        ("tool-add", Role::System) => Some("tool-add"),
                         (other, _) => return Err(DeserializeError::unknown_variant(other, match self.0 {
-                            Role::System => &["text", "tool-addition"],
+                            Role::System => &["text", "tool-add"],
                             Role::User => &["text", "image", "document", "tool-result"],
                             Role::Assistant => &["text", "think", "tool-use"],
                         })),
                     };
                 },
                 other if kind.is_none() => return Err(DeserializeError::unknown_field(other, &["kind before other fields"])),
-                "name" if matches!(kind, Some("text" | "tool-use" | "tool-addition")) => name = Some(map.next_value()?),
+                "name" if matches!(kind, Some("text" | "tool-use" | "tool-add")) => name = Some(map.next_value()?),
                 "value" if matches!(kind, Some("text" | "think" | "tool-result")) =>
                     value = Some(map.next_value_seed(CowStrDeserializeSeed)?),
                 // whitespace records is inline json
@@ -365,7 +365,7 @@ impl<'de> DeserializeVisitor<'de> for MessageContentBlockDeserializeVisitor {
                     Some("think") => &["value", "signature", "whitespace"],
                     Some("tool-use") => &["id", "name", "input"],
                     Some("tool-result") => &["id", "content", "whitespace", "metadata"],
-                    Some("tool-addition") => &["name"],
+                    Some("tool-add") => &["name"],
                     _ => unreachable!("how do you reach this? {:?}", kind),
                 })),
             }
@@ -406,7 +406,7 @@ impl<'de> DeserializeVisitor<'de> for MessageContentBlockDeserializeVisitor {
                     // normal content blocks should not have a whitespace outside
                     (None, Some(_)) if whitespace.is_some() => 
                         return Err(DeserializeError::custom("tool-result whitespace cannot be used with content blocks")),
-                    // normal content blocks for image or tool-reference
+                    // normal content blocks for image or tool-ref
                     (None, Some(ToolResultContentDeserializeResult::ContentBlocks(blocks))) => blocks,
                     // old data
                     (Some(value), None) => vec![ToolResultContentBlock::Text {
@@ -419,7 +419,7 @@ impl<'de> DeserializeVisitor<'de> for MessageContentBlockDeserializeVisitor {
                 };
                 Ok(ContentBlock::ToolResult(ToolResult{ id, content, metadata: Vec::new() }))
             },
-            "tool-addition" => {
+            "tool-add" => {
                 let Some(name) = name else { return Err(DeserializeError::missing_field("name")) };
                 Ok(ContentBlock::ToolAddition{ name })
             },
@@ -522,7 +522,7 @@ impl<'a> Serialize for MessageContentBlockSerializeHelper<'a> {
                 }
             },
             ContentBlock::ToolAddition{ name } => {
-                map.serialize_entry("kind", "tool-addition")?;
+                map.serialize_entry("kind", "tool-add")?;
                 map.serialize_entry("name", name)?;
             },
         }
@@ -941,7 +941,30 @@ pub fn validate(original_value: &str, deserialize_result: SessionDeserializeResu
         }
     }
 
-    // 3. tool use id reference
+    // 3. system message reference
+    for message in messages.iter() {
+        let mut reported_root_tool_add = false;
+        for &system_message_id in &message.system_message_ids {
+            let Some(system_message) = messages.get(system_message_id) else {
+                raise!("message[{}]: system message id {} not found", message.id, system_message_id);
+                continue;
+            };
+            if !system_message.role.is_system() {
+                raise!("message[{}]: system message id {} is not system message", message.id, system_message_id);
+                continue;
+            }
+            // root user message's system messages are initial request state,
+            // loading deferred tools is only meaningful in the middle of a thread
+            if message.role.is_user() && message.parent_id.is_none() && !reported_root_tool_add
+                && system_message.content.iter().any(|block| matches!(block, ContentBlock::ToolAddition{ .. }))
+            {
+                raise!("message[{}]: root user message's system message cannot have tool-add", message.id);
+                reported_root_tool_add = true;
+            }
+        }
+    }
+
+    // 4. tool use id reference
     for message in messages.iter().filter(|m| m.role.is_user()) {
 
         // don't directly skip when there is no parent-id, the message may still contain tool-result

@@ -10,13 +10,14 @@ use serde::{Serialize, Serializer, Deserialize, Deserializer};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess};
 use serde::de::{Error as DeserializeError, Visitor as DeserializeVisitor};
 use serde::ser::{SerializeMap as _, SerializeSeq as _};
+use crate::agent::AgentContext;
+use crate::agent::ToolAndState;
 use crate::session::MessageId;
 use crate::session::Messages;
 use crate::session::ToolResultContentBlock;
 use crate::sse::{EventStreamParser, ServerSentEvent};
 use crate::session::{Attachment, Role, Thinking, ToolUse};
 use crate::session::{ContentBlock, Message, ResponseMetadata, ToolResult};
-use crate::tools::ToolDefinition;
 
 // specific api provider's request type, response type and sse handling, not include sse itself
 
@@ -193,17 +194,16 @@ impl<'a> Serialize for MessageSerializeHelper<'a> {
     }
 }
 
-struct ToolDefinitionSerializeHelper {
-    definition: &'static ToolDefinition,
-    lazy: bool,
-}
-impl Serialize for ToolDefinitionSerializeHelper {
+struct ToolAndStateSerializeHelper(ToolAndState);
+
+impl Serialize for ToolAndStateSerializeHelper {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
-        let mut map = serializer.serialize_map(Some(4))?;
-        map.serialize_entry("name", self.definition.name)?;
-        map.serialize_entry("description", self.definition.description)?;
-        map.serialize_entry("input_schema", &self.definition.input_schema)?;
-        if self.lazy { map.serialize_entry("defer_loading", &true)?; }
+        // request object.tools only see lazy and not care about it later explicitly loaded in thread
+        let mut map = serializer.serialize_map(Some(if self.0.state.is_lazy() { 4 } else { 3 }))?;
+        map.serialize_entry("name", self.0.definition.name)?;
+        map.serialize_entry("description", self.0.definition.description)?;
+        map.serialize_entry("input_schema", &self.0.definition.input_schema)?;
+        if self.0.state.is_lazy() { map.serialize_entry("defer_loading", &true)?; }
         map.end()
     }
 }
@@ -240,35 +240,34 @@ fn flatten_system_messages<'a>(messages: &'a Messages, thread: &[MessageId]) -> 
     (first_system_message, flatten_messages)
 }
 
+struct AgentContextSerializeHelper<'a>(&'a AgentContext);
+
 // you can now directly serialize the input context
-impl<'a> Serialize for ThinkStepContext<'a> {
+impl<'a> Serialize for AgentContextSerializeHelper<'a> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
         let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("model", &self.request_config.model)?;
+        let request_config = &self.0.request_config;
+        map.serialize_entry("model", &request_config.model)?;
 
-        let (first_system_message, flatten_messages) = flatten_system_messages(self.messages, self.thread);
+        let (first_system_message, flatten_messages) = flatten_system_messages(&self.0.messages, &self.0.thread);
         map.serialize_entry("messages", &flatten_messages.into_iter()
-            .map(|m| MessageSerializeHelper{ message: m, files: self.files }).collect::<Vec<_>>())?;
+            .map(|m| MessageSerializeHelper{ message: m, files: &self.0.inline_files }).collect::<Vec<_>>())?;
         if let Some(system_message) = first_system_message {
-            map.serialize_entry("system", &MessageContentSerializeHelper{ blocks: &system_message.content, files: self.files })?;
+            map.serialize_entry("system", &MessageContentSerializeHelper{ blocks: &system_message.content, files: &self.0.inline_files })?;
         }
         map.serialize_entry("stream", &true)?;
 
-        match self.request_config.thinking {
+        match request_config.thinking {
             Thinking::Switch(true) => map.serialize_entry("thinking", &MinorSerializeHelper("type", "enabled"))?,
             Thinking::Switch(false) => map.serialize_entry("thinking", &MinorSerializeHelper("type", "disabled"))?,
             Thinking::Effort(effort) => map.serialize_entry("output_config", &MinorSerializeHelper("effort", effort))?,
         }
 
-        let tools = self.request_config.tool_definitions.iter()
-            .map(|d| ToolDefinitionSerializeHelper { definition: d, lazy: false })
-            .chain(self.request_config.lazy_tool_definitions.iter()
-            .map(|d| ToolDefinitionSerializeHelper { definition: d, lazy: true }))
-            .collect::<Vec<_>>();
-        if !tools.is_empty() {
+        if !request_config.tools.is_empty() {
+            let tools = request_config.tools.iter().copied().map(ToolAndStateSerializeHelper).collect::<Vec<_>>();
             map.serialize_entry("tools", &tools)?;
         }
-        if self.request_config.title_suggestion {
+        if request_config.title_suggestion {
             map.serialize_entry("title", &MinorSerializeHelper("enabled", &true))?;
         }
         map.end()
@@ -857,31 +856,12 @@ impl ResponseIntegrator {
     }
 }
 
-// filled version of crate::session::RequestConfig
-#[derive(Debug, PartialEq)]
-pub struct RequestConfig {
-    pub model: String,
-    pub thinking: Thinking,
-    pub title_suggestion: bool,
-    pub tool_definitions: Vec<&'static ToolDefinition>,
-    pub lazy_tool_definitions: Vec<&'static ToolDefinition>,
-}
-pub struct ThinkStepContext<'a> {
-    pub messages: &'a Messages,
-    pub base_url: &'a str,
-    pub api_key: &'a str,
-    pub dry: bool,
-    pub request_config: &'a RequestConfig,
-    pub thread: &'a [MessageId],
-    pub files: &'a [FileContent],
-}
-
 // return Ok(Some) for normal result, Ok(None) for dry run
-pub async fn run(ctx: ThinkStepContext<'_>) -> Result<Option<Message>> {
+pub async fn run(ctx: &AgentContext) -> Result<Option<Message>> {
 
     // no files changed or request sent at this time, so can directly ?out
     fs::create_dir_all("/var/log/huan").context("failed to create log directory in /var/log?")?;
-    fs::write("/var/log/huan/request.json", &serde_json::to_string_pretty(&ctx)?)?;
+    fs::write("/var/log/huan/request.json", &serde_json::to_string_pretty(&AgentContextSerializeHelper(ctx))?)?;
 
     let mut url = reqwest::Url::parse(&ctx.base_url)?;
     let path_name = std::path::PathBuf::from(url.path()).join("v1/messages");
@@ -902,8 +882,8 @@ pub async fn run(ctx: ThinkStepContext<'_>) -> Result<Option<Message>> {
         request.header("anthropic-beta", "files-api-2025-04-14")
     } else { request };
     let request = request
-        .bearer_auth(ctx.api_key)
-        .json(&ctx).build()?;
+        .bearer_auth(&ctx.api_key)
+        .json(&AgentContextSerializeHelper(ctx)).build()?;
     // unwrap: provided nanosecond is valid
     let start_time = Utc::now().with_nanosecond(0).unwrap();
     let response = client.execute(request).await?;

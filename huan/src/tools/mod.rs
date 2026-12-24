@@ -1,9 +1,9 @@
-use std::path::Path;
 use anyhow::Result;
-use crate::session::{ContentBlock, Message, MessageId, Messages, Role};
+use crate::agent::AgentContext;
+use crate::session::{ContentBlock, Message, MessageId, Role};
 use crate::session::{ToolResult, ToolUse};
 
-use schema::{Tool, ToolRunContext, ToolRunResult};
+use schema::{Tool, ToolRunContext, ToolRunResult, JsonSchema};
 pub use schema::ToolDefinition; // why can you use ToolDefinition variables when it is not reexported and schema is not pub?
 
 // tool definitions and handlers
@@ -29,12 +29,25 @@ const MAX_CONTENT_BYTES: usize = 100_000;
 // pub static ALL_IMPLEMENTATIONS: LazyLock<HashMap<&str, Box<dyn for<'a> Fn(ToolRunContext<'a>, serde_json::Value) -> Pin<Box<dyn Future<Output = Result<ToolRunResult>> + Send>> + Send + Sync>>> = {};
 // // so the good-old look-like-sync-code explicit match based dynamic dispatch is really easy to write and understand
 
+// no category for this meta tool, so put it here
+const SEARCH_TOOL_TOOL_DEFINITION: &ToolDefinition = &ToolDefinition {
+    name: "search_tools",
+    description: "Search the tool catalog for tools that can help with the user's request.",
+    input_schema: JsonSchema::object(&[
+        ("query", JsonSchema::string("search query")),
+    ], &["query"]),
+};
+// fn search_tool(ctx: &AgentContext) -> Vec<ToolResultContentBlock> {
+//     Vec::new()
+// }
+
 macro_rules! declare_tools {
     ($($tool:ty,)+) => {
         pub static ALL_DEFINITIONS: &[&ToolDefinition] = &[
             $(
                 <$tool>::DEFINITION,
             )+
+            SEARCH_TOOL_TOOL_DEFINITION,
         ];
         async fn dispatch(ctx: ToolRunContext<'_>, name: &str, input: &serde_json::Value) -> Option<ToolRunResult> {
             match name {
@@ -68,20 +81,11 @@ declare_tools!{
     more_fs::DeepseekFileDeleteTool,
 }
 
-pub struct ToolStepContext<'a> {
-    pub workspace: &'a Path,
-    pub messages: &'a Messages,
-    // currently all these web services use api key
-    pub api_key: Option<&'a str>,
-    pub dry: bool,
-    pub thread: &'a [MessageId],
-}
+pub async fn run(ctx: &AgentContext, blocks: &[&ToolUse]) -> Result<Option<Message>> {
 
-pub async fn run(ctx: ToolStepContext<'_>, blocks: &[&ToolUse]) -> Result<Option<Message>> {
-
-    // oh, non-return-Result function need join_all not try_join_all
+    // oh, function without Result need join_all not try_join_all
     let results = futures::future::join_all(blocks.into_iter().map(async |block| {
-        let runcx = ToolRunContext{ workspace: ctx.workspace, api_key: ctx.api_key, dry: ctx.dry };
+        let runcx = ToolRunContext{ workspace: &ctx.workspace, api_key: Some(&ctx.api_key), dry: ctx.dry };
         let result = dispatch(runcx, &block.name, &block.input).await;
         result.map(|r| ToolResult{ id: block.id.clone(), content: r.content, metadata: r.metadata })
     })).await;

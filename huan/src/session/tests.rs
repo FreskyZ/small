@@ -161,10 +161,10 @@ macro_rules! make {
             url: $url.map(str::to_string),
             file_path: $path.map(str::to_string),
         }));
-    (ref-tool $name:literal) =>
+    (tool-ref $name:literal) =>
         (crate::session::ToolResultContentBlock::ToolReference{ name: $name.to_string() });
     // tool addition block
-    (add-tool $name:literal) =>
+    (tool-add $name:literal) =>
         (crate::session::ContentBlock::ToolAddition{ name: $name.to_string() });
     // thinking mode
     (thinking_mode none) => (None);
@@ -179,7 +179,7 @@ macro_rules! make {
         tools: $tools:expr,
         lazy-tools: $lazy_tools:expr,
         title-suggestion: $title_suggestion:expr $(,)?
-    ) => (RequestConfig {
+    ) => (crate::session::RequestConfig {
         model: $model.map(str::to_string),
         thinking: make!(thinking_mode $thinking),
         tool_names: $tools.map(|names: Vec<&str>| names.iter().map(|name| name.to_string()).collect()),
@@ -487,9 +487,9 @@ fn test_read_advanced() {
         "  - kind: tool-result",
         "    id: call-3",
         "    content:",
-        "    - kind: tool-reference",
+        "    - kind: tool-ref",
         "      name: read-file",
-        "    - kind: tool-reference",
+        "    - kind: tool-ref",
         "      name: write-file",
         "  - kind: tool-result",
         "    id: call-4",
@@ -515,31 +515,37 @@ fn test_read_advanced() {
                 ),
             ]),
             make!(result "call-3": [
-                make!(ref-tool "read-file"),
-                make!(ref-tool "write-file"),
+                make!(tool-ref "read-file"),
+                make!(tool-ref "write-file"),
             ]),
             make!(result "call-4": [make!(result_text "text block result")]),
         ]),
     ]));
 
-    // tool-addition
+    // tool-add
     read_case!([
         "name: tool addition",
         "system 1:",
         "  content:",
         "  - kind: text",
         "    value: system prompt",
-        "  - kind: tool-addition",
+        "  - kind: tool-add",
         "    name: read-file",
         "user 2:",
+        "  content: start",
+        "assistant 3>2:",
+        "  content: answer",
+        "user 4>3:",
         "  system: 1",
         "  content: hello",
     ] to be make!(session "tool addition": [
         make!(message system 1, content: [
             make!(text "system prompt"),
-            make!(add-tool "read-file"),
+            make!(tool-add "read-file"),
         ]),
-        make!(message user 2, content: [make!(text "hello")], system: [1]),
+        make!(message user 2, content: [make!(text "start")]),
+        make!(message assistant 3>2, content: [make!(text "answer")]),
+        make!(message user 4>3, content: [make!(text "hello")], system: [1]),
     ]));
 }
 
@@ -995,7 +1001,7 @@ fn test_read_error_content_level() {
         "  content:",
         "  - kind: image",
         "    path: test.jpg",
-    ] to error "system 1.content[0]: unknown variant `image`, expected `text` or `tool-addition` at ...");
+    ] to error "system 1.content[0]: unknown variant `image`, expected `text` or `tool-add` at ...");
     read_case!([
         "name: content block kind based on role",
         "user 1:",
@@ -1157,25 +1163,25 @@ fn test_read_error_content_level() {
         "name: tool addition properties",
         "system 1:",
         "  content:",
-        "  - kind: tool-addition",
+        "  - kind: tool-add",
     ] to error "system 1.content[0]: missing field `name` at ...");
     read_case!([
         "name: tool addition properties",
         "system 1:",
         "  content:",
-        "  - kind: tool-addition",
+        "  - kind: tool-add",
         "    name: read-file",
         "    value: extra",
     ] to error "system 1.content[0]: unknown field `value`, expected `name` at ...");
 
-    // tool-addition is only allowed in system message and requires name
+    // tool-add is only allowed in system message and requires name
     read_case!([
         "name: tool addition role",
         "user 1:",
         "  content:",
-        "  - kind: tool-addition",
+        "  - kind: tool-add",
         "    name: read-file",
-    ] to error "user 1.content[0]: unknown variant `tool-addition`, expected one of `text`, `image`, `document`, `tool-result` at ...");
+    ] to error "user 1.content[0]: unknown variant `tool-add`, expected one of `text`, `image`, `document`, `tool-result` at ...");
 
     read_case!([
         "name: tool addition role",
@@ -1183,9 +1189,9 @@ fn test_read_error_content_level() {
         "  content: hi",
         "assistant 2>1:",
         "  content:",
-        "  - kind: tool-addition",
+        "  - kind: tool-add",
         "    name: read-file",
-    ] to error "assistant 2>1.content[0]: unknown variant `tool-addition`, expected one of `text`, `think`, `tool-use` at ...");
+    ] to error "assistant 2>1.content[0]: unknown variant `tool-add`, expected one of `text`, `think`, `tool-use` at ...");
 }
 
 #[test]
@@ -1242,7 +1248,7 @@ fn test_read_error_tool_result() {
         "    id: call-1",
         "    content:",
         "    - kind: unknown",
-    ] to error "user 1.content[0].content[0]: unknown variant `unknown`, expected one of `text`, `image`, `tool-reference` at ...");
+    ] to error "user 1.content[0].content[0]: unknown variant `unknown`, expected one of `text`, `image`, `tool-ref` at ...");
     read_case!([
         "name: tool result content properties",
         "user 1:",
@@ -1279,7 +1285,7 @@ fn test_read_error_tool_result() {
         "  - kind: tool-result",
         "    id: call-1",
         "    content:",
-        "    - kind: tool-reference",
+        "    - kind: tool-ref",
     ] to error "user 1.content[0].content[0]: missing field `name` at ...");
     read_case!([
         "name: tool result content properties",
@@ -1390,8 +1396,8 @@ fn test_read_error_request_config() {
     ] to error "user 1.request: tools and lazy-tools cannot have intersection: read at ...");
 }
 
-fn run_validation_case_with_text(original_value: &str, messages: Vec<Message>, expect_sparse_message_ids: Vec<usize>, expect_errors: Vec<&str>) {
-    let (actual_session, actual_errors) = super::parse::validate(original_value,
+fn run_validation_case(messages: Vec<Message>, expect_sparse_message_ids: Vec<usize>, expect_errors: Vec<&str>) {
+    let (actual_session, actual_errors) = super::parse::validate("original_value",
         super::parse::SessionDeserializeResult { name: String::new(), workspace: None, messages });
     assert_eq!(actual_session.messages.len(), expect_sparse_message_ids.len(),
         "sparse message length not same, {:?}", actual_session.messages);
@@ -1399,20 +1405,16 @@ fn run_validation_case_with_text(original_value: &str, messages: Vec<Message>, e
         let actual_message_id = actual_message.as_ref().map(|m| m.id.get()).unwrap_or(0);
         assert_eq!(actual_message_id, expect_message_id);
     }
-    assert_eq!(actual_errors.len(), expect_errors.len(),
-        "errors length not same, {:?}", actual_session.messages);
+    assert_eq!(actual_errors.len(), expect_errors.len(), "errors length not same, {:?}", actual_errors);
     for (actual_error, expect_error) in actual_errors.iter().zip(expect_errors) {
         assert_eq!(actual_error, expect_error, "{:?}", actual_errors);
     }
-}
-fn run_validation_case(messages: Vec<Message>, expect_sparse_message_ids: Vec<usize>, expect_errors: Vec<&str>) {
-    run_validation_case_with_text("", messages, expect_sparse_message_ids, expect_errors);
 }
 macro_rules! validation_case {
     // use 0 to fill gaps in expected sparse message id list
     ([$($message:expr,)+] to be [$($id:literal),+] and ok) =>
         (run_validation_case(vec![$($message,)+], vec![$($id),+], Vec::new()));
-    ([$($message:expr,)+] to be [$($id:literal),+] and [$($error:expr,)+]) => 
+    ([$($message:expr,)+] to be [$($id:literal),+] and [$($error:expr),+$(,)?]) => 
         (run_validation_case(vec![$($message,)+], vec![$($id),+], vec![$($error,)+]));
 }
 
@@ -1439,45 +1441,55 @@ fn test_validation_parent_relationship() {
     // missing parent within sparse array
     validation_case!([
         make!(message user 2>1, content: [make!(text "hello")]),
-    ] to be [0, 0, 2] and [
-        "message[2]: parent-id 1 not found",
-    ]);
+    ] to be [0, 0, 2] and ["message[2]: parent-id 1 not found"]);
     // parent id outside sparse array
     validation_case!([
         make!(message user 1>5, content: [make!(text "hello")]),
-    ] to be [0, 1] and [
-        "message[1]: parent-id 5 not found",
-    ]);
+    ] to be [0, 1] and ["message[1]: parent-id 5 not found"]);
     // traversing through an existing parent whose parent is outside sparse array
     validation_case!([
         make!(message user 1>2, content: [make!(text "hello")]),
         make!(message assistant 2>5, content: [make!(text "answer")]),
-    ] to be [0, 1, 2] and [
-        "message[2]: parent-id 5 not found",
-    ]);
-
-    // system message cannot be a parent
+    ] to be [0, 1, 2] and ["message[2]: parent-id 5 not found"]);
+    // parent cannot be system message
     validation_case!([
         make!(message system 1, content: [make!(text "system")]),
         make!(message user 2>1, content: [make!(text "hello")]),
-    ] to be [0, 1, 2] and [
-        "message[2]: parent message cannot be system message",
-    ]);
+    ] to be [0, 1, 2] and ["message[2]: parent message cannot be system message"]);
     // user parent user
     validation_case!([
         make!(message user 1, content: [make!(text "hello")]),
         make!(message user 2>1, content: [make!(text "hello again")]),
-    ] to be [0, 1, 2] and [
-        "message[2]: unexpected parent message role relationship, user>user",
-    ]);
+    ] to be [0, 1, 2] and ["message[2]: unexpected parent message role relationship, user>user"]);
     // assistant parent assistant
     validation_case!([
         make!(message user 1, content: [make!(text "hello")]),
         make!(message assistant 2>1, content: [make!(text "answer")]),
         make!(message assistant 3>2, content: [make!(text "answer again")]),
-    ] to be [0, 1, 2, 3] and [
-        "message[3]: unexpected parent message role relationship, assistant>assistant",
-    ]);
+    ] to be [0, 1, 2, 3] and ["message[3]: unexpected parent message role relationship, assistant>assistant"]);
+
+    // missing system message id
+    validation_case!([
+        make!(message user 1, content: [make!(text "x")], system: [2]),
+    ] to be [0, 1] and ["message[1]: system message id 2 not found"]);
+    validation_case!([
+        make!(message user 2, content: [make!(text "x")], system: [1]),
+    ] to be [0, 0, 2] and ["message[2]: system message id 1 not found"]);
+    // invalid system message id
+    validation_case!([
+        make!(message user 1, content: [make!(text "x")], system: [1]),
+    ] to be [0, 1] and ["message[1]: system message id 1 is not system message"]);
+    validation_case!([
+        make!(message user 1, content: [make!(text "x")], system: [2]),
+        make!(message assistant 2>1, content: [make!(text "x")]),
+    ] to be [0, 1, 2] and ["message[1]: system message id 2 is not system message"]);
+
+    // root user message's system message cannot have tool-add
+    validation_case!([
+        make!(message system 1, content: [make!(text "any")]),
+        make!(message system 2, content: [make!(tool-add "any")]),
+        make!(message user 3, content: [make!(text "any")], system: [1, 2]),
+    ] to be [0, 1, 2, 3] and ["message[3]: root user message's system message cannot have tool-add"]);
 
     // self loop, this have a deserialize error, so not care redundent validation error
     validation_case!([
@@ -1696,13 +1708,13 @@ fn test_write() {
     write_case!(
         make!(message system 1, content: [
             make!(text "system prompt"),
-            make!(add-tool "read-file"),
+            make!(tool-add "read-file"),
         ]), [
             "system 1:",
             "  content:",
             "  - kind: text",
             "    value: system prompt",
-            "  - kind: tool-addition",
+            "  - kind: tool-add",
             "    name: read-file",
             "",
         ],
@@ -1714,7 +1726,7 @@ fn test_write() {
                 make!(result_text "image description"),
                 make!(result_image id: Some("file-id-1"), url: None, path: Some("test.jpg")),
             ]),
-            make!(result "call-2": [make!(ref-tool "read-file"), make!(ref-tool "write-file")]),
+            make!(result "call-2": [make!(tool-ref "read-file"), make!(tool-ref "write-file")]),
         ]), [
             "user 4>3:",
             "  content:",
@@ -1729,9 +1741,9 @@ fn test_write() {
             "  - kind: tool-result",
             "    id: call-2",
             "    content:",
-            "    - kind: tool-reference",
+            "    - kind: tool-ref",
             "      name: read-file",
-            "    - kind: tool-reference",
+            "    - kind: tool-ref",
             "      name: write-file",
             "",
         ],

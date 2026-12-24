@@ -41,7 +41,6 @@ fn test_build_response() {
     assert_eq!(builder.warnings, Vec::<String>::new());
     assert_eq!(builder.data.message_id, "e6ef6a63-a078-4f53-a73b-38c8d1d46310");
     assert_eq!(builder.data.model, "deepseek-flash");
-    // json parse and serialize make properties reorder TODO change to compare json
     assert_eq!(builder.data.usage.0, serde_json::json!({"input_tokens":12,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0,"service_tier":"standard"}));
     assert_eq!(builder.data.content.len(), 1);
     let ContentBlock::Text{ value, name } = &builder.data.content[0] else {
