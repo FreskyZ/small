@@ -193,6 +193,10 @@ impl Tool for DeepseekFilesListTool {
     type Input = DeepseekFilesListInput;
     async fn run(ctx: ToolRunContext<'_>, input: DeepseekFilesListInput) -> Result<Option<ToolRunResult>> {
 
+        // clippy wants !(1..=1000).contains(&count)
+        // the dots and parenthese is very annoying to read and write,
+        // and the leading exclamation mark is direct evil to source code readers
+        #[allow(clippy::manual_range_contains)]
         if input.after.as_deref().is_some_and(|v| v.is_empty()) {
             bail!("after cannot be empty");
         } else if let Some(limit) = input.limit && (limit < 1 || limit > 1000) {

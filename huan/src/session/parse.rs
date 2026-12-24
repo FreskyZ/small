@@ -53,10 +53,8 @@ pub fn merge_trailing_whitespace_records(trimmed_value: &str, records: Vec<(usiz
     let mut b = String::new();
     let mut records = records;
     // empty trimmed value still represents a single empty line, which .lines() does not yield
-    if trimmed_value.is_empty() {
-        if let Some(record_index) = records.iter().position(|r| r.0 == 0) {
-            b.push_str(&records.remove(record_index).1);
-        }
+    if trimmed_value.is_empty() && let Some(record_index) = records.iter().position(|r| r.0 == 0) {
+        b.push_str(&records.remove(record_index).1);
     }
     // NOTE this can \n because the content is guaranteed to \n
     for (line_index, line) in trimmed_value.lines().enumerate() {
@@ -801,14 +799,14 @@ impl<'a> Serialize for MessageSerializeHelper<'a> {
             // but currently nothing is generating such message so ok
             map.serialize_entry("system", &self.0.system_message_ids.iter().map(|v| v.get()).collect::<Vec<_>>())?;
         }
-        if let Some(request_config) = &self.0.request_config {
-            if request_config.model.is_some()
-                || request_config.thinking.is_some()
-                || request_config.tool_names.is_some()
-                || request_config.title_suggestion
-            {
-                map.serialize_entry("request", request_config)?;
-            }
+        if let Some(request_config) = &self.0.request_config
+            && (request_config.model.is_some()
+            || request_config.thinking.is_some()
+            || request_config.tool_names.is_some()
+            || request_config.lazy_tool_names.is_some()
+            || request_config.title_suggestion)
+        {
+            map.serialize_entry("request", request_config)?;
         }
         if let Some(response_metadata) = &self.0.response_metadata {
             map.serialize_entry("metadata", response_metadata)?;
@@ -945,10 +943,10 @@ pub fn validate(original_value: &str, deserialize_result: SessionDeserializeResu
                 // this is super complex, you'd better really have a way to trigger it
                 let r#loop = &path[parent_id_position..];
                 // chain the duplicate id to make it visually looped
-                let formatted_loop = format!("{}", r#loop.iter()
+                let formatted_loop = r#loop.iter()
                     .chain(std::iter::once(&r#loop[0]))
-                    .map(|id| id.get().to_string()).collect::<Vec<_>>().join(">"));
-                let mut r#loop = r#loop.iter().copied().collect::<Vec<_>>();
+                    .map(|id| id.get().to_string()).collect::<Vec<_>>().join(">");
+                let mut r#loop = r#loop.to_vec();
                 r#loop.sort_unstable();
                 if !reported_loops.iter().any(|e| e.len() == r#loop.len() && e.iter().zip(r#loop.iter()).all(|(e, n)| e == n)) {
                     reported_loops.push(r#loop);

@@ -127,7 +127,7 @@ impl Tool for RunShellTool {
         let mut command = tokio::process::Command::new("zsh");
         command.args(["-c", &input.command]);
         command.env_clear(); // is env clear ok for start a shell? yes
-        command.current_dir(&ctx.workspace);
+        command.current_dir(ctx.workspace);
         // match Command::output() default behavior, do not let the command wait on our stdin
         command.stdin(Stdio::null());
         command.stdout(Stdio::piped());

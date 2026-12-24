@@ -122,7 +122,7 @@ pub fn get_thread(messages: &Messages, indicate_message_id: Option<usize>, fork_
     Ok(thread)
 }
 
-pub fn get_request_config<'a>(messages: &Messages, thread: &[MessageId]) -> Result<RequestConfig> {
+pub fn get_request_config(messages: &Messages, thread: &[MessageId]) -> Result<RequestConfig> {
 
     let mut tools = Vec::new();
     let mut model = "deepseek-flash";

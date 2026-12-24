@@ -37,7 +37,7 @@ impl Tool for ReadFileTool {
         // canonicalize ., .. and symlinks, checks file exist by the way
         let file_path = tokio::fs::canonicalize(&file_path).await
             .with_context(|| format!("failed to resolve path {}", file_path.display()))?;
-        if !file_path.starts_with(&ctx.workspace) {
+        if !file_path.starts_with(ctx.workspace) {
             bail!("cannot read file out of workspace");
         }
         let file_metadata = tokio::fs::metadata(&file_path).await
@@ -150,7 +150,7 @@ impl Tool for WriteFileTool {
         // the correct answer is directly reject ..
         if file_path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
             bail!("not allow parent path component '..' in provided path");
-        } else if !file_path.starts_with(&ctx.workspace) {
+        } else if !file_path.starts_with(ctx.workspace) {
             bail!("cannot write file out of workspace");
         }
         if let Some(parent_path) = file_path.parent() {
@@ -172,7 +172,7 @@ impl Tool for WriteFileTool {
         // canonicalize after write
         let result_file_path = tokio::fs::canonicalize(&file_path).await
             .with_context(|| format!("failed to resolve path {} after write", file_path.display()))?;
-        if !result_file_path.starts_with(&ctx.workspace) {
+        if !result_file_path.starts_with(ctx.workspace) {
             bail!("how do you achieve this?"); // by TOCTOU, create symlink after validation before write
         }
 
@@ -225,7 +225,7 @@ impl Tool for EditFileTool {
         // canonicalize ., .. and symlinks, checks file exist by the way
         let file_path = tokio::fs::canonicalize(&file_path).await
             .with_context(|| format!("failed to resolve path {}", file_path.display()))?;
-        if !file_path.starts_with(&ctx.workspace) {
+        if !file_path.starts_with(ctx.workspace) {
             bail!("cannot edit file out of workspace");
         }
         let file_metadata = tokio::fs::metadata(&file_path).await

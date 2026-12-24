@@ -97,16 +97,16 @@ declare_tools!{
 
 pub async fn run(ctx: &AgentContext, blocks: &[&ToolUse]) -> Result<Option<Message>> {
 
-    let search_tools_results = blocks.into_iter()
-        .filter(|b| &b.name == SEARCH_TOOLS_DEFINITION.name)
+    let search_tools_results = blocks.iter()
+        .filter(|b| b.name == SEARCH_TOOLS_DEFINITION.name)
         .map(|block| match serde_json::from_value(block.input.clone()) {
             Ok(input) => search_tools(ctx, block.id.clone(), input),
             Err(e) => ToolResult::text(block.id.clone(), format!("Error: failed to parse input: {}", e)),
         }).collect::<Vec<_>>();
 
     // oh, function without Result need join_all not try_join_all
-    let results = futures::future::join_all(blocks.into_iter()
-        .filter(|b| &b.name != SEARCH_TOOLS_DEFINITION.name)
+    let results = futures::future::join_all(blocks.iter()
+        .filter(|b| b.name != SEARCH_TOOLS_DEFINITION.name)
         .map(async |block| {
             let runcx = ToolRunContext{ workspace: &ctx.workspace, api_key: Some(&ctx.api_key), dry: ctx.dry };
             let result = dispatch(runcx, &block.name, &block.input).await;
@@ -116,10 +116,10 @@ pub async fn run(ctx: &AgentContext, blocks: &[&ToolUse]) -> Result<Option<Messa
     if ctx.dry {
         // result is not none mean handler return before dry run return, likely error, may be early return success
         // TODO not debug display
-        results.into_iter().filter_map(|r| r).for_each(|r| println!("tool return before dry: {}: {:?}", r.id, r.content));
+        results.into_iter().flatten().for_each(|r| println!("tool return before dry: {}: {:?}", r.id, r.content));
         return Ok(None);
     }
-    let mut results = results.into_iter().filter_map(|x| x).collect::<Vec<_>>();
+    let mut results = results.into_iter().flatten().collect::<Vec<_>>();
 
     // merge and recover order, not sure whether llm api require this, but this also improves readability
     results.extend(search_tools_results);
