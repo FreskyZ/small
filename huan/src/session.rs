@@ -70,6 +70,11 @@ pub struct ToolResult {
     // tool execution metadata, logs, etc.
     pub metadata: Vec<(String, serde_json::Value)>,
 }
+impl ToolResult {
+    pub fn text(id: String, text: String) -> Self {
+        Self { id, content: vec![ToolResultContentBlock::Text{ value: text }], metadata: Vec::new() }
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub enum ContentBlock {

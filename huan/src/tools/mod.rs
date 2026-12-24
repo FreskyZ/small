@@ -1,8 +1,6 @@
 use anyhow::Result;
 use crate::agent::AgentContext;
-use crate::session::{ContentBlock, Message, MessageId, Role};
-use crate::session::{ToolResult, ToolUse};
-
+use crate::session::{ContentBlock, Message, MessageId, Role, ToolResult, ToolResultContentBlock, ToolUse};
 use schema::{Tool, ToolRunContext, ToolRunResult, JsonSchema};
 pub use schema::ToolDefinition; // why can you use ToolDefinition variables when it is not reexported and schema is not pub?
 
@@ -30,16 +28,32 @@ const MAX_CONTENT_BYTES: usize = 100_000;
 // // so the good-old look-like-sync-code explicit match based dynamic dispatch is really easy to write and understand
 
 // no category for this meta tool, so put it here
-const SEARCH_TOOL_TOOL_DEFINITION: &ToolDefinition = &ToolDefinition {
+const SEARCH_TOOLS_DEFINITION: &ToolDefinition = &ToolDefinition {
     name: "search_tools",
     description: "Search the tool catalog for tools that can help with the user's request.",
     input_schema: JsonSchema::object(&[
         ("query", JsonSchema::string("search query")),
     ], &["query"]),
 };
-// fn search_tool(ctx: &AgentContext) -> Vec<ToolResultContentBlock> {
-//     Vec::new()
-// }
+#[derive(serde::Deserialize)]
+struct SearchToolsInput {
+    query: String,
+}
+fn search_tools(ctx: &AgentContext, tool_use_id: String, input: SearchToolsInput) -> ToolResult {
+    // try simply search each keywords by name or description str.contains
+    // it seems work for now, good, read keyword matches write tool,
+    // change to tooldefinition.keywords instead of match .description if this is really useful in future
+    let keywords = input.query.split_ascii_whitespace().collect::<Vec<_>>();
+    let candidates = ctx.request_config.tools.iter().filter(|t| !t.state.is_loaded()).collect::<Vec<_>>();
+    if candidates.is_empty() {
+        return ToolResult::text(tool_use_id, "All tools loaded, no tool to search.".to_string());
+    }
+    let matches = candidates.into_iter()
+        .filter(|t| keywords.iter().any(|k| t.definition.name.contains(k))
+            || keywords.iter().any(|k| t.definition.description.contains(k)))
+        .map(|t| ToolResultContentBlock::ToolReference { name: t.definition.name.to_string() }).collect();
+    ToolResult { id: tool_use_id, content: matches, metadata: Vec::new() }
+}
 
 macro_rules! declare_tools {
     ($($tool:ty,)+) => {
@@ -47,7 +61,7 @@ macro_rules! declare_tools {
             $(
                 <$tool>::DEFINITION,
             )+
-            SEARCH_TOOL_TOOL_DEFINITION,
+            SEARCH_TOOLS_DEFINITION,
         ];
         async fn dispatch(ctx: ToolRunContext<'_>, name: &str, input: &serde_json::Value) -> Option<ToolRunResult> {
             match name {
@@ -83,19 +97,33 @@ declare_tools!{
 
 pub async fn run(ctx: &AgentContext, blocks: &[&ToolUse]) -> Result<Option<Message>> {
 
+    let search_tools_results = blocks.into_iter()
+        .filter(|b| &b.name == SEARCH_TOOLS_DEFINITION.name)
+        .map(|block| match serde_json::from_value(block.input.clone()) {
+            Ok(input) => search_tools(ctx, block.id.clone(), input),
+            Err(e) => ToolResult::text(block.id.clone(), format!("Error: failed to parse input: {}", e)),
+        }).collect::<Vec<_>>();
+
     // oh, function without Result need join_all not try_join_all
-    let results = futures::future::join_all(blocks.into_iter().map(async |block| {
-        let runcx = ToolRunContext{ workspace: &ctx.workspace, api_key: Some(&ctx.api_key), dry: ctx.dry };
-        let result = dispatch(runcx, &block.name, &block.input).await;
-        result.map(|r| ToolResult{ id: block.id.clone(), content: r.content, metadata: r.metadata })
-    })).await;
-    
+    let results = futures::future::join_all(blocks.into_iter()
+        .filter(|b| &b.name != SEARCH_TOOLS_DEFINITION.name)
+        .map(async |block| {
+            let runcx = ToolRunContext{ workspace: &ctx.workspace, api_key: Some(&ctx.api_key), dry: ctx.dry };
+            let result = dispatch(runcx, &block.name, &block.input).await;
+            result.map(|r| ToolResult{ id: block.id.clone(), content: r.content, metadata: r.metadata })
+        })).await;
+
     if ctx.dry {
         // result is not none mean handler return before dry run return, likely error, may be early return success
         // TODO not debug display
         results.into_iter().filter_map(|r| r).for_each(|r| println!("tool return before dry: {}: {:?}", r.id, r.content));
         return Ok(None);
     }
+    let mut results = results.into_iter().filter_map(|x| x).collect::<Vec<_>>();
+
+    // merge and recover order, not sure whether llm api require this, but this also improves readability
+    results.extend(search_tools_results);
+    results.sort_unstable_by_key(|r| blocks.iter().position(|b| b.id == r.id));
 
     let current_message = ctx.messages.get(*ctx.thread.last().unwrap()).unwrap();
     let result_message_id = if current_message.role.is_user() {
@@ -112,7 +140,7 @@ pub async fn run(ctx: &AgentContext, blocks: &[&ToolUse]) -> Result<Option<Messa
         parent_id: Some(current_message.id),
         system_message_ids: Vec::new(),
         role: Role::User,
-        content: results.into_iter().filter_map(|x| x).map(ContentBlock::ToolResult).collect(),
+        content: results.into_iter().map(ContentBlock::ToolResult).collect(),
         request_config: None,
         response_metadata: None,
     }))
