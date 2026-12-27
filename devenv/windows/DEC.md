@@ -13,7 +13,7 @@ Get-VMSwitch
 # -NetAdapterName: comes from Get-NetAdapter
 #   choose status=up, exclude description with "...virtual..." or bluetooth
 #   it seems to be the wifi hardware name you are using
-New-VMSwitch -Name "External Switch" -NetAdapterName $netadaptername -AllowManagementOS $ture
+New-VMSwitch -Name "External Switch" -NetAdapterName $netadaptername -AllowManagementOS $true
 # connect new switch to existing vm if need
 Connect-VMNetworkAdapter -VMName $vmname -SwitchName "External Switch"
 ```

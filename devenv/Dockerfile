@@ -1,17 +1,55 @@
-# ?syntax=docker/dockerfile:1
 
-# build minimal omz, why does omz repository contains so many not used files?
-# - this stage build a /build directory without unnecessary files and with necessary files
-# - does not contain the zsh program, need package manager and install
-FROM alpine:3.25.0 AS ohmyzsh-build
+# // need 1 generic root shell
+# // need 1 generic non root node and python environment
+# // 1 generic non root code server
+# // building blocks for specific non root code server
+# // collect envrionment variables into ~/.nienv (non interactive env) and source it in .zshrc and use that in BASH_ENV
+
+# // TODO a shell install script, a mirror install script, a generic root shell, a base non root shell
+
+# base image with apt mirror and apt update
+# =========================================
+FROM debian:13.8-slim AS apt-base
+# base image https://hub.docker.com/_/debian
+# source code https://github.com/debuerreotype/docker-debian-artifacts/blob/dist-amd64/trixie/Dockerfile
+# if you can't notice difference for slim image, it shrinks many docs and mans, their bin and packages are same
+
+# by the way, you don't need pipefail if no pipe used
+RUN <<EORUN
+set -exuo pipefail
+# you need apt update to install ca-certificates package
+apt-get update
+apt-get install -y --no-install-recommends ca-certificates
+# you need update-ca-certificates to use https mirror
+update-ca-certificates
+# you need mirror to smoothly run apt update and apt install commands
+sed -i 's|http://deb.debian.org/debian|https://mirrors.tuna.tsinghua.edu.cn/debian|g' /etc/apt/sources.list.d/debian.sources
+apt-get update
+# all descendants need shell
+apt-get install -y --no-install-recommends zsh
+cat << 'EOCAT' > /root/add-user.sh
+set -exu
+groupadd --gid 1000 coal && useradd --uid 1000 --gid coal --create-home --shell /bin/zsh coal
+# why do you need this
+chown 1000:1000 /home/coal
+EOCAT
+chmod +x /root/add-user.sh
+EORUN
+
+# zsh setup
+# why does omz repository contains so many unused files?
+# ===============================================
+# COPY --from=shell-setup /setup /home/coal/.omz
+# RUN mv /home/coal/.omz/.zshrc /home/coal
+FROM debian:13.8-slim AS shell-setup
 
 # git clone git@github.com:ohmyzsh/ohmyzsh
 # tar cJf ohmyzsh.tar.xz -C ./ohmyzsh .
-ADD --chown=0 ohmyzsh.tar.xz /build
+ADD --chown=0 ohmyzsh.tar.xz /setup
 
 RUN <<EORUN
-set -ex
-cd /build
+set -exu
+cd /setup
 # clear
 rm -rf .git
 rm -rf .github
@@ -73,41 +111,22 @@ plugins=(z mydirenv)
 source $ZSH/oh-my-zsh.sh
 alias cls="clear"
 alias sl="ls -hlLF --group-directories-first"
+# share env between non interactive environment
+[ -f "/etc/non-interactive-env" ] && source /etc/non-interactive-env || true
 EOCAT
 EORUN
 
+# basic root shell for all kinds of work
 # ============================================
-# basic shell experience
 # docker build --target shell --tag my/shell .
-# occassionally update packages: docker build --no-cache --target shell --tag my/shell .
-# use ssh key to run git: docker run -it --rm --name git1 -v "$SSH_AUTH_SOCK:/ssh-agent" -e SSH_AUTH_SOCK=/ssh-agent my/shell
-#   use ssh-agent private-key-path to explicitly add the key without running git on host
-FROM debian:13.8-slim AS shell
-# base image https://hub.docker.com/_/debian
-# source code https://github.com/debuerreotype/docker-debian-artifacts/blob/dist-amd64/trixie/Dockerfile
-# if you can't notice difference for slim image, it shrinks many docs and mans, their bin and packages are same
+FROM apt-base AS shell
 
-COPY --from=ohmyzsh-build /build /root/.omz
-
-RUN <<EORUN
-set -ex
-# you need apt update to install ca-certificates package
-apt-get update
-apt-get install -y --no-install-recommends ca-certificates
-# you need update-ca-certificates to use https mirror
-update-ca-certificates
-# you need mirror to smoothly run apt update and apt install commands
-sed -i 's|http://deb.debian.org/debian|https://mirrors.tuna.tsinghua.edu.cn/debian|g' /etc/apt/sources.list.d/debian.sources
-apt-get update
-# install zsh
-apt-get install -y --no-install-recommends zsh
-chsh -s /bin/zsh
-# deploy .zshrc
-mv /root/.omz/.zshrc /root
-EORUN
+COPY --from=shell-setup /setup /root/.omz
+RUN mv /root/.omz/.zshrc /root
 
 WORKDIR /root
 ENTRYPOINT ["/bin/zsh"]
+
 # alternative operations
 # - in case you need ubuntu, why will you need ubuntu? oh, when using cuda
 #   sed -i 's|http://archive.ubuntu.com/ubuntu/|https://mirrors.tuna.tsinghua.edu.cn/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources
@@ -122,45 +141,45 @@ ENTRYPOINT ["/bin/zsh"]
 # - edit passwd file in case you don't have chsh
 #   sed -i 's#^\(root:[^:]*:[^:]*:[^:]*:[^:]*:[^:]*:\).*#\1/bin/zsh#' /etc/passwd
 
-# try dev container's feature/install script pattern
-# =====================================================
-# COPY --from=installers /node-install/ /usr/local/
-# RUN /usr/local/install.sh && rm /usr/local/install.sh
-FROM my/shell AS node-installer
+# =================================================
+# COPY --from=node-setup /setup/ /usr/local/
+# RUN /usr/local/setup.sh && rm /usr/local/setup.sh
+FROM debian:13.8-slim AS node-setup
 # according to node official image https://hub.docker.com/_/node
 # source code https://github.com/nodejs/docker-node/blob/main/26/trixie-slim/Dockerfile
 # the build process simply download and decompress and remove some unnecessary large files
 
+# https://nodejs.org/dist
 # https://nodejs.org/dist/v26.14.0/node-v26.14.0-linux-x64.tar.xz
-ADD node-v26.14.0-linux-x64.tar.xz /extract
+ADD node-v26.15.1-linux-x64.tar.xz /extract
 
 RUN <<EORUN
-set -ex
-mv /extract/node-v26.14.0-linux-x64 /install
-rm -rf /install/share
-rm /install/README.md /install/LICENSE /install/CHANGELOG.md
+set -exu
+mv /extract/node-v26.15.1-linux-x64 /setup
+rm -rf /setup/share
+rm /setup/README.md /setup/LICENSE /setup/CHANGELOG.md
 # remove not used different arch include files, reduce 10m image size, 70m disk size in container
-for dir in /install/include/node/openssl/archs/*/
+for dir in /setup/include/node/openssl/archs/*/
 do
-  if [ $dir != '/install/include/node/openssl/archs/linux-x86_64/' ]; then
+  if [ $dir != '/setup/include/node/openssl/archs/linux-x86_64/' ]; then
     rm -rf $dir
   fi
 done
-cat <<'EOCAT' > /install/install.sh
+cat <<'EOCAT' > /setup/setup.sh
 set -ex
 # libatomic is runtime dependency
-apt-get install -y libatomic1
+apt-get install -y --no-install-recommends libatomic1
 # update self to avoid duplicate npm self outdated warning message in every container
 npm install -g npm@latest
 EOCAT
-chmod +x /install/install.sh
+chmod +x /setup/setup.sh
 EORUN
 
-# ==============================================================
-# COPY --from=python-installer /uv-install/ /bin/
-# COPY --from=python-installer /python-install/ /python-install/
-# RUN /python-install/setup.sh && rm /python-install/setup.sh
-FROM my/shell AS python-installer
+# =======================================================
+# COPY --from=python-setup /uv-bin/ /bin/
+# COPY --from=python-setup /python-setup/ /python-setup/
+# RUN /python-setup/setup.sh && rm /python-setup/setup.sh
+FROM debian:13.8-slim AS python-setup
 
 # https://github.com/astral-sh/uv/releases
 ADD uv-x86_64-unknown-linux-gnu.tar.gz /uv-extract
@@ -169,27 +188,38 @@ ADD uv-x86_64-unknown-linux-gnu.tar.gz /uv-extract
 # COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /uvx /uv-extract/
 
 RUN <<EORUN
-set -ex
-mv /uv-extract/uv-x86_64-unknown-linux-gnu /uv-install
+set -exu
+mv /uv-extract/uv-x86_64-unknown-linux-gnu /uv-bin
 # use this to specify python install location
 # uv cache still at ~/.cache/uv, python bin (the symlink into python install dir) still at ~/.local/bin
 # but after deploy, with correct UV_PYTHON_INSTALL_DIR,
 # run uv python list successfully lists installed python
 # run uv run python successfully without adding the python binary symlink
-UV_PYTHON_INSTALL_DIR=/python-install /uv-install/uv python install 3.15.2
-# put this in /python-install dir in case there is already install.sh or setup.sh in /bin
-# call thi setup.sh because this is only setting up env var and shell, but not installing something
-cat <<'EOCAT' > /python-install/setup.sh
-set -ex
-echo 'export UV_PYTHON_INSTALL_DIR=/python-install' >> /root/.zshrc
+UV_PYTHON_INSTALL_DIR=/python-setup /uv-bin/uv python install 3.15.3
+# put this in /python-setup dir in case there is already install.sh or setup.sh in /bin
+cat <<'EOCAT' > /python-setup/setup.sh
+set -exu
+ln -s /python-setup/cpython-3.15.3-linux-x86_64-gnu/bin/python3.15 /bin/python
+echo 'export UV_PYTHON_INSTALL_DIR=/python-setup' >> /etc/non-interactive-env
 EOCAT
-chmod +x /python-install/setup.sh
+chmod +x /python-setup/setup.sh
 EORUN
 
-# ========================================================
-# COPY --from=rust-installer /rust-install/ /rust-install/
-# RUN /rust-install/setup.sh && rm /rust-install/setup.sh
-FROM my/shell AS rust-installer
+RUN <<EORUN
+set -exu
+cat <<'EOCAT' > /etc/uv.toml
+# setup mirror, https://mirrors.tuna.tsinghua.edu.cn/help/pypi/
+[[index]]
+url = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple"
+default = true
+EOCAT
+EORUN
+
+# ===================================================
+# COPY --from=rust-setup /rust-setup/ /rust-setup/
+# RUN /rust-setup/setup.sh && rm /rust-setup/setup.sh
+# cargo download cache: -v somewhere:/rust-setup/cargo/registry
+FROM debian:13.8-slim AS rust-setup
 # TODO build from source will be very cool
 # https://rustc-dev-guide.rust-lang.org/building/how-to-build-and-run.html
 
@@ -202,33 +232,33 @@ ADD rustup-init /
 
 RUN <<EORUN
 set -ex
-mkdir /rust-install
+mkdir /rust-setup
 chmod +x /rustup-init
 # # with this no toolchain is installed, while .bashrc edited and
 # # ~/.cargo is created with cargo, etc. binaries symlink to rustup executable file
-# RUSTUP_HOME=/rust-install/rustup /rustup-init -y --default-toolchain=none
+# RUSTUP_HOME=/rust-setup/rustup /rustup-init -y --default-toolchain=none
 # # with this no toolchain is installed, .bashrc and other files in ~ not edited,
-# # /rust-install/cargo created with cargo, etc. binaries symlink to rustup executable file,
-# # by the way, rustup executable file is in /rust-install/cargo/bin, not /rustup-install/rustup
+# # /rust-setup/cargo created with cargo, etc. binaries symlink to rustup executable file,
+# # by the way, rustup executable file is in /rust-setup/cargo/bin, not /rustup-setup/rustup
 # # by the way, without installing any toolchain this command takes literally no time
-# RUSTUP_HOME=/rust-install/rustup CARGO_HOME=/rust-install/cargo /rustup-init -y --default-toolchain=none --no-modify-path
-RUSTUP_HOME=/rust-install/rustup CARGO_HOME=/rust-install/cargo /rustup-init --profile minimal --no-modify-path -y
+# RUSTUP_HOME=/rust-setup/rustup CARGO_HOME=/rust-setup/cargo /rustup-init -y --default-toolchain=none --no-modify-path
+RUSTUP_HOME=/rust-setup/rustup CARGO_HOME=/rust-setup/cargo /rustup-init --profile minimal --no-modify-path -y
 # minimal profile don't include clippy, while default profile also include rustfmt and rust-docs that I don't use
-RUSTUP_HOME=/rust-install/rustup CARGO_HOME=/rust-install/cargo /rust-install/cargo/bin/rustup component add clippy
-cat <<'EOCAT' > /rust-install/setup.sh
+RUSTUP_HOME=/rust-setup/rustup CARGO_HOME=/rust-setup/cargo /rust-setup/cargo/bin/rustup component add clippy
+cat <<'EOCAT' > /rust-setup/setup.sh
 set -ex
 # install native linker
 apt-get install -y --no-install-recommends build-essential
-echo 'export RUSTUP_HOME=/rust-install/rustup' >> /root/.zshrc
-echo 'export CARGO_HOME=/rust-install/cargo' >> /root/.zshrc
-echo 'export PATH=/rust-install/cargo/bin:$PATH' >> /root/.zshrc
+echo 'export RUSTUP_HOME=/rust-setup/rustup' >> /etc/non-interactive-env
+echo 'export CARGO_HOME=/rust-setup/cargo' >> /etc/non-interactive-env
+echo 'export PATH=/rust-setup/cargo/bin:$PATH' >> /etc/non-interactive-env
 EOCAT
-chmod +x /rust-install/setup.sh
+chmod +x /rust-setup/setup.sh
 EORUN
 
 RUN <<EORUN
 set -ex
-cat <<'EOCAT' > /rust-install/config-example.toml
+cat <<'EOCAT' > /rust-setup/config-example.toml
 # setup mirror, add these to project level .cargo/config.toml
 # https://mirrors.tuna.tsinghua.edu.cn/help/crates.io-index.git/
 [source.crates-io]
@@ -240,13 +270,13 @@ EORUN
 
 # ========================================
 # ENV CODE_SERVER_CONFIG=/code/config.yml
-# COPY --from=code-installer /code/ /code/
-# COPY --from=code-installer /vscode-user-data/ /vscode-user-data/
+# COPY --from=code-setup /code/ /code/
+# COPY --from=code-setup /vscode-user-data/ /vscode-user-data/
 # RUN /code/setup.sh && rm /code/setup.sh
-FROM my/shell AS code-installer
+FROM debian:13.8-slim AS code-setup
 
 # https://github.com/coder/code-server/releases
-ADD code-server-4.150.0-linux-amd64.tar.gz /
+ADD code-server-4.151.0-linux-amd64.tar.gz /
 
 # why is there no config reference in official document?
 # config file schema is generally consistent with code-server --help
@@ -257,7 +287,7 @@ ADD code-server-4.150.0-linux-amd64.tar.gz /
 # this also means config entries are generally flat and suitable for later append in concrete images
 RUN <<EORUN
 set -ex
-mv /code-server-4.150.0-linux-amd64 /code
+mv /code-server-4.151.0-linux-amd64 /code
 cat <<'EOCAT' > /code/config.yml
 bind-addr: 0.0.0.0:2633
 auth: none
@@ -269,11 +299,10 @@ user-data-dir: /vscode-user-data
 EOCAT
 cat <<'EOCAT' > /code/setup.sh
 set -ex
-apt-get install -y git
-# now that the following RUN block and concrete image's run block all don't read .zshrc, seems no need to do this
-# oh you may open concrete image's shell to manage extensions, you really need this when there is vscode gui available?
-echo 'export CODE_SERVER_CONFIG=/code/config.yml' >> /root/.zshrc
-# echo 'export PATH=/code/bin:$PATH' >> /root/.zshrc
+apt-get install -y --no-install-recommends git
+# no need for this, code-server cli is not used
+# echo 'export CODE_SERVER_CONFIG=/code/config.yml' >> /etc/non-interactive-env
+# echo 'export PATH=/code/bin:$PATH' >> /etc/non-interactive-env
 EOCAT
 chmod +x /code/setup.sh
 EORUN
@@ -298,27 +327,40 @@ EORUN
 # run: generic script RUNning environment
 # ====================================================
 # docker build --target node-and-python --tag my/run .
-FROM my/shell AS node-and-python
-
-COPY --from=node-installer /install/ /usr/local/
-RUN /usr/local/install.sh && rm /usr/local/install.sh
-COPY --from=python-installer /uv-install/ /bin/
-COPY --from=python-installer /python-install/ /python-install/
-RUN /python-install/setup.sh && rm /python-install/setup.sh
-
+FROM apt-base AS node-and-python
+# node
+COPY --from=node-setup /setup/ /usr/local/
+RUN /usr/local/setup.sh && rm /usr/local/setup.sh
+# python
+COPY --from=python-setup /uv-bin/ /bin/
+COPY --from=python-setup /python-setup/ /python-setup/
+RUN /python-setup/setup.sh && rm /python-setup/setup.sh
+# non root user
+RUN /root/add-user.sh && rm /root/add-user.sh
+COPY --from=shell-setup /setup /home/coal/.omz
+RUN chown -R coal:coal /home/coal/.omz && mv /home/coal/.omz/.zshrc /home/coal
+USER coal
+WORKDIR /home/coal
+ENTRYPOINT ["/bin/zsh"]
 # node --version
 # npm --version
 # uv --version
-# uv run python --version
+# python --version
 
 # example plain rust image
 # ==========================================
 # docker build --target rust --tag my/rust .
-FROM my/shell AS rust
-
-COPY --from=rust-installer /rust-install/ /rust-install/
-RUN /rust-install/setup.sh && rm /rust-install/setup.sh
-
+FROM apt-base AS rust
+# rust
+COPY --from=rust-setup /rust-setup/ /rust-setup/
+RUN /rust-setup/setup.sh && rm /rust-setup/setup.sh
+# non root user
+RUN /root/add-user.sh && rm /root/add-user.sh
+COPY --from=shell-setup /setup /home/coal/.omz
+RUN chown -R coal:coal /home/coal/.omz && mv /home/coal/.omz/.zshrc /home/coal
+USER coal
+WORKDIR /home/coal
+ENTRYPOINT ["/bin/zsh"]
 # rustup --version
 # rustup toolchain list
 # cargo --version
@@ -326,32 +368,26 @@ RUN /rust-install/setup.sh && rm /rust-install/setup.sh
 # rustup component list --installed
 # cargo clippy --version
 
-# TODO are these rust feature or code-server feature or shell feature?
-# RUN <<EORUN
-# set -ex
-# cargo install tokei
-# cargo install ripgrep
-# EORUN
-
 # example generic code server
-# =========================================================
-# docker build --target generic-code-server --tag my/code .
-FROM my/shell AS generic-code-server
-
+# ==========================================
+# docker build --target code --tag my/code .
+# docker run -d --rm --name xxxx-code1 --network host -h XXXX-CODE -v somerepo:/work my/code /work --bind-addr=0.0.0.0:2634
+FROM apt-base AS code
+# code-server
 ENV CODE_SERVER_CONFIG=/code/config.yml
-COPY --from=code-installer /code/ /code/
-COPY --from=code-installer /vscode-user-data/ /vscode-user-data/
+COPY --from=code-setup /code/ /code/
+COPY --from=code-setup /vscode-user-data/ /vscode-user-data/
 RUN /code/setup.sh && rm /code/setup.sh
-
+# non root user
+RUN /root/add-user.sh && rm /root/add-user.sh && chown -R coal:coal /vscode-user-data
+COPY --from=shell-setup /setup /home/coal/.omz
+RUN chown -R coal:coal /home/coal/.omz && mv /home/coal/.omz/.zshrc /home/coal
+USER coal
 ENTRYPOINT ["/code/bin/code-server"]
 
-# extract zip, 7z and rar
-# ========================================
-# docker build --target zip --tag my/zip .
-# usage:
-# mkdir ~/zipwork
-# docker run -it --rm --name zip1 -v ~/zipwork:/work my/zip
-# run `7z x filename.7z` or `unrar x filename.rar`
-FROM my/shell AS zip
-RUN apt-get install -y --no-install-recommends unrar p7zip-full
-WORKDIR /work
+# additional topics that cannot decide where to put
+# cargo install tokei
+# cargo install ripgrep
+# apt-get install -y --no-install-recommends unrar p7zip-full
+# use ssh key to run git: docker run -it --rm --name git1 -v "$SSH_AUTH_SOCK:/ssh-agent" -e SSH_AUTH_SOCK=/ssh-agent my/shell
+#   use ssh-agent private-key-path to explicitly add the key without running git on host

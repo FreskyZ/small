@@ -34,6 +34,7 @@
     "chat.disableAIFeatures": true,
     "emmet.showExpandedAbbreviation": "never",
     "extensions.ignoreRecommendations": true,
+    "extensions.autoCheckUpdates": false,
     "update.mode": "manual",
     "js/ts.tsserver.log": "off",
     "js/ts.preferences.preferTypeOnlyAutoImports": true
