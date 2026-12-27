@@ -8,7 +8,8 @@
 # // TODO a shell install script, a mirror install script, a generic root shell, a base non root shell
 
 # base image with apt mirror and apt update
-# =========================================
+# ================================================
+# docker build --target apt-base --tag my/debian .
 FROM debian:13.8-slim AS apt-base
 # base image https://hub.docker.com/_/debian
 # source code https://github.com/debuerreotype/docker-debian-artifacts/blob/dist-amd64/trixie/Dockerfile
@@ -41,6 +42,8 @@ EORUN
 # ===============================================
 # COPY --from=shell-setup /setup /home/coal/.omz
 # RUN mv /home/coal/.omz/.zshrc /home/coal
+# ========================================================
+# docker build --target shell-setup --tag my/shell-setup .
 FROM debian:13.8-slim AS shell-setup
 
 # git clone git@github.com:ohmyzsh/ohmyzsh
@@ -144,6 +147,8 @@ ENTRYPOINT ["/bin/zsh"]
 # =================================================
 # COPY --from=node-setup /setup/ /usr/local/
 # RUN /usr/local/setup.sh && rm /usr/local/setup.sh
+# ======================================================
+# docker build --target node-setup --tag my/node-setup .
 FROM debian:13.8-slim AS node-setup
 # according to node official image https://hub.docker.com/_/node
 # source code https://github.com/nodejs/docker-node/blob/main/26/trixie-slim/Dockerfile
@@ -179,6 +184,8 @@ EORUN
 # COPY --from=python-setup /uv-bin/ /bin/
 # COPY --from=python-setup /python-setup/ /python-setup/
 # RUN /python-setup/setup.sh && rm /python-setup/setup.sh
+# ==========================================================
+# docker build --target python-setup --tag my/python-setup .
 FROM debian:13.8-slim AS python-setup
 
 # https://github.com/astral-sh/uv/releases
@@ -218,7 +225,10 @@ EORUN
 # ===================================================
 # COPY --from=rust-setup /rust-setup/ /rust-setup/
 # RUN /rust-setup/setup.sh && rm /rust-setup/setup.sh
+# =============================================================
 # cargo download cache: -v somewhere:/rust-setup/cargo/registry
+# ======================================================
+# docker build --target rust-setup --tag my/rust-setup .
 FROM debian:13.8-slim AS rust-setup
 # TODO build from source will be very cool
 # https://rustc-dev-guide.rust-lang.org/building/how-to-build-and-run.html
@@ -268,11 +278,13 @@ registry = "https://mirrors.tuna.tsinghua.edu.cn/git/crates.io-index.git"
 EOCAT
 EORUN
 
-# ========================================
+# =======================================
 # ENV CODE_SERVER_CONFIG=/code/config.yml
 # COPY --from=code-setup /code/ /code/
 # COPY --from=code-setup /vscode-user-data/ /vscode-user-data/
 # RUN /code/setup.sh && rm /code/setup.sh
+# ======================================================
+# docker build --target code-setup --tag my/code-setup .
 FROM debian:13.8-slim AS code-setup
 
 # https://github.com/coder/code-server/releases
