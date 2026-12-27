@@ -102,11 +102,11 @@ pub struct RunShellTool;
 impl Tool for RunShellTool {
 
     const DEFINITION: &ToolDefinition = &ToolDefinition {
-        name: "shell",
-        description: "Run shell command synchronously. A timeout kills the whole process group.",
+        name: "bash",
+        description: "Run bash command synchronously. A timeout kills the whole process group.",
         input_schema: JsonSchema::object(&[
             ("command", JsonSchema::string("The command to run.")),
-            ("timeout-secs", JsonSchema::ranged_number(
+            ("timeout", JsonSchema::ranged_number(
                 "Timeout in seconds after which the command and its process group are killed. Defaults to 120 seconds.",
                 std::range::RangeInclusive { start: 1, last: 86400 })),
             ("description", JsonSchema::string("Provide a description to use when the agent prompt user for approval or later to diagnostic unexpected errors.")),
@@ -124,9 +124,10 @@ impl Tool for RunShellTool {
             bail!("timeout must be greater than 0");
         }
 
-        let mut command = tokio::process::Command::new("zsh");
+        let mut command = tokio::process::Command::new("bash");
         command.args(["-c", &input.command]);
         command.env_clear(); // is env clear ok for start a shell? yes
+        command.env("BASH_ENV", "/etc/non-interactive-env");
         command.current_dir(ctx.workspace);
         // match Command::output() default behavior, do not let the command wait on our stdin
         command.stdin(Stdio::null());

@@ -1,7 +1,7 @@
 use std::io::Write as _;
 use std::fs;
 use std::path::PathBuf;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use clap::Parser as _;
 use crate::agent::ToolState;
@@ -21,7 +21,7 @@ struct CommandParser {
 }
 #[derive(clap::Subcommand)]
 enum Command {
-    #[command(about = "create new session file with basic scaffolding")]
+    #[command(about = "create new session")]
     New {
         #[arg(help = "new session file path", value_name = "PATH")]
         file_path: Option<String>,
@@ -58,7 +58,7 @@ static DOC_TEXT_FORMAT: &str = include_str!("../docs/text-format.md");
 async fn main() -> Result<()> {
     let command = CommandParser::parse();
     match command.command {
-        Command::New{ file_path } => handle_new_session_file(file_path)?,
+        Command::New{ file_path } => new(file_path)?,
         Command::Run{ file_path, command } => run(file_path, command).await?,
         Command::Man => println!("{}", DOC_TEXT_FORMAT),
         Command::Migrate => migrate()?,
@@ -71,10 +71,53 @@ fn migrate() -> Result<()> {
     Ok(())
 }
 
-fn handle_new_session_file(file_path: Option<String>) -> Result<()> {
+fn new(file_path: Option<String>) -> Result<()> {
     let file_path = file_path.unwrap_or_else(|| format!("{}.yml", Utc::now().format("%Y%m%d-%H%M%S")));
     println!("create {}", file_path);
-    fs::write(file_path, "name: session name\n\nuser 1:\n  content: |-\n    TODO\n")?;
+
+    // pretending deepseek harness should be very useful for deepseek models
+    let identity = "You are an AI agent powered by DeepSeek Harness.";
+    let mut content = vec![ContentBlock::Text{ name: None, value: identity.to_string() }];
+    if fs::exists("AGENTS.md")? {
+        let agents_md = fs::read_to_string("AGENTS.md")?.trim().to_string();
+        content.push(ContentBlock::Text{ name: None, value: agents_md });
+    }
+    let system_message = session::Message {
+        id: session::MessageId::new(1).unwrap(),
+        parent_id: None,
+        system_message_ids: Vec::new(),
+        role: session::Role::System,
+        content,
+        request_config: None,
+        response_metadata: None,
+    };
+
+    let tool_names = ["read", "write", "edit", "bash"];
+    let incorrect_style_tool_names = format!("\n    - {}", tool_names.join("\n    - "));
+    let correct_style_tool_names = format!(" [{}]", tool_names.join(", "));
+    let user_message = session::Message {
+        id: session::MessageId::new(2).unwrap(),
+        parent_id: None,
+        system_message_ids: vec![system_message.id],
+        role: session::Role::User,
+        content: vec![ContentBlock::Text{ name: None, value: String::new() }],
+        request_config: Some(session::RequestConfig {
+            model: None,
+            thinking: Some(session::Thinking::Switch(true)),
+            tool_names: Some(tool_names.iter().map(|v| v.to_string()).collect()),
+            lazy_tool_names: None,
+            title_suggestion: false,  
+        }),
+        response_metadata: None,
+    };
+    // fix tool names style, poor libyaml don't support explicitly specify scalar style,
+    // while incorrect style occupies too many very short lines and is very bad for reading
+    let user_message = user_message.to_string()?
+        .replace(&incorrect_style_tool_names, &correct_style_tool_names);
+
+    let header = "name: session name\nworkspace: I guess you need to set this\n";
+    let content = format!("{}\n{}\n{}", header, system_message.to_string()?, user_message);
+    fs::write(file_path, content)?;
     Ok(())
 }
 
@@ -96,7 +139,7 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
     // explicit absolute path (project directory known but session file may move)
     // or explicit relative path (session file is part of project directory while project directory may move)
     if let Some(explicit_workspace) = &session.workspace { workspace.push(explicit_workspace); }
-    let workspace = fs::canonicalize(workspace)?;
+    let workspace = fs::canonicalize(&workspace).with_context(|| format!("failed to resolve {}", workspace.display()))?;
     println!("workspace {}", workspace.display());
 
     let messages = session.messages;

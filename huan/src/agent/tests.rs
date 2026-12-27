@@ -243,11 +243,11 @@ fn test_get_request_config() {
         make!(message user 1, content: [make!(text "hi")], request: make!(request
             model: Some("deepseek-pro"),
             thinking: high,
-            tools: Some(vec!["read", "shell"]),
+            tools: Some(vec!["read", "bash"]),
             lazy-tools: Some(vec!["write", "edit"]),
             title-suggestion: true,
         )),
-    ] to be "deepseek-pro" high, title false and [read not_lazy, shell not_lazy, write lazy, edit lazy]);
+    ] to be "deepseek-pro" high, title false and [read not_lazy, bash not_lazy, write lazy, edit lazy]);
 
     // title suggestion is enabled only for single message threads without tools
     case!([
@@ -278,7 +278,7 @@ fn test_get_request_config() {
         make!(message user 1, content: [make!(text "hi")], request: make!(request
             model: Some("model-a"),
             thinking: false,
-            tools: Some(vec!["read", "shell"]),
+            tools: Some(vec!["read", "bash"]),
             lazy-tools: None,
             title-suggestion: false,
         )),
@@ -290,7 +290,7 @@ fn test_get_request_config() {
             lazy-tools: None,
             title-suggestion: false,
         )),
-    ] to be "model-b" false, title false and [read not_lazy, shell not_lazy]);
+    ] to be "model-b" false, title false and [read not_lazy, bash not_lazy]);
 
     // later request config without model keeps previous model
     case!([

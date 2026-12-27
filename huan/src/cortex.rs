@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::fmt;
-use anyhow::Context as _;
 use anyhow::{Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{Timelike as _, Utc};
@@ -860,8 +859,7 @@ impl ResponseIntegrator {
 pub async fn run(ctx: &AgentContext) -> Result<Option<Message>> {
 
     // no files changed or request sent at this time, so can directly ?out
-    fs::create_dir_all("/var/log/huan").context("failed to create log directory in /var/log?")?;
-    fs::write("/var/log/huan/request.json", &serde_json::to_string_pretty(&AgentContextSerializeHelper(ctx))?)?;
+    fs::write("request.json", &serde_json::to_string_pretty(&AgentContextSerializeHelper(ctx))?)?;
 
     let mut url = reqwest::Url::parse(&ctx.base_url)?;
     let path_name = std::path::PathBuf::from(url.path()).join("v1/messages");
@@ -948,8 +946,8 @@ pub async fn run(ctx: &AgentContext) -> Result<Option<Message>> {
         integrator.warnings.iter().for_each(|e| eprintln!("{}", e));
     }
     let response_log = raw_chunks.into_iter().chain(integrator.warnings).collect::<Vec<_>>().join("\n");
-    if let Err(error) = fs::write("/var/log/huan/response.log", &response_log) {
-        eprintln!("failed to write /var/log/huan/response.log: {}", error);
+    if let Err(error) = fs::write("response.log", &response_log) {
+        eprintln!("failed to write response.log: {}", error);
         eprintln!("{}", response_log);
     }
 

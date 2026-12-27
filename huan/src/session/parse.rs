@@ -794,9 +794,11 @@ impl<'a> Serialize for MessageSerializeHelper<'a> {
             + if self.0.response_metadata.is_some() { 1 } else { 0 };
         let mut map = serializer.serialize_map(Some(size))?;
         map.serialize_entry("content", &MessageContentSerializeHelper(&self.0.content))?;
-        if !self.0.system_message_ids.is_empty() {
+        if self.0.system_message_ids.len() == 1 {
+            map.serialize_entry("system", &self.0.system_message_ids[0].get())?;
+        } else if !self.0.system_message_ids.is_empty() {
             // this collect seems not efficient, and will result in block style values
-            // but currently nothing is generating such message so ok
+            // but currently nothing is going to this branch so ok
             map.serialize_entry("system", &self.0.system_message_ids.iter().map(|v| v.get()).collect::<Vec<_>>())?;
         }
         if let Some(request_config) = &self.0.request_config
