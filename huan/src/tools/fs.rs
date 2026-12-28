@@ -1,5 +1,5 @@
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use anyhow::{bail, Result, Context as _};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -304,6 +304,77 @@ impl Tool for EditFileTool {
     }
 }
 
+// the standard answer to visit files recursively, collect their metadata and read all these files is grouping
+// std::fs operations into one tokio::spawn_blocking invocation, because tokio::fs functions are also wrapping
+// std::fs operations inside spawn_blocking, one for each call, and sending too many spawn_blocking calls may
+// starve the worker thread pool, which looks like very bad. but to make things balanced, rust lifetime checker
+// will randomly throw huge lifetime errors on some short lifetime items as if they are being sent to somewhere
+// far away and at that time this function is end and the world will explode! while the spawn_blocking actually
+// immediately join to current task and never have that lifetime.
+// the correct answer is to use plain tokio::fs operations (don't really goes back to sync because that really
+// blocks other async operations), because there is no such issue in this specific program because ai will not
+// send 1000_000 tool use blocks in one assistant message and explodes if you don't execute all them with full
+// concurrency, and this gains back one of the major benefits of async await syntax, that the async code looks
+// very like sync code, without careful explicit task organization to require additional attention from source
+// code writers and readers.
+//
+// UPDATE lifetime explosion also happens when the outside task cancels or drops while the inside task continues
+// running, it don't have cascading cancel because it is not possible to cancel the external blocking operations
+// in inside task, you need actively send messages into the inner task and contact with os async operation. this
+// is one of the things you need to learn after the simple "rust async is not same as nodejs and c#" statement.
+
+enum MatchKind {
+    BaseName,
+    RelativePath,
+}
+struct MatchEntry {
+    path: PathBuf,
+    metadata: walkdir::Metadata,
+    mtime: DateTime<Utc>,
+}
+// read dir recursively with optional matcher, used in both glob and grep
+async fn read_dir_recursively(base_path: &Path, match_kind: MatchKind, matcher: Option<globset::GlobMatcher>) -> Vec<MatchEntry> {
+
+    let mut results = Vec::new();
+    // walkdir don't async, there is no widely adopted reliable async walkdir in the ecosystem,
+    // and you need to pay more attention to async internals and walkdir TOCTOU issues for that,
+    // will there really be such infrastructure before ai eliminate related requirements?
+    for entry in walkdir::WalkDir::new(base_path)
+        .max_depth(10).into_iter()                // arbitrary depth limit
+        .filter_entry(|entry| !entry.is_hidden()) // hidden files should be hidden files
+        .filter_map(|entry| entry.ok())           // when will this happen?
+        .filter(|entry| entry.file_type().is_file())
+    {
+        let path = entry.path();
+        // when will this fail on walkdir iterated path?
+        // ignore because single file error should not break search operation
+        // follow symlinks here instead of walkdir::follow_links, that does not guard against loops
+        let Ok(path) = tokio::fs::canonicalize(path).await else { continue };
+        // ignore resolved path outside of search root, get relative path by the way
+        let Ok(relative_path) = path.strip_prefix(base_path) else { continue };
+        // hardcode ignore target and node_modules
+        if relative_path.components().any(|c|
+            matches!(c.as_os_str().to_str(), Some("target" | "node_modules"))) { continue }
+
+        if match (&matcher, &match_kind) {
+            (None, _) => true,
+            (Some(matcher), MatchKind::BaseName) => path.file_name().is_some_and(|name| matcher.is_match(name)),
+            (Some(matcher), MatchKind::RelativePath) => matcher.is_match(relative_path),
+        } {
+            // when will this fail on walkdir iterated path?
+            // ignore because single file error should not break glob operation
+            let Ok(metadata) = entry.metadata() else { continue };
+            // this expression is long, so calculate in advance
+            let mtime = DateTime::<Utc>::from(metadata.modified().unwrap_or(std::time::UNIX_EPOCH));
+            // take some time to get metadata of all matched entries, take it and print something from it
+            results.push(MatchEntry { path, metadata, mtime });
+        }
+    }
+    // most recently modified first, then path for deterministic results
+    results.sort_unstable_by(|m1, m2| m2.mtime.cmp(&m1.mtime).then_with(|| m1.path.cmp(&m2.path)));
+    results
+}
+
 #[derive(Deserialize)]
 pub struct GlobFileInput {
     pub path: Option<String>,
@@ -314,14 +385,13 @@ impl Tool for GlobFileTool {
 
     const DEFINITION: &ToolDefinition = &ToolDefinition {
         name: "glob",
-        description: concat!(
-            "Find files, not directories, whose paths match a glob pattern. Returns up to 100 paths with recently modified first.",
-        ),
+        description: concat!("Find files, not directories, whose paths match a glob pattern. ",
+            "Skips hidden files/directories; returns up to 100 paths with recently modified first."),
         input_schema: JsonSchema::object(&[
             ("path", JsonSchema::string("Search root directory.")),
             ("pattern", JsonSchema::string(concat!("Glob pattern to match file paths against (e.g. \"**/*.ts\", \"src/**/*.test.js\"). ",
                 "A pattern with no \"/\" matches the basename at any depth (find -name); include a separator to anchor the depth (find -path). ",
-                "Use \"{}\" for alternatives, e.g. \"{*.js,*.ts,*.jsx,*.tsx}\"."))),
+                "Use \"{pattern1,pattern2}\" for alternatives, e.g. \"{*.js,*.ts,*.jsx,*.tsx}\"."))),
         ], &["pattern"]),
     };
     type Input = GlobFileInput;
@@ -345,64 +415,148 @@ impl Tool for GlobFileTool {
         if input.pattern.is_empty() {
             bail!("pattern cannot be empty");
         }
-        // determine -name or -path
-        let match_basename = !input.pattern.contains('/');
+        let match_kind = if input.pattern.contains('/') { MatchKind::RelativePath } else { MatchKind::BaseName };
         let matcher = globset::GlobBuilder::new(&input.pattern)
             .literal_separator(true) // avoid * and ? matching path separator, why is this default disabled?
-            .build()
-            .with_context(|| format!("invalid glob pattern {}", input.pattern))?
+            .build().with_context(|| format!("invalid glob pattern {}", input.pattern))?
             .compile_matcher();
-        // other variables need move, so clone this for later messages
-        let search_root_copy = search_root.clone();
+        let mut matches = read_dir_recursively(&search_root, match_kind, Some(matcher)).await;
 
-        let matches = tokio::task::spawn_blocking(move || {
-            let mut found = Vec::<(PathBuf, walkdir::Metadata, DateTime<Utc>)>::new();
-            for entry in walkdir::WalkDir::new(&search_root)
-                .max_depth(10).into_iter()                // arbitrary depth limit
-                .filter_entry(|entry| !entry.is_hidden()) // hidden files should be hidden files
-                .filter_map(|entry| entry.ok())           // when will this happen?
-                .filter(|entry| entry.file_type().is_file())
-            {
-                let path = entry.path();
-                // when will this fail on walkdir iterated path?
-                // ignore because single file error should not break glob operation
-                // follow symlinks here instead of walkdir::follow_links, that does not guard against loops
-                let Ok(path) = std::fs::canonicalize(path) else { continue };
-                // ignore resolved path outside of search root, get relative path by the way
-                let Ok(relative_path) = path.strip_prefix(&search_root) else { continue };
-                // hardcode ignore target and node_modules
-                if relative_path.components().any(|c| matches!(c.as_os_str().to_str(), Some("target" | "node_modules"))) { continue }
-
-                if (!match_basename && matcher.is_match(relative_path))
-                    || (match_basename && path.file_name().is_some_and(|name| matcher.is_match(name)))
-                {
-                    // when will this fail on walkdir iterated path?
-                    // ignore because single file error should not break glob operation
-                    let Ok(metadata) = entry.metadata() else { continue };
-                    // this expression is long, so calculate in advance
-                    let mtime = DateTime::<Utc>::from(metadata.modified().unwrap_or(std::time::UNIX_EPOCH));
-                    // take some time to get metadata of all matched entries, take it and print something from it
-                    found.push((path, metadata, mtime));
-                }
-            }
-            // most recently modified first, then path for deterministic results
-            found.sort_unstable_by(|m1, m2| m2.2.cmp(&m1.2).then_with(|| m1.0.cmp(&m2.0)));
-            found.truncate(100);
-            found
-        }).await.context("failed to join glob task")?;
-
+        matches.truncate(100);
         // glob file don't dry, but should display something
         if ctx.dry {
-            println!("glob pattern {} in {} get {} results", input.pattern, search_root_copy.display(), matches.len());
+            println!("glob pattern {} in {} get {} results", input.pattern, search_root.display(), matches.len());
         }
         let mut result = String::new();
         result.push_str("---\n");
-        writeln!(&mut result, "Glob pattern {} in {} get {} results.", input.pattern, search_root_copy.display(), matches.len())?;
+        writeln!(&mut result, "Glob pattern {} in {} get {} results.", input.pattern, search_root.display(), matches.len())?;
         result.push_str("---\n");
-        for (path, metadata, mtime) in matches {
-            writeln!(&mut result, "{}    {}    {:.3}kb", path.display(), mtime.format("%Y-%m-%d %H:%M:%S"), metadata.len() as f64 / 1024.0)?;
+        for r#match in matches {
+            writeln!(&mut result, "{}    {}    {:.3}kb", r#match.path.display(),
+                r#match.mtime.format("%Y-%m-%d %H:%M:%S"), r#match.metadata.len() as f64 / 1024.0)?;
         }
         result.truncate(result.trim_ascii_end().len());
         Ok(Some(ToolRunResult::text(result)))
     }
 }
+
+#[derive(Deserialize)]
+pub struct GrepFileInput {
+    pub pattern: String,
+    pub path: Option<String>,
+    pub include: Option<String>,
+}
+pub struct GrepFileTool;
+impl Tool for GrepFileTool {
+
+    const DEFINITION: &ToolDefinition = &ToolDefinition {
+        name: "grep",
+        description: concat!(
+            "Search file contents with a regular expression, matched one line at a time. ",
+            "Returns matching lines as \"path:line:content\". ",
+            "Skips hidden files/directories; returns up to 200 matches.",
+        ),
+        input_schema: JsonSchema::object(&[
+            ("pattern", JsonSchema::string("Regular expression to search for.")),
+            ("path", JsonSchema::string("File or directory to search. Defaults to the session workspace; a relative path resolves against it.")),
+            ("include", JsonSchema::string(concat!(
+                "One glob filter for which files to search (e.g. \"**/*.ts\", \"src/**/*.test.js\"). ",
+                "A pattern with no \"/\" matches the basename at any depth (find -name); include a separator to anchor the depth (find -path). ",
+                "Use \"{pattern1,pattern2}\" for alternatives, e.g. \"{package.json,src/**.ts,docs}\". "))),
+        ], &["pattern"]),
+    };
+    type Input = GrepFileInput;
+    async fn run(ctx: ToolRunContext<'_>, input: GrepFileInput) -> Result<Option<ToolRunResult>> {
+        // also see https://www.man7.org/linux/man-pages/man1/grep.1.html
+        // if you was reading glob and expecting some specifications for the pattern here, don't forget the "re" in "grep" is regular expression
+
+        if input.pattern.is_empty() {
+            bail!("pattern cannot be empty");
+        }
+        let regex = regex::Regex::new(&input.pattern)
+            .with_context(|| format!("invalid regex pattern {}", input.pattern))?;
+
+        let base_path = match input.path.as_deref() {
+            Some("") => bail!("path cannot be empty"),
+            None => ctx.workspace.to_path_buf(),
+            Some(path) => ctx.workspace.join(path),
+        };
+        let base_path = tokio::fs::canonicalize(&base_path).await
+            .with_context(|| format!("failed to resolve path {}", base_path.display()))?;
+        let path_metadata = tokio::fs::metadata(&base_path).await
+            .with_context(|| format!("failed to stat path {}", base_path.display()))?;
+
+        let mut is_single_file = false;
+        let files = if path_metadata.is_file() {
+            is_single_file = true;
+            vec![base_path.clone()]
+        } else if !path_metadata.is_dir() {
+            bail!("path {} is neither a regular file nor a directory", base_path.display());
+        } else if let Some(path_pattern) = &input.include {
+            let match_kind = if path_pattern.contains('/') { MatchKind::RelativePath } else { MatchKind::BaseName };
+            let matcher = globset::GlobBuilder::new(path_pattern)
+                .literal_separator(true) // avoid * and ? matching path separator
+                .build().with_context(|| format!("invalid glob pattern {}", path_pattern))?
+                .compile_matcher();
+            read_dir_recursively(&base_path, match_kind, Some(matcher)).await.into_iter().map(|e| e.path).collect::<Vec<_>>()
+        } else {
+            read_dir_recursively(&base_path, MatchKind::BaseName, None).await.into_iter().map(|e| e.path).collect::<Vec<_>>()
+        };
+
+        struct MatchEntry { path: PathBuf, location: String, content: String }
+        let mut matches = Vec::new();
+        let mut is_truncated = false;
+        for file_path in &files {
+            let original_content = match tokio::fs::read_to_string(file_path).await {
+                Ok(content) => content,
+                Err(e) if is_single_file => return Err(e)
+                    .with_context(|| format!("failed to read file {}", file_path.display())),
+                // skip unreadable or non-UTF-8 files during directory/glob search
+                Err(_) => continue,
+            };
+            for (row_index, row) in original_content.lines().enumerate() {
+                if row.len() > 200 {
+                    if let Some(r#match) = regex.find(row) {
+                        let start = row.floor_char_boundary(r#match.start().saturating_sub(100));
+                        let end = row.ceil_char_boundary(std::cmp::min(r#match.end() + 100, row.len()));
+                        let location = format!("{}:{}", row_index + 1, r#match.start());
+                        let match_content = format!("{begin}{main}{end}", main=&row[start..end],
+                            begin=if start == 0 { "" } else { "..." }, end=if end == row.len() { "" } else { "..." });
+                        matches.push(MatchEntry { path: file_path.clone(), location, content: match_content });
+                    }
+                } else if regex.is_match(row) {
+                    matches.push(MatchEntry { path: file_path.clone(), location: (row_index + 1).to_string(), content: row.to_string() });
+                }
+            }
+            if matches.len() > 200 { is_truncated = true; matches.truncate(200); break; }
+        }
+        let mut match_paths = matches.iter().map(|m| m.path.as_path()).collect::<Vec<_>>();
+        match_paths.sort_unstable();
+        match_paths.dedup();
+
+        // grep is read-only, but should display something in dry run
+        if ctx.dry {
+            println!("grep pattern {} in {} get {} matches in {} files",
+                input.pattern, base_path.display(), matches.len(), match_paths.len());
+        }
+
+        let mut result = String::new();
+        result.push_str("---\n");
+        writeln!(&mut result, "Grep pattern {} in {} get {} matches in {} files.",
+            input.pattern, base_path.display(), matches.len(), match_paths.len())?;
+        if is_truncated {
+            result.push_str("Truncate results to 200 matches.\n");
+        }
+        result.push_str("---\n");
+        for r#match in matches {
+            writeln!(&mut result, "{}:{}:{}", r#match.path.display(), r#match.location, r#match.content)?;
+        }
+        /* if some debug flag {
+            result.push_str("---\n");
+            for file_path in &files { writeln!(&mut result, "{}", file_path.display())?; }
+        } */
+        result.truncate(result.trim_ascii_end().len());
+        Ok(Some(ToolRunResult::text(result)))
+    }
+}
+
