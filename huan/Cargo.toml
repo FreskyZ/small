@@ -11,12 +11,14 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures = "0.3.34"
 futures-util = "0.3"
+globset = "0.4"
 infer = "0.22"
 reqwest = { version = "0.13", features = ["json", "stream", "multipart", "query"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
 tokio = { version = "1", features = ["full"] }
+walkdir = "3"
 
 # why do you need this?
 [target.'cfg(unix)'.dependencies]

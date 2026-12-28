@@ -1,5 +1,7 @@
 use std::fmt::Write as _;
+use std::path::PathBuf;
 use anyhow::{bail, Result, Context as _};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -37,9 +39,10 @@ impl Tool for ReadFileTool {
         // canonicalize ., .. and symlinks, checks file exist by the way
         let file_path = tokio::fs::canonicalize(&file_path).await
             .with_context(|| format!("failed to resolve path {}", file_path.display()))?;
-        if !file_path.starts_with(ctx.workspace) {
-            bail!("cannot read file out of workspace");
-        }
+        // should use other mechanism to block reading of sensitive files
+        // if !file_path.starts_with(ctx.workspace) {
+        //     bail!("cannot read file out of workspace");
+        // }
         let file_metadata = tokio::fs::metadata(&file_path).await
             .with_context(|| format!("failed to stat file {}", file_path.display()))?;
         if !file_metadata.is_file() {
@@ -298,5 +301,108 @@ impl Tool for EditFileTool {
         tokio::fs::write(&file_path, &new_content).await
             .with_context(|| format!("failed to write file {}", file_path.display()))?;
         Ok(Some(ToolRunResult::text(format!("Edit {} replace {} batches of content.", file_path.display(), input.edits.len()))))
+    }
+}
+
+#[derive(Deserialize)]
+pub struct GlobFileInput {
+    pub path: Option<String>,
+    pub pattern: String,
+}
+pub struct GlobFileTool;
+impl Tool for GlobFileTool {
+
+    const DEFINITION: &ToolDefinition = &ToolDefinition {
+        name: "glob",
+        description: concat!(
+            "Find files, not directories, whose paths match a glob pattern. Returns up to 100 paths with recently modified first.",
+        ),
+        input_schema: JsonSchema::object(&[
+            ("path", JsonSchema::string("Search root directory.")),
+            ("pattern", JsonSchema::string(concat!("Glob pattern to match file paths against (e.g. \"**/*.ts\", \"src/**/*.test.js\"). ",
+                "A pattern with no \"/\" matches the basename at any depth (find -name); include a separator to anchor the depth (find -path). ",
+                "Use \"{}\" for alternatives, e.g. \"{*.js,*.ts,*.jsx,*.tsx}\"."))),
+        ], &["pattern"]),
+    };
+    type Input = GlobFileInput;
+    async fn run(ctx: ToolRunContext<'_>, input: GlobFileInput) -> Result<Option<ToolRunResult>> {
+        // also see man glob: https://man7.org/linux/man-pages/man1/find.1.html
+        // also see gnu findutils: https://www.gnu.org/software/findutils/manual/find.html
+
+        let search_root = match input.path.as_deref() {
+            None => ctx.workspace.to_path_buf(),
+            Some("") => bail!("path cannot be empty"),
+            Some(path) => ctx.workspace.join(path),
+        };
+        let search_root = tokio::fs::canonicalize(&search_root).await
+            .with_context(|| format!("failed to resolve path {}", search_root.display()))?;
+        let root_metadata = tokio::fs::metadata(&search_root).await
+            .with_context(|| format!("failed to stat path {}", search_root.display()))?;
+        if !root_metadata.is_dir() {
+            bail!("search root {} is not a directory", search_root.display());
+        }
+
+        if input.pattern.is_empty() {
+            bail!("pattern cannot be empty");
+        }
+        // determine -name or -path
+        let match_basename = !input.pattern.contains('/');
+        let matcher = globset::GlobBuilder::new(&input.pattern)
+            .literal_separator(true) // avoid * and ? matching path separator, why is this default disabled?
+            .build()
+            .with_context(|| format!("invalid glob pattern {}", input.pattern))?
+            .compile_matcher();
+        // other variables need move, so clone this for later messages
+        let search_root_copy = search_root.clone();
+
+        let matches = tokio::task::spawn_blocking(move || {
+            let mut found = Vec::<(PathBuf, walkdir::Metadata, DateTime<Utc>)>::new();
+            for entry in walkdir::WalkDir::new(&search_root)
+                .max_depth(10).into_iter()                // arbitrary depth limit
+                .filter_entry(|entry| !entry.is_hidden()) // hidden files should be hidden files
+                .filter_map(|entry| entry.ok())           // when will this happen?
+                .filter(|entry| entry.file_type().is_file())
+            {
+                let path = entry.path();
+                // when will this fail on walkdir iterated path?
+                // ignore because single file error should not break glob operation
+                // follow symlinks here instead of walkdir::follow_links, that does not guard against loops
+                let Ok(path) = std::fs::canonicalize(path) else { continue };
+                // ignore resolved path outside of search root, get relative path by the way
+                let Ok(relative_path) = path.strip_prefix(&search_root) else { continue };
+                // hardcode ignore target and node_modules
+                if relative_path.components().any(|c| matches!(c.as_os_str().to_str(), Some("target" | "node_modules"))) { continue }
+
+                if (!match_basename && matcher.is_match(relative_path))
+                    || (match_basename && path.file_name().is_some_and(|name| matcher.is_match(name)))
+                {
+                    // when will this fail on walkdir iterated path?
+                    // ignore because single file error should not break glob operation
+                    let Ok(metadata) = entry.metadata() else { continue };
+                    // this expression is long, so calculate in advance
+                    let mtime = DateTime::<Utc>::from(metadata.modified().unwrap_or(std::time::UNIX_EPOCH));
+                    // take some time to get metadata of all matched entries, take it and print something from it
+                    found.push((path, metadata, mtime));
+                }
+            }
+            // most recently modified first, then path for deterministic results
+            found.sort_unstable_by(|m1, m2| m2.2.cmp(&m1.2).then_with(|| m1.0.cmp(&m2.0)));
+            found.truncate(100);
+            found
+        }).await.context("failed to join glob task")?;
+
+        // glob file don't dry, but should display something
+        if ctx.dry {
+            println!("glob pattern {} in {} get {} results", input.pattern, search_root_copy.display(), matches.len());
+        }
+        let mut result = String::new();
+        result.push_str("---\n");
+        writeln!(&mut result, "Glob pattern {} in {} get {} results.", input.pattern, search_root_copy.display(), matches.len())?;
+        result.push_str("---\n");
+        for (path, metadata, mtime) in matches {
+            writeln!(&mut result, "{}    {}    {:.3}kb", path.display(), mtime.format("%Y-%m-%d %H:%M:%S"), metadata.len() as f64 / 1024.0)?;
+        }
+        result.truncate(result.trim_ascii_end().len());
+        Ok(Some(ToolRunResult::text(result)))
     }
 }

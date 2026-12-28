@@ -1,7 +1,8 @@
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write as _};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{SystemTime, Duration};
 use crate::session::ToolResultContentBlock;
 use super::*;
 use super::fs::*;
@@ -48,6 +49,17 @@ impl TestWorkspace {
             fs::create_dir_all(parent).expect("failed to create test file parent");
         }
         fs::write(&path, content).expect("failed to write test file");
+    }
+    fn create(&self, relative: &str, content: &str, mtime: u64) {
+        let path = self.path.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("failed to create test file parent");
+        }
+
+        let mut file = fs::File::create(path).expect("failed to create test file");
+        file.write_all(content.as_bytes()).expect("failed to write test file");
+        file.set_times(fs::FileTimes::new()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(mtime))).expect("failed to set file times");
     }
     fn read(&self, relative: &str) -> String {
         fs::read_to_string(self.path.join(relative)).expect("failed to read test file")
@@ -119,11 +131,11 @@ async fn read_file() {
     // TODO this error message is not written in my code
     case!(workspace, expect read("dir", None, None) to error format!("{} is not a regular file", workspace.join("dir").display()));
     // read outside workspace
-    let workspace2 = TestWorkspace::new("read-file-outside");
-    workspace2.write("secret.txt", "secret");
-    let workspace2_path = workspace2.join("secret.txt");
-    let workspace2_path = workspace2_path.to_str().expect("failed to tostr a test path?");
-    case!(workspace, expect read(workspace2_path, None, None) to error "cannot read file out of workspace");
+    // let workspace2 = TestWorkspace::new("read-file-outside");
+    // workspace2.write("secret.txt", "secret");
+    // let workspace2_path = workspace2.join("secret.txt");
+    // let workspace2_path = workspace2_path.to_str().expect("failed to tostr a test path?");
+    // case!(workspace, expect read(workspace2_path, None, None) to error "cannot read file out of workspace");
 
     // limit and offset
     case!(workspace, expect read("normal.txt", Some(0), None) to error "limit 0 out of range");
@@ -376,4 +388,261 @@ async fn run_shell() {
         "---\nRun command timed out after 1s, killed process group, stdout 0 bytes of content\n---");
 
     // no workspace restriction in this shell tool
+}
+
+// demonstrate globset semantics
+#[test]
+fn demo_globset() {
+    
+    macro_rules! case {
+        ($path:literal matches $pattern:literal) =>
+            (assert!(globset::GlobBuilder::new($pattern)
+                .literal_separator(true).build().expect("failed to build").compile_matcher().is_match($path)));
+        ($path:literal not matches $pattern:literal) =>
+            (assert!(!globset::GlobBuilder::new($pattern)
+                .literal_separator(true).build().expect("failed to build").compile_matcher().is_match($path)));
+    }
+
+    // case sensitive
+    case!("src/main.rs" matches "src/main.rs");
+    case!("SRC/main.rs" not matches "src/main.rs");
+    // *
+    case!("main.rs" matches "*");
+    case!("src/main.rs" not matches "*");
+    case!("src/main.rs" not matches "*.rs");
+    case!("src/main.rs" matches "src/*.rs");
+    case!("src/.rs" matches "src/*.rs");       // `*` matched nothing
+    case!("src/a/b.rs" not matches "src/*.rs");// `*` can't span `a/b`
+    case!("a/b/c" matches "*/*/*");
+    case!("a/b/c" not matches "*/*");          // 3 components, 2 stars
+    // ?, I mean ? syntax, not I'm confusion
+    case!("" not matches "?");
+    case!("a" matches "?");
+    case!("ab" not matches "?");
+    case!("src/a.rs" matches "src/?.rs");
+    case!("src/ab.rs" not matches "src/?.rs");
+    case!("src/.rs" not matches "src/?.rs");   // `?` requires one char
+    case!("/a" not matches "?a");              // `?` can never be `/`
+    case!("a/" not matches "a?");
+    // literal separator
+    case!("a/b" matches "a/b");
+    case!("a/b" not matches "a?b");
+    case!("a/b" not matches "a*b");
+    case!("./foo" not matches "foo");          // `./` is kept as-is
+    case!("foo" not matches "./foo");
+    case!("foo/./bar" matches "foo/*/bar");    // `.` is just a component
+    case!("foo/../bar" matches "foo/*/bar");   // `..` too
+    case!("foo/./bar" matches "**/bar");
+    case!("foo/bar/" not matches "foo/bar");   // trailing `/` matters
+    case!("a/b" not matches "a[/]b");          // match group don't match separator
+    case!("a/b" not matches "a[!x]b");         // negative match group don't match separator
+    case!("/" not matches "[!a]");
+    case!("/" not matches "[.-0]");            // range '.'..'0' contains '/', so '/'
+    case!("." matches "[.-0]");                // ... is stripped, but '.' and '0' stay
+    case!("0" matches "[.-0]");
+    // prefix ** is actually basename match
+    case!("foo" matches "**/foo");
+    case!("bar/foo" matches "**/foo");
+    case!("bar/baz/foo" matches "**/foo");
+    case!("/foo" matches "**/foo");            // `(?:/?|.*/)` allows the leading `/`
+    case!("foo/bar" not matches "**/foo");
+    case!("foobar" not matches "**/foo");      // whole components only
+    case!("bar/foobar" not matches "**/foo");
+    // postfix ** is actually * with subdirectory
+    case!("foo/a" matches "foo/**");
+    case!("foo/a/b" matches "foo/**");
+    case!("foo/" matches "foo/**");
+    case!("foo" not matches "foo/**");
+    case!("foobar/a" not matches "foo/**");
+    case!("a/foo/b" not matches "foo/**");
+    // then /**/ is actually subdirectory + basename match
+    case!("foo/bar" matches "foo/**/bar");     // zero directories
+    case!("foo/a/bar" matches "foo/**/bar");
+    case!("foo/a/b/bar" matches "foo/**/bar");
+    case!("foo/bar/baz" not matches "foo/**/bar");
+    case!("foofoo/bar" not matches "foo/**/bar"); // boundary must be `/`
+    // match class
+    case!("a1b" matches "a[0-9]b");
+    case!("a12b" not matches "a[0-9]b");
+    case!("a_b" matches "a[!0-9]b");
+    case!("a*b" matches "a[*]b");              // escaped *
+    case!("axb" not matches "a[*]b");
+    case!("foo bar" matches "foo[[:space:]]bar");
+    case!("foo\tbar" matches "foo[[:space:]]bar");
+    case!("fooXbar" not matches "foo[[:space:]]bar");
+    // alternatives
+    case!("a" matches "{a,b}");
+    case!("c" not matches "{a,b}");
+    case!("main.rs" matches "{*.rs,*.toml}");
+    case!("main.toml" matches "{*.rs,*.toml}");
+    case!("main.py" not matches "{*.rs,*.toml}");
+    case!("src/main.rs" not matches "{*.rs,*.toml}");
+    case!("src/main.rs" matches "{src/*.rs,*.toml}");
+    case!("bd" matches "{a,b{c,d}}");
+    case!("c" not matches "{a,b{c,d}}");
+    case!("foo" not matches "foo{,bar}");      // empty alternative not supported
+    case!("foobar" matches "foo{,bar}");
+    case!("x/src/y/z" matches "{**/src/**,foo}");
+    case!("foo" matches "{**/src/**,foo}");
+}
+
+#[tokio::test]
+async fn glob_files() {
+
+    async fn run_case(workspace: &TestWorkspace, path: Option<&str>, pattern: &str, expect_front: String, expect_files: Vec<&str>) {
+        let result = GlobFileTool::run(
+            workspace.ctx(),
+            GlobFileInput{ path: path.map(|p| p.to_string()), pattern: pattern.to_string() }
+        ).await.expect("unexpected error").expect("not dry");
+        assert_eq!(result.content.len(), 1);
+        let ToolResultContentBlock::Text{ value: actual } = &result.content[0] else { panic!("unexpected non text result") };
+        let actual_lines = actual.lines().collect::<Vec<_>>();
+        assert_eq!(actual_lines[0], "---");
+        assert_eq!(actual_lines[1], expect_front);
+        assert_eq!(actual_lines[2], "---");
+        let expect_files: Vec<String> = expect_files.into_iter().map(|n| workspace.join(n).display().to_string()).collect();
+        assert_eq!(actual_lines.len() - 3, expect_files.len(), "{:?}", actual_lines);
+        for (actual_line, expect_line) in actual_lines.into_iter().skip(3).zip(expect_files) {
+            let actual_name = actual_line.split("    ").next().unwrap();
+            assert_eq!(actual_name, expect_line)
+        }
+    }
+    macro_rules! case {
+        ($workspace:expr, expect glob($pattern:expr) to be [$($expect:expr,)*] and $front:expr) =>
+            (run_case(&$workspace, None, $pattern, $front, vec![$($expect,)*]).await);
+        ($workspace:expr, expect glob($path:expr, $pattern:expr) to be [$($expect:expr,)*] and $front:expr) => 
+            (run_case(&$workspace, Some($path), $pattern, $front, vec![$($expect,)*]).await);
+        ($workspace:expr, expect glob($pattern:expr) to error $expect:expr) => {{
+            let result = GlobFileTool::run(
+                $workspace.ctx(),
+                GlobFileInput{ path: None, pattern: $pattern.to_string() },
+            ).await.expect_err("unexpected not error").to_string();
+            assert_eq!(result, $expect);
+        }};
+        ($workspace:expr, expect glob($path:expr, $pattern:expr) to error $expect:expr) => {{
+            let result = GlobFileTool::run(
+                $workspace.ctx(),
+                GlobFileInput{ path: Some($path.to_string()), pattern: $pattern.to_string() },
+            ).await.expect_err("unexpected not error").to_string();
+            assert_eq!(result, $expect);
+        }};
+    }
+
+    let workspace = TestWorkspace::new("glob-files");
+    // good, all these files are created at first seconds of 1970
+    workspace.create("a.ts", "1", 10);
+    workspace.create("b.js", "", 20);
+    workspace.create("sub/c.ts", "", 30);
+    workspace.create("sub/deep/d.ts", "", 40);
+    workspace.create("sub/deep/e.test.js", "", 50);
+    workspace.create("sub/f.test.js", "", 60);
+    workspace.create(".hidden/g.ts", "", 70);
+    workspace.create("ignored/h.ts", "", 80);
+    workspace.create(".secret.ts", "", 81);
+    workspace.create("target/build.ts", "", 82);
+    workspace.create("node_modules/pkg/index.ts", "", 83);
+    workspace.create("sub/target/build.ts", "", 84);
+    workspace.create("sub/node_modules/pkg/index.ts", "", 85);
+    // .gitignore content does not matter: the glob tool does not read it
+    workspace.create(".gitignore", "", 90);
+    fs::create_dir(workspace.join("dir.ts")).expect("failed to create test directory");
+
+    // "*" has no separator, so it matches every basename at any depth.
+    // Hidden entries, target and node_modules directories are always skipped.
+    case!(workspace, expect glob("*") to be [
+        "ignored/h.ts", "sub/f.test.js", "sub/deep/e.test.js", "sub/deep/d.ts", "sub/c.ts", "b.js", "a.ts",
+    ] and format!("Glob pattern * in {} get 7 results.", workspace.path.display()));
+
+    // "*.ts" also matches basename at any depth, but dir.ts is a directory and hidden/target/node_modules entries are skipped
+    case!(workspace, expect glob("*.ts") to be [
+        "ignored/h.ts", "sub/deep/d.ts", "sub/c.ts", "a.ts",
+    ] and format!("Glob pattern *.ts in {} get 4 results.", workspace.path.display()));
+
+    // output includes modification time and file size
+    {
+        let result = GlobFileTool::run(
+            workspace.ctx(),
+            GlobFileInput{ path: None, pattern: "a.ts".to_string() },
+        ).await.expect("unexpected error").expect("not dry");
+        assert_eq!(result.content.len(), 1);
+        let ToolResultContentBlock::Text{ value } = &result.content[0] else { panic!("unexpected non text result") };
+        assert_eq!(*value, format!(
+            "---\nGlob pattern a.ts in {} get 1 results.\n---\n{}    1970-01-01 00:00:10    0.001kb",
+            workspace.path.display(), workspace.join("a.ts").display()));
+    }
+
+    // recursive glob matches zero or more directories
+    case!(workspace, expect glob("**/*.test.js") to be [
+        "sub/f.test.js", "sub/deep/e.test.js",
+    ] and format!("Glob pattern **/*.test.js in {} get 2 results.", workspace.path.display()));
+
+    // containing a separator anchors the pattern to the search root
+    case!(workspace, expect glob("sub/*.test.js") to be [
+        "sub/f.test.js",
+    ] and format!("Glob pattern sub/*.test.js in {} get 1 results.", workspace.path.display()));
+    case!(workspace, expect glob("sub/**/*.ts") to be [
+        "sub/deep/d.ts", "sub/c.ts",
+    ] and format!("Glob pattern sub/**/*.ts in {} get 2 results.", workspace.path.display()));
+    case!(workspace, expect glob("sub/*.ts") to be [
+        "sub/c.ts",
+    ] and format!("Glob pattern sub/*.ts in {} get 1 results.", workspace.path.display()));
+
+    // explicit search path resolves relative to workspace, and pattern is still relative to search path
+    case!(workspace, expect glob("sub", "*.ts") to be [
+        "sub/deep/d.ts", "sub/c.ts",
+    ] and format!("Glob pattern *.ts in {}/sub get 2 results.", workspace.path.display()));
+    case!(workspace, expect glob("sub", "**/*.ts") to be [
+        "sub/deep/d.ts", "sub/c.ts",
+    ] and format!("Glob pattern **/*.ts in {}/sub get 2 results.", workspace.path.display()));
+
+    // no match returns empty text
+    case!(workspace, expect glob("no-match-*.xyz") to be [
+    ] and format!("Glob pattern no-match-*.xyz in {} get 0 results.", workspace.path.display()));
+    case!(workspace, expect glob("sub", "no-match-*.xyz") to be [
+    ] and format!("Glob pattern no-match-*.xyz in {}/sub get 0 results.", workspace.path.display()));
+
+    // invalid inputs
+    case!(workspace, expect glob("", "*") to error "path cannot be empty");
+    case!(workspace, expect glob("") to error "pattern cannot be empty");
+    case!(workspace, expect glob("[") to error "invalid glob pattern [");
+    case!(workspace, expect glob("missing", "*") to error
+        format!("failed to resolve path {}", workspace.join("missing").display()));
+    case!(workspace, expect glob("a.ts", "*") to error
+        format!("search root {} is not a directory", workspace.join("a.ts").display()));
+
+    // walk is limited to max depth 10 (root is depth 0)
+    let workspace = TestWorkspace::new("glob-depth");
+    let reachable = format!("{}reachable.ts", "d/".repeat(9));
+    let too_deep = format!("{}too-deep.ts", "d/".repeat(10));
+    workspace.create(&reachable, "", 1);
+    workspace.create(&too_deep, "", 2);
+    case!(workspace, expect glob("**/*.ts") to be [
+        reachable.as_str(),
+    ] and format!("Glob pattern **/*.ts in {} get 1 results.", workspace.path.display()));
+
+    // same modification time is ordered by path
+    let workspace = TestWorkspace::new("glob-order");
+    workspace.create("z.txt", "", 100);
+    workspace.create("a.txt", "", 100);
+    workspace.create("m.txt", "", 200);
+    case!(workspace, expect glob("*.txt") to be [
+        "m.txt", "a.txt", "z.txt",
+    ] and format!("Glob pattern *.txt in {} get 3 results.", workspace.path.display()));
+
+    // limit to 100 paths, most recently modified first
+    let workspace = TestWorkspace::new("glob-limit");
+    for index in 0..105 {
+        workspace.create(&format!("file-{:03}.txt", index), "", 1000 + index);
+    }
+    let result = GlobFileTool::run(
+        workspace.ctx(),
+        GlobFileInput{ path: None, pattern: "*.txt".to_string() },
+    ).await.expect("unexpected error").expect("not dry");
+    let ToolResultContentBlock::Text{ value } = &result.content[0] else { panic!("unexpected non text result") };
+    let lines = value.lines().skip(3).collect::<Vec<_>>();
+    assert_eq!(lines.len(), 100);
+    let first = workspace.join("file-104.txt").display().to_string();
+    let last = workspace.join("file-005.txt").display().to_string();
+    assert_eq!(lines.first().unwrap().split("    ").next().unwrap(), first.as_str());
+    assert_eq!(lines.last().unwrap().split("    ").next().unwrap(), last.as_str());
 }

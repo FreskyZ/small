@@ -426,6 +426,29 @@ fn test_read_advanced() {
         ]),
     ]));
 
+    // tool use input with yaml syntax
+    read_case!([
+        "name: tools",
+        "user 1:",
+        "  content: inspect",
+        "assistant 2>1:",
+        "  content:",
+        "  - kind: tool-use",
+        "    id: call-1",
+        "    name: read-file",
+        "    input: {path: src/main.rs, limit: 10, nested: {ok: true}}",
+        "  - kind: tool-use",
+        "    id: call-2",
+        "    name: write-file",
+        "    input: {}",
+    ] to be make!(session "tools": [
+        make!(message user 1, content: [make!(text "inspect")]),
+        make!(message assistant 2>1, content: [
+            make!(use "call-1": "read-file"(json!({ "path": "src/main.rs", "limit": 10, "nested": { "ok": true } }))),
+            make!(use "call-2": "write-file"(json!({}))),
+        ]),
+    ]));
+
     // system message ids
     read_case!([
         "name: system ids",
@@ -1125,18 +1148,6 @@ fn test_read_error_content_level() {
         "  - kind: tool-use",
         "    id: call-1",
         "    name: read-file",
-        "    input:",
-        "      path: src/main.rs",
-    ] to error "assistant 2>1.content[0].input: invalid type: map, expected str at ...");
-    read_case!([
-        "name: tool use content properties",
-        "user 1:",
-        "  content: hi",
-        "assistant 2>1:",
-        "  content:",
-        "  - kind: tool-use",
-        "    id: call-1",
-        "    name: read-file",
         "    input: '{}'",
         "    value: extra",
     ] to error "assistant 2>1.content[0]: unknown field `value`, expected one of `id`, `name`, `input` at ...");
@@ -1166,7 +1177,7 @@ fn test_read_error_content_level() {
         "    id: call-1",
         "    name: read-file",
         "    input: 'not json'",
-    ] to error "assistant 2>1.content[0]: invalid json value \"not json\", error: expected ident at line 1 column 2 at ...");
+    ] to error "assistant 2>1.content[0].input: invalid json value \"not json\", error: expected ident at line 1 column 2 at ...");
 
     read_case!([
         "name: tool addition properties",

@@ -92,7 +92,7 @@ fn new(file_path: Option<String>) -> Result<()> {
         response_metadata: None,
     };
 
-    let tool_names = ["read", "write", "edit", "bash"];
+    let tool_names = ["read", "write", "edit", "glob", "bash"];
     let incorrect_style_tool_names = format!("\n    - {}", tool_names.join("\n    - "));
     let correct_style_tool_names = format!(" [{}]", tool_names.join(", "));
     let user_message = session::Message {

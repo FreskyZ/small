@@ -120,6 +120,40 @@ fn deserialize_inline_json<'de, T: Deserialize<'de>, E: DeserializeError>(text: 
     serde_json::from_str(text).map_err(|e| DeserializeError::custom(format!("invalid json value \"{}\", error: {}", text, e)))
 }
 
+// deserialize serialized json value while also accept hand written yaml mapping (normally as json syntax, or yaml flow style)
+struct InlineJsonDeserializeVisitor;
+impl<'de> DeserializeVisitor<'de> for InlineJsonDeserializeVisitor {
+    type Value = serde_json::Value;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("json object")
+    }
+    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> where E: DeserializeError {
+        deserialize_inline_json(v)
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> where E: DeserializeError {
+        deserialize_inline_json(v)
+    }
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> where E: DeserializeError {
+        deserialize_inline_json(&v)
+    }
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error> where A: MapAccess<'de> {
+        let mut properties = Vec::new();
+        while let Some(key) = map.next_key::<&str>()? {
+            let value = map.next_value::<serde_json::Value>()?;
+            properties.push((key.to_string(), value));
+        }
+        Ok(serde_json::Value::Object(properties.into_iter().collect()))
+    }
+}
+
+struct InlineJsonDeserializeSeed;
+impl<'de> DeserializeSeed<'de> for InlineJsonDeserializeSeed {
+    type Value = serde_json::Value;
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error> where D: Deserializer<'de> {
+        deserializer.deserialize_any(InlineJsonDeserializeVisitor)
+    }
+}
+
 // the operation of side load whitespaces now spread over text, think, tool result and tool result content text
 fn deserialize_long_text<E: DeserializeError>(value: Cow<str>, whitespace: Option<Vec<(usize, String)>>) -> Result<String, E> {
     // check value before whitespace don't have trailing whitespaces
@@ -353,7 +387,7 @@ impl<'de> DeserializeVisitor<'de> for MessageContentBlockDeserializeVisitor {
                 "id" if matches!(kind, Some("tool-use" | "tool-result")) => tool_use_id = Some(map.next_value()?),
                 // tool use input is inline json
                 "input" if kind == Some("tool-use") =>
-                    tool_use_input = Some(deserialize_inline_json(map.next_value_seed(CowStrDeserializeSeed)?.as_ref())?),
+                    tool_use_input = Some(map.next_value_seed(InlineJsonDeserializeSeed)?),
                 // no need to precisely read tool execution metadata
                 "metadata" if kind == Some("tool-result") => { map.next_value::<IgnoredAny>()?; },
                 other => return Err(DeserializeError::unknown_field(other, match kind {
