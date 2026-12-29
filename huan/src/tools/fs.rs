@@ -184,6 +184,133 @@ impl Tool for WriteFileTool {
     }
 }
 
+// // oh good you implement a diff algorithm by hand
+// myers diff returning (kind, line) operations with kind ' ', '-', or '+'
+fn diff_lines<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<(char, &'a str)> {
+    let n = old.len();
+    let m = new.len();
+    let max = n + m;
+    let offset = max as isize + 1;
+    let mut v = vec![0isize; 2 * max + 3];
+    let mut trace: Vec<Vec<isize>> = Vec::new();
+
+    'search: for d in 0..=max as isize {
+        trace.push(v.clone());
+        let mut k = -d;
+        while k <= d {
+            let mut x = if k == -d || (k != d && v[(k - 1 + offset) as usize] < v[(k + 1 + offset) as usize]) {
+                v[(k + 1 + offset) as usize]
+            } else {
+                v[(k - 1 + offset) as usize] + 1
+            };
+            let mut y = x - k;
+            while x < n as isize && y < m as isize && old[x as usize] == new[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[(k + offset) as usize] = x;
+            if x >= n as isize && y >= m as isize {
+                break 'search;
+            }
+            k += 2;
+        }
+    }
+
+    let mut ops = Vec::new();
+    let mut x = n as isize;
+    let mut y = m as isize;
+    for (d, v) in trace.iter().enumerate().rev() {
+        let d = d as isize;
+        let k = x - y;
+        let prev_k = if k == -d || (k != d && v[(k - 1 + offset) as usize] < v[(k + 1 + offset) as usize]) {
+            k + 1
+        } else {
+            k - 1
+        };
+        let prev_x = v[(prev_k + offset) as usize];
+        let prev_y = prev_x - prev_k;
+        while x > prev_x && y > prev_y {
+            x -= 1;
+            y -= 1;
+            ops.push((' ', old[x as usize]));
+        }
+        if d > 0 {
+            if x == prev_x {
+                y -= 1;
+                ops.push(('+', new[y as usize]));
+            } else {
+                x -= 1;
+                ops.push(('-', old[x as usize]));
+            }
+        }
+        x = prev_x;
+        y = prev_y;
+    }
+    ops.reverse();
+    ops
+}
+// format a line based unified diff, currently only for display
+fn format_git_diff(path: &str, original: &str, new: &str) -> String {
+    let old_lines = original.split_inclusive('\n').collect::<Vec<_>>();
+    let new_lines = new.split_inclusive('\n').collect::<Vec<_>>();
+    let ops = diff_lines(&old_lines, &new_lines);
+    if ops.iter().all(|(kind, _)| *kind == ' ') {
+        return String::new();
+    }
+
+    let mut old_prefix = Vec::with_capacity(ops.len() + 1);
+    let mut new_prefix = Vec::with_capacity(ops.len() + 1);
+    let (mut old_seen, mut new_seen) = (0usize, 0usize);
+    for (kind, _) in &ops {
+        old_prefix.push(old_seen);
+        new_prefix.push(new_seen);
+        if *kind != '+' { old_seen += 1; }
+        if *kind != '-' { new_seen += 1; }
+    }
+    old_prefix.push(old_seen);
+    new_prefix.push(new_seen);
+
+    let context = 3usize;
+    let changed_indices = ops.iter().enumerate()
+        .filter(|(_, (kind, _))| *kind != ' ')
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let mut clusters: Vec<(usize, usize)> = Vec::new();
+    for change_index in changed_indices {
+        if let Some(last_cluster) = clusters.last_mut() {
+            if change_index - last_cluster.1 <= 2 * context {
+                last_cluster.1 = change_index;
+                continue;
+            }
+        }
+        clusters.push((change_index, change_index));
+    }
+
+    let mut output = String::new();
+    writeln!(&mut output, "diff --git a/{path} b/{path}").unwrap();
+    writeln!(&mut output, "--- a/{path}").unwrap();
+    writeln!(&mut output, "+++ b/{path}").unwrap();
+    for (first_change, last_change) in clusters {
+        let start = first_change.saturating_sub(context);
+        let end = std::cmp::min(last_change + context + 1, ops.len());
+        let old_count = old_prefix[end] - old_prefix[start];
+        let new_count = new_prefix[end] - new_prefix[start];
+        let old_start = if old_count == 0 { old_prefix[start] } else { old_prefix[start] + 1 };
+        let new_start = if new_count == 0 { new_prefix[start] } else { new_prefix[start] + 1 };
+        writeln!(&mut output, "@@ -{} +{} @@",
+            if old_count == 1 { old_start.to_string() } else { format!("{},{}", old_start, old_count) },
+            if new_count == 1 { new_start.to_string() } else { format!("{},{}", new_start, new_count) }).unwrap();
+        for (kind, line) in &ops[start..end] {
+            output.push(*kind);
+            output.push_str(line);
+            if !line.ends_with('\n') {
+                output.push_str("\n\\ No newline at end of file\n");
+            }
+        }
+    }
+    output
+}
+
 // edit file replace content in an existing file
 #[derive(Deserialize)]
 pub struct Replacement {
@@ -276,16 +403,6 @@ impl Tool for EditFileTool {
             bail!("edits overlap in original content of file {}, merge overlapping edits into one", file_path.display());
         }
 
-        // validation complete, end dry run here
-        if ctx.dry {
-            println!("will edit file {}", file_path.display());
-            for edit in &input.edits {
-                println!("----- OLD -----\n{old}\n---------------\nOLD ^^^ vvv NEW\n---------------\n{new}\n----- NEW -----",
-                    old=edit.old, new=edit.new);
-            }
-            return Ok(None);
-        }
-
         // concat segments in one batch: reserve once, append slices and replacements, no per-iteration allocation
         let new_total_length = input.edits.iter().map(|edit| edit.new.len()).sum::<usize>();
         let old_total_length = input.edits.iter().map(|edit| edit.old.len()).sum::<usize>();
@@ -298,8 +415,19 @@ impl Tool for EditFileTool {
         }
         new_content.push_str(&original_content[last_end_position..]);
 
+        let display_path = file_path.strip_prefix(ctx.workspace).unwrap_or(&file_path);
+        let diff = format_git_diff(&display_path.display().to_string(), &original_content, &new_content);
+
+        // validation complete, end dry run here
+        if ctx.dry {
+            println!("will edit file {}", file_path.display());
+            print!("{}", diff);
+            return Ok(None);
+        }
+
         tokio::fs::write(&file_path, &new_content).await
             .with_context(|| format!("failed to write file {}", file_path.display()))?;
+        print!("{}", diff);
         Ok(Some(ToolRunResult::text(format!("Edit {} replace {} batches of content.", file_path.display(), input.edits.len()))))
     }
 }
@@ -559,4 +687,3 @@ impl Tool for GrepFileTool {
         Ok(Some(ToolRunResult::text(result)))
     }
 }
-
