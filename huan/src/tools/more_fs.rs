@@ -2,7 +2,6 @@ use std::fmt::Write as _;
 use std::fs;
 use std::time::Duration;
 use anyhow::{bail, Result, Context as _};
-use chrono::DateTime;
 use serde::Deserialize;
 
 use super::schema::{ToolDefinition, JsonSchema, JsonSchemaBase};
@@ -49,10 +48,12 @@ fn write_deepseek_files_entry(builder: &mut String, entry: &DeepseekFileEntry) -
     writeln!(builder, "id: {}", entry.id)?;
     writeln!(builder, "filename: {}", entry.filename)?;
     writeln!(builder, "bytes: {}", entry.bytes)?;
-    writeln!(builder, "created-at: {} ({:?})", entry.created_at, DateTime::from_timestamp(entry.created_at as i64, 0))?;
+    writeln!(builder, "created-at: {} ({})", entry.created_at,
+        jiff::Timestamp::from_second(i64::try_from(entry.created_at).unwrap_or(0)).unwrap_or_default())?;
     writeln!(builder, "purpose: {}", entry.purpose)?;
     if let Some(expires_at) = entry.expires_at {
-        writeln!(builder, "expires-at: {} ({:?})", expires_at, DateTime::from_timestamp(expires_at as i64, 0))?;
+        writeln!(builder, "expires-at: {} ({})", expires_at,
+            jiff::Timestamp::from_second(i64::try_from(expires_at).unwrap_or(0)).unwrap_or_default())?;
     }
     Ok(())
 }

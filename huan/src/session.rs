@@ -1,6 +1,5 @@
 use std::{fmt, num::NonZero};
 use std::path::PathBuf;
-use chrono::{DateTime, Utc};
 
 // in memory session structure
 
@@ -148,12 +147,12 @@ pub struct RequestConfig {
 
 #[derive(Debug, PartialEq)]
 pub struct ResponseMetadata {
-    pub start_time: DateTime<Utc>,
+    pub start_time: jiff::Timestamp,
     pub status_code: usize,
     // include some not constant header values in case they are useful
     pub headers: Vec<(String, String)>,
     // response stream complete time
-    pub complete_time: DateTime<Utc>,
+    pub complete_time: jiff::Timestamp,
     pub model: String,
     // returned message object have a guid id
     pub provider_message_id: String,

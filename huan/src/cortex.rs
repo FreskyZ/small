@@ -3,7 +3,6 @@ use std::fs;
 use std::fmt;
 use anyhow::{Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use chrono::{Timelike as _, Utc};
 use futures_util::StreamExt;
 use serde::{Serialize, Serializer, Deserialize, Deserializer};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess};
@@ -882,8 +881,7 @@ pub async fn run(ctx: &AgentContext) -> Result<Option<Message>> {
     let request = request
         .bearer_auth(&ctx.api_key)
         .json(&AgentContextSerializeHelper(ctx)).build()?;
-    // unwrap: provided nanosecond is valid
-    let start_time = Utc::now().with_nanosecond(0).unwrap();
+    let start_time = jiff::Timestamp::now().round(jiff::Unit::Second).unwrap_or_default();
     let response = client.execute(request).await?;
 
     let status = response.status();
@@ -940,8 +938,7 @@ pub async fn run(ctx: &AgentContext) -> Result<Option<Message>> {
     }
     integrator.end();
 
-    // unwrap: provided nanosecond is valid
-    let complete_time = Utc::now().with_nanosecond(0).unwrap();
+    let complete_time = jiff::Timestamp::now().round(jiff::Unit::Second).unwrap_or_default();
     if !integrator.warnings.is_empty() {
         integrator.warnings.iter().for_each(|e| eprintln!("{}", e));
     }

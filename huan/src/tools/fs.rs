@@ -1,7 +1,6 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use anyhow::{bail, Result, Context as _};
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -458,7 +457,7 @@ enum MatchKind {
 struct MatchEntry {
     path: PathBuf,
     metadata: walkdir::Metadata,
-    mtime: DateTime<Utc>,
+    mtime: jiff::Timestamp,
 }
 // read dir recursively with optional matcher, used in both glob and grep
 async fn read_dir_recursively(base_path: &Path, match_kind: MatchKind, matcher: Option<globset::GlobMatcher>) -> Vec<MatchEntry> {
@@ -492,8 +491,9 @@ async fn read_dir_recursively(base_path: &Path, match_kind: MatchKind, matcher: 
             // when will this fail on walkdir iterated path?
             // ignore because single file error should not break glob operation
             let Ok(metadata) = entry.metadata() else { continue };
-            // this expression is long, so calculate in advance
-            let mtime = DateTime::<Utc>::from(metadata.modified().unwrap_or(std::time::UNIX_EPOCH));
+            // when will mtime become not available? how to deliberately make a system time out of jiff's range?
+            // and their answers make the double default to unix epoch here
+            let mtime = jiff::Timestamp::try_from(metadata.modified().unwrap_or(std::time::UNIX_EPOCH)).unwrap_or_default();
             // take some time to get metadata of all matched entries, take it and print something from it
             results.push(MatchEntry { path, metadata, mtime });
         }
@@ -561,7 +561,7 @@ impl Tool for GlobFileTool {
         result.push_str("---\n");
         for r#match in matches {
             writeln!(&mut result, "{}    {}    {:.3}kb", r#match.path.display(),
-                r#match.mtime.format("%Y-%m-%d %H:%M:%S"), r#match.metadata.len() as f64 / 1024.0)?;
+                r#match.mtime.strftime("%Y-%m-%d %H:%M:%S"), r#match.metadata.len() as f64 / 1024.0)?;
         }
         result.truncate(result.trim_ascii_end().len());
         Ok(Some(ToolRunResult::text(result)))

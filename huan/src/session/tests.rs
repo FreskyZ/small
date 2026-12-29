@@ -1731,13 +1731,26 @@ fn test_write() {
         ],
     );
 
+    let mut assistant_message = make!(message assistant 5>42, content: [
+        make!(thinking "We need..." sig "signature"),
+        make!(text "I've..."),
+        make!(use "id-1": "tool-name"(json!({ "path": "file-name" }))),
+        make!(use "id-2": "tool-name"(json!({ "path": "another-file-name" }))),
+    ]);
+    assistant_message.response_metadata = Some(ResponseMetadata {
+        start_time: jiff::Timestamp::new(1798542447, 0).unwrap(),
+        status_code: 200,
+        headers: Vec::new(),
+        complete_time: jiff::Timestamp::new(1798542475, 0).unwrap(),
+        model: "deepseek-v4.1-pro".to_string(),
+        provider_message_id: "message-id".to_string(),
+        stop_reason: "end_turn".to_string(),
+        usage: "{\"tokens\":1000000000}".to_string(),
+        additional: Vec::new(),
+    });
+
     write_case!(
-        make!(message assistant 5>42, content: [
-            make!(thinking "We need..." sig "signature"),
-            make!(text "I've..."),
-            make!(use "id-1": "tool-name"(json!({ "path": "file-name" }))),
-            make!(use "id-2": "tool-name"(json!({ "path": "another-file-name" }))),
-        ]), [
+        assistant_message, [
             "assistant 5>42:",
             "  content:",
             "  - kind: think",
@@ -1753,6 +1766,14 @@ fn test_write() {
             "    id: id-2",
             "    name: tool-name",
             "    input: '{\"path\":\"another-file-name\"}'",
+            "  metadata:",
+            "    start-time: 2026-12-29T11:07:27Z",
+            "    status-code: 200",
+            "    complete-time: 2026-12-29T11:07:55Z",
+            "    model: deepseek-v4.1-pro",
+            "    provider-message-id: message-id",
+            "    stop-reason: end_turn",
+            "    usage: '{\"tokens\":1000000000}'",
             "",
         ],
     );

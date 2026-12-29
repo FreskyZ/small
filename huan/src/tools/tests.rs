@@ -3,7 +3,6 @@ use std::io::{ErrorKind, Write as _};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, Duration};
-use chrono::{Utc, DateTime};
 use rand::RngExt;
 
 use crate::session::ToolResultContentBlock;
@@ -636,20 +635,20 @@ async fn glob_files() {
             1..=4 => {
                 let filename = format!("file-{}.txt", index);
                 workspace.create(&filename, "", 1000 + index);
-                let mtime = DateTime::<Utc>::from(SystemTime::UNIX_EPOCH + Duration::from_secs(1000 + index));
-                expect_lines.push(format!("{}    {}    0.000kb", workspace.join(&filename).display(), mtime.format("%Y-%m-%d %H:%M:%S")));
+                let mtime = jiff::Timestamp::from_second(1000 + index as i64).unwrap();
+                expect_lines.push(format!("{}    {}    0.000kb", workspace.join(&filename).display(), mtime.strftime("%Y-%m-%d %H:%M:%S")));
             },
             5..=6 => {
                 let filename = format!("dir-{}/file-{}.txt", rand::random_range(1..10), index);
                 workspace.create(&filename, "", 1000 + index);
-                let mtime = DateTime::<Utc>::from(SystemTime::UNIX_EPOCH + Duration::from_secs(1000 + index));
-                expect_lines.push(format!("{}    {}    0.000kb", workspace.join(&filename).display(), mtime.format("%Y-%m-%d %H:%M:%S")));
+                let mtime = jiff::Timestamp::from_second(1000 + index as i64).unwrap();
+                expect_lines.push(format!("{}    {}    0.000kb", workspace.join(&filename).display(), mtime.strftime("%Y-%m-%d %H:%M:%S")));
             },
             7 => {
                 let filename = format!("dir-{}/dir-{}/file-{}.txt", rand::random_range(1..10), rand::random_range(1..10), index);
                 workspace.create(&filename, "", 1000 + index);
-                let mtime = DateTime::<Utc>::from(SystemTime::UNIX_EPOCH + Duration::from_secs(1000 + index));
-                expect_lines.push(format!("{}    {}    0.000kb", workspace.join(&filename).display(), mtime.format("%Y-%m-%d %H:%M:%S")));
+                let mtime = jiff::Timestamp::from_second(1000 + index as i64).unwrap();
+                expect_lines.push(format!("{}    {}    0.000kb", workspace.join(&filename).display(), mtime.strftime("%Y-%m-%d %H:%M:%S")));
             },
             _ => unreachable!(),
         }

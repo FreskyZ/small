@@ -2,7 +2,6 @@ use std::io::Write as _;
 use std::fs;
 use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
 use clap::Parser as _;
 use crate::agent::ToolState;
 use crate::session::{ContentBlock, Session};
@@ -72,7 +71,8 @@ fn migrate() -> Result<()> {
 }
 
 fn new(file_path: Option<String>) -> Result<()> {
-    let file_path = file_path.unwrap_or_else(|| format!("{}.yml", Utc::now().format("%Y%m%d-%H%M%S")));
+    let file_path = file_path.unwrap_or_else(||
+        format!("{}.yml", jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S")));
     println!("create {}", file_path);
 
     // pretending deepseek harness should be very useful for deepseek models
