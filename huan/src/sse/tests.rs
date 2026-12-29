@@ -75,7 +75,7 @@ fn test_event_stream() {
     assert_matches!(parser.pull(), Ok(Some(m)) if m.data == "你好\nせかい");
     // push one byte by one byte
     let mut parser = EventStreamParser::new();
-    for b in encoded.into_iter().take(encoded.len() - 1) {
+    for b in encoded.iter().take(encoded.len() - 1) {
         parser.push(Bytes::copy_from_slice(&[*b]));
         assert_matches!(parser.pull(), Ok(None));
     }
@@ -87,7 +87,7 @@ fn test_event_stream() {
     parser.push("event: delta1\ndata: value1\n\n".into());
     assert_matches!(parser.pull(), Ok(Some(m)) if m.name.as_deref() == Some("delta1") && m.data == "value1");
     parser.push("data: value1.5\n\n".into());
-    assert_matches!(parser.pull(), Ok(Some(m)) if m.name.as_deref() == None && m.data == "value1.5");
+    assert_matches!(parser.pull(), Ok(Some(m)) if m.name.is_none() && m.data == "value1.5");
     parser.push("event: event2\ndata: value2\n\n".into());
     assert_matches!(parser.pull(), Ok(Some(m)) if m.name.as_deref() == Some("event2") && m.data == "value2");
 

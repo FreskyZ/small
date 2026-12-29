@@ -18,7 +18,6 @@ exclude these files and directories
 
 - some scripts use nodejs and python, exclude their directories like `node_modules` and `.venv`
 - `.env` and similar environment variable files
-- `.agents` directory contains some of the raw conversation histories, don't read them directly
 
 ## Commands
 

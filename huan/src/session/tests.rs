@@ -111,7 +111,7 @@ pub fn make_session(name: &str, workspace: Option<&str>, messages: Vec<Message>)
         assert!(sparse_messages[index].is_none(), "duplicate message id in expected session: {}", index);
         sparse_messages[index] = Some(message);
     }
-    Session{ name: name.to_string(), workspace: workspace.map(|v| PathBuf::from(v)), messages: Messages(sparse_messages) }
+    Session{ name: name.to_string(), workspace: workspace.map(PathBuf::from), messages: Messages(sparse_messages) }
 }
 
 macro_rules! make {
