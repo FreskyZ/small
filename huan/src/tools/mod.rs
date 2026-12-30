@@ -106,26 +106,45 @@ pub async fn run(ctx: &AgentContext, blocks: &[&ToolUse]) -> Result<Option<Messa
             Err(e) => ToolResult::text(block.id.clone(), format!("Error: failed to parse input: {}", e)),
         }).collect::<Vec<_>>();
 
+    let mut sequence_results = Vec::new();
+    for block in blocks.iter().filter(|b|
+        // these are very long, if you change name to const associate they can matches!
+        b.name == fs::WriteFileTool::DEFINITION.name
+        || b.name == fs::EditFileTool::DEFINITION.name
+        || b.name == shell::RunShellTool::DEFINITION.name)
+    {
+        let runcx = ToolRunContext{ workspace: &ctx.workspace, api_key: Some(&ctx.api_key), dry: ctx.dry };
+        let result = dispatch(runcx, &block.name, &block.input).await;
+        sequence_results.push(result.map(|r| ToolResult{ id: block.id.clone(), content: r.content, metadata: r.metadata }));
+    }
+
     // oh, function without Result need join_all not try_join_all
-    let results = futures::future::join_all(blocks.iter()
-        .filter(|b| b.name != SEARCH_TOOLS_DEFINITION.name)
+    let parallel_results = futures::future::join_all(blocks.iter()
+        .filter(|b| b.name != SEARCH_TOOLS_DEFINITION.name
+            && b.name != fs::WriteFileTool::DEFINITION.name
+            && b.name != fs::EditFileTool::DEFINITION.name
+            && b.name != shell::RunShellTool::DEFINITION.name)
         .map(async |block| {
             let runcx = ToolRunContext{ workspace: &ctx.workspace, api_key: Some(&ctx.api_key), dry: ctx.dry };
             let result = dispatch(runcx, &block.name, &block.input).await;
             result.map(|r| ToolResult{ id: block.id.clone(), content: r.content, metadata: r.metadata })
         })).await;
 
+    let mut results = search_tools_results.into_iter()
+        // flatten: Option is an Iterator, flat iterated item (inner value) into result iterator
+        // I think this reduces readability when you stare at this and wonder where is the nested iterator
+        .chain(sequence_results.into_iter().flatten())
+        .chain(parallel_results.into_iter().flatten()).collect::<Vec<_>>();
+    // recover order, not sure whether llm api require this, but this also improves readability
+    results.sort_unstable_by_key(|r| blocks.iter().position(|b| b.id == r.id));
+
     if ctx.dry {
-        // result is not none mean handler return before dry run return, likely error, may be early return success
-        // TODO not debug display
-        results.into_iter().flatten().for_each(|r| println!("tool return before dry: {}: {:?}", r.id, r.content));
+        // result is not none mean handler return before dry run return, maybe error
+        for result in results {
+            println!("tool return before dry: {}: {:?}", result.id, result.content);
+        }
         return Ok(None);
     }
-    let mut results = results.into_iter().flatten().collect::<Vec<_>>();
-
-    // merge and recover order, not sure whether llm api require this, but this also improves readability
-    results.extend(search_tools_results);
-    results.sort_unstable_by_key(|r| blocks.iter().position(|b| b.id == r.id));
 
     let current_message = ctx.messages.get(*ctx.thread.last().unwrap()).unwrap();
     let result_message_id = if current_message.role.is_user() {
