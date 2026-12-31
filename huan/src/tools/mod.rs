@@ -106,6 +106,26 @@ pub async fn run(ctx: &AgentContext, blocks: &[&ToolUse]) -> Result<Option<Messa
             Err(e) => ToolResult::text(block.id.clone(), format!("Error: failed to parse input: {}", e)),
         }).collect::<Vec<_>>();
 
+    macro_rules! invoke_dispatch {
+        ($block:expr) => {{
+            let runcx = ToolRunContext{
+                logger: ctx.logger.clone(),
+                workspace: &ctx.workspace,
+                api_key: Some(&ctx.api_key),
+                dry: ctx.dry,
+            };
+            ctx.logger.log(LogEvent::ToolRunStart{ id: &$block.id, name: &$block.name, input: &$block.input });
+            let result = dispatch(runcx, &$block.name, &$block.input).await;
+            if let Some(result) = result {
+                Some(ToolResult{ id: $block.id.clone(), content: r.content, metadata: r.metadata })
+            } else {
+                // TODO return dry display in Tool::run
+                None
+            }
+            ctx.logger.log(LogEvent::ToolRunStart{ id: &$block.id, name: &$block.name, input: &$block.input });
+            result.map(|r| ToolResult{ id: $block.id.clone(), content: r.content, metadata: r.metadata })
+        }};
+    }
     let mut sequence_results = Vec::new();
     for block in blocks.iter().filter(|b|
         // these are very long, if you change name to const associate they can matches!
@@ -113,11 +133,8 @@ pub async fn run(ctx: &AgentContext, blocks: &[&ToolUse]) -> Result<Option<Messa
         || b.name == fs::EditFileTool::DEFINITION.name
         || b.name == shell::RunShellTool::DEFINITION.name)
     {
-        let runcx = ToolRunContext{ workspace: &ctx.workspace, api_key: Some(&ctx.api_key), dry: ctx.dry };
-        let result = dispatch(runcx, &block.name, &block.input).await;
-        sequence_results.push(result.map(|r| ToolResult{ id: block.id.clone(), content: r.content, metadata: r.metadata }));
+        sequence_results.push(invoke_dispatch!(block));
     }
-
     // oh, function without Result need join_all not try_join_all
     let parallel_results = futures::future::join_all(blocks.iter()
         .filter(|b| b.name != SEARCH_TOOLS_DEFINITION.name
@@ -125,9 +142,7 @@ pub async fn run(ctx: &AgentContext, blocks: &[&ToolUse]) -> Result<Option<Messa
             && b.name != fs::EditFileTool::DEFINITION.name
             && b.name != shell::RunShellTool::DEFINITION.name)
         .map(async |block| {
-            let runcx = ToolRunContext{ workspace: &ctx.workspace, api_key: Some(&ctx.api_key), dry: ctx.dry };
-            let result = dispatch(runcx, &block.name, &block.input).await;
-            result.map(|r| ToolResult{ id: block.id.clone(), content: r.content, metadata: r.metadata })
+            invoke_dispatch!(block)
         })).await;
 
     let mut results = search_tools_results.into_iter()
@@ -154,7 +169,7 @@ pub async fn run(ctx: &AgentContext, blocks: &[&ToolUse]) -> Result<Option<Messa
         current_message.id
     } else {
         // if you can always maintain session.messages max index == max message id, use this is enough for new id
-        MessageId::new(ctx.messages.len()).unwrap()
+        MessageId::new(ctx.messages.sparse_length()).unwrap()
     };
     Ok(Some(Message {
         id: result_message_id,

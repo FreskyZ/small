@@ -3,6 +3,7 @@ use anyhow::Result;
 use serde::{Serialize, Serializer};
 use serde::ser::SerializeMap as _;
 
+use crate::logger::Logger;
 use crate::session::ToolResultContentBlock;
 
 // tool schema include json schema and trait that include name, json schema, types and handle functions
@@ -141,6 +142,7 @@ impl JsonSchema {
 }
 
 pub struct ToolRunContext<'a> {
+    pub logger: Logger,
     pub workspace: &'a Path,
     // currently all these web services use api key
     pub api_key: Option<&'a str>,

@@ -1,16 +1,19 @@
 use std::io::Write as _;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::Parser as _;
-use crate::agent::ToolState;
-use crate::session::{ContentBlock, Session};
 
+mod logger;
 mod session;
 mod sse;
 mod cortex;
 mod tools;
 mod agent;
+
+use logger::{Logger, Event};
+use agent::ToolState;
+use session::{ContentBlock, Session};
 
 #[derive(clap::Parser)]
 #[command(name = "huan", about = "huan agent cli")]
@@ -121,12 +124,61 @@ fn new(file_path: Option<String>) -> Result<()> {
     Ok(())
 }
 
+fn get_log_path(session_file_path: &Path) -> Result<PathBuf> {
+
+    // windows don't have state dir, fallback to data dir (%userprofile%/appdata/roaming)
+    let Some(state_directory) = dirs::state_dir().or_else(dirs::data_dir) else {
+        bail!("wow you live in an OS without XDG_STATE_HOME, HOME, /etc/passwd and FOLDERID_RoamingAppData");
+    };
+    let run_time = jiff::Timestamp::now();
+    let session_file_stem = session_file_path
+        .file_stem().and_then(|v| v.to_str()).unwrap_or("undefined");
+    // Timestamp::strptime on ymd-hms without z result in missing z error
+    let log_file_name = if let Ok(session_file_time) = jiff::civil::DateTime::strptime(
+        "%Y%m%d-%H%M%S", session_file_stem).and_then(|v| jiff::tz::TimeZone::UTC.to_timestamp(v))
+    {
+        let duration = (run_time - session_file_time).as_secs().abs();
+        format!("logs-{}-{}.jsonl", session_file_stem, duration)
+    } else {
+        format!("logs-{}-{}.jsonl", session_file_stem, run_time.strftime("%Y%m%d-%H%M%S"))
+    };
+
+    let mut log_path = state_directory;
+    log_path.push("huan");
+    log_path.push(log_file_name);
+    if fs::exists(&log_path)? {
+        bail!("you are running the same session at exactly same second, how does this happen?");
+    }
+    Ok(log_path)
+}
+
 async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
     let session_file_path = fs::canonicalize(session_file_path)?;
     println!("input path {}", session_file_path.display());
 
+    let log_path = get_log_path(&session_file_path)?;
+    println!("log path {}", log_path.display());
+    let logger = Logger::new(log_path)?;
+    logger.log(Event::RunStart {
+        session_file_path: &session_file_path,
+        message_id: command.message_id,
+        fork_message_id: command.fork_message_id,
+        dry: !command.not_dry,
+    });
+
+    try_run(logger.clone(), session_file_path, command).await
+        .inspect_err(|e| logger.log(Event::CriticalError { message: e.to_string() }))
+}
+
+async fn try_run(logger: Logger, session_file_path: PathBuf, command: RunCommand) -> Result<()> {
+
     let session_text = fs::read_to_string(&session_file_path)?;
     let session: Session = session_text.parse()?;
+    logger.log(Event::SessionLoaded {
+        name: &session.name,
+        workspace: &session.workspace,
+        message_count: session.messages.iter().count(),
+    });
     println!("read session {}", session.name);
 
     let base_url = command.base_url.unwrap_or("https://api.deepseek.com/anthropic".to_string());
@@ -140,17 +192,21 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
     // or explicit relative path (session file is part of project directory while project directory may move)
     if let Some(explicit_workspace) = &session.workspace { workspace.push(explicit_workspace); }
     let workspace = fs::canonicalize(&workspace).with_context(|| format!("failed to resolve {}", workspace.display()))?;
+    logger.log(Event::WorkspaceResolved { path: &workspace });
     println!("workspace {}", workspace.display());
 
     let messages = session.messages;
     // determine a message linked list to run
     let thread = agent::get_thread(&messages, command.message_id, command.fork_message_id)?;
+    logger.log(Event::ThreadResolved { thread: &thread });
     // this is currently immutable
     let request_config = agent::get_request_config(&messages, &thread)?;
+    logger.log(Event::RequestConfigResolved { value: &request_config });
     // this is currently immutable, will not add new file content block in the middle of a turn
     let inline_files = agent::prepare_attachment_blocks(&messages, &workspace, &thread)?;
 
     let mut ctx = agent::AgentContext {
+        logger,
         base_url, api_key, dry: !command.not_dry, session_text,
         workspace, messages, thread, request_config, inline_files,
     };
@@ -183,7 +239,8 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
 
         let Some(result_message) = result_message else {
             println!("this is dry run, use --not-dry to actually run");
-            return Ok(());
+            ctx.logger.log(Event::RunEnd{ kind: "dry-run".to_string() });
+            break;
         };
         println!("result message {}", result_message.id);
         let end_turn = result_message.is_complete_turn();
@@ -208,6 +265,8 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
             }
         }
         let result_message_text = result_message.to_string()?;
+        ctx.logger.log(Event::MessageProduced { message: &result_message_text });
+
         ctx.session_text.push('\n');
         ctx.session_text.push_str(&result_message_text);
         match fs::write(&session_file_path, &ctx.session_text) {
@@ -215,9 +274,11 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
             // write failure should abort
             Err(e) => { println!("result message\n{}", result_message_text); bail!("failed to write file? {}", e); }
         }
+        ctx.logger.log(Event::SessionCommitted { session_file_path: &session_file_path, message_id: result_message.id });
 
         if ctx.current_message().role.is_user() && result_message.role.is_user() {
             println!("this step completes incompleted tool-result message, for now you have to manually merge them");
+            ctx.logger.log(Event::RunEnd{ kind: "incomplete-tool-result-message-completion".to_string() });
             break;
         } else {
             ctx.thread.push(result_message.id);
@@ -225,12 +286,20 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
             ctx.messages.push(result_message);
         }
 
-        if end_turn { println!("end turn"); break; }
+        if end_turn {
+            println!("end turn");
+            ctx.logger.log(Event::RunEnd{ kind: "end-turn".to_string() });
+            break;
+        }
         print!("Continue? ");
         std::io::stdout().flush()?; // don't forget print without newline need flush
         let mut cli_input = String::new();
         std::io::stdin().read_line(&mut cli_input)?;
-        if !matches!(cli_input.trim(), "Y" | "y") { println!("user cancel"); break; }
+        if !matches!(cli_input.trim(), "Y" | "y") {
+            println!("user cancel");
+            ctx.logger.log(Event::RunEnd{ kind: "user-cancel".to_string() });
+            break;
+        }
     }
     Ok(())
 }

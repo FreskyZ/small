@@ -1,5 +1,6 @@
 use anyhow::Result;
 use bytes::{BufMut as _, Bytes, BytesMut};
+use crate::logger::{Logger, Event as LogEvent};
 
 #[cfg(test)]
 mod tests;
@@ -42,14 +43,16 @@ pub struct ServerSentEvent {
 }
 
 pub struct EventStreamParser {
+    logger: Logger,
     buffer: BytesMut,
     position: usize,
     current_event: Option<Vec<u8>>,
     current_data: BytesMut,
 }
 impl EventStreamParser {
-    pub fn new() -> Self {
+    pub fn new(logger: Logger) -> Self {
         Self {
+            logger,
             buffer: BytesMut::with_capacity(1024),
             position: 0,
             current_event: None,
@@ -57,8 +60,8 @@ impl EventStreamParser {
         }
     }
 
-    pub fn push(&mut self, bytes: Bytes) {
-        self.buffer.extend_from_slice(&bytes);
+    pub fn push(&mut self, bytes: &Bytes) {
+        self.buffer.extend_from_slice(bytes);
     }
     // only return event.data as llm apis do not use id and type properties
     // no expected error yet, still return Result in case needed in future
@@ -108,11 +111,11 @@ impl EventStreamParser {
                     // note the result value may be empty
                     (&field[..colon_index], &field[colon_index + 1..])
                 } else {
-                    // println!("you really have field without value? {:?}", field);
+                    self.logger.log(LogEvent::Custom(format!("you really have field without value? {:?}", field)));
                     (field, &[] as &[u8]) // you need this as to convert from &[{unknown};0] to &[u8]?
                 };
                 if name.is_empty() {
-                    // println!("you really have comment? {:?}: {:?}", name, value);
+                    self.logger.log(LogEvent::Custom(format!("you really have comment? :{:?}", value)));
                 } else if name == b"data" {
                     // according to spec, remove one ascii whitespace from beginning of value
                     let value = if !value.is_empty() && value[0] == b' ' { &value[1..] } else { value };
@@ -125,7 +128,7 @@ impl EventStreamParser {
                     // overwrite if duplicate field name
                     self.current_event = Some(value.to_vec());
                 } else {
-                    // println!("you really have field other than event and data? {:?}: {:?}", name, value);
+                    self.logger.log(LogEvent::Custom(format!("you really have field other than event and data? {:?}: {:?}", name, value)));
                 }
             }
         }

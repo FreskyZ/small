@@ -5,7 +5,7 @@
 # ================================================================
 # docker build --target huan-code --tag my/huan-code .devcontainer
 # # not --rm, so can stop and continue
-# docker run -d --name huan-code1 --network host -h HUAN-CODE -v small-repo:/work -v huan-data:/data -v cargo-download-cache:/rust-setup/cargo/registry my/huan-code
+# docker run -d --name huan-code1 --network host -h HUAN-CODE -v small-repo:/work -v huan-data:/data -v huan-logs:/home/coal/.local/state/huan -v cargo-download-cache:/rust-setup/cargo/registry my/huan-code
 FROM my/debian AS huan-code
 # rust
 COPY --from=my/rust-setup /rust-setup/ /rust-setup/

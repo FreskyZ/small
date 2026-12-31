@@ -237,7 +237,7 @@ impl Messages {
     pub fn get(&self, message_id: MessageId) -> Option<&Message> {
         self.0.get(message_id.get()).and_then(|m| m.as_ref())
     }
-    pub fn len(&self) -> usize {
+    pub fn sparse_length(&self) -> usize {
         self.0.len()
     }
     pub fn iter(&self) -> impl Iterator<Item = &Message> {

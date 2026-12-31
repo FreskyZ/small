@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::fs;
 use std::fmt;
+use std::time::Instant;
 use anyhow::{Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
@@ -8,6 +8,7 @@ use serde::{Serialize, Serializer, Deserialize, Deserializer};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess};
 use serde::de::{Error as DeserializeError, Visitor as DeserializeVisitor};
 use serde::ser::{SerializeMap as _, SerializeSeq as _};
+use crate::logger::{Event as LogEvent, Logger};
 use crate::agent::AgentContext;
 use crate::agent::ToolAndState;
 use crate::session::MessageId;
@@ -680,6 +681,7 @@ struct ResponseData {
 }
 // integrator: sum of delta is integration
 struct ResponseIntegrator {
+    logger: Logger,
     data: ResponseData,
     started: bool, // message started
     stopped: bool, // message stopped
@@ -691,19 +693,17 @@ struct ResponseIntegrator {
     // completed blocks, not sure whether will receive blocks by index,
     // so completed blocks still need map and validate index gap after complete
     completed_blocks: HashMap<usize, ContentBlock>,
-    // try collect unexpected conditions and continue handling to end of the stream
-    warnings: Vec<String>,
 }
 impl ResponseIntegrator {
 
-    fn new() -> Self {
+    fn new(logger: Logger) -> Self {
         Self {
+            logger,
             started: false,
             stopped: false,
             active_blocks: HashMap::new(),
             json_builders: HashMap::new(),
             completed_blocks: HashMap::new(),
-            warnings: Vec::new(),
             // new with default value is easier to use than a mutable Option
             data: ResponseData {
                 message_id: String::new(),
@@ -721,11 +721,13 @@ impl ResponseIntegrator {
     // but an async iterator cannot become a plain iterator, so currently this is good for avoid async
     fn push(&mut self, event: ServerSentEvent) {
         // use event.data as message header, it is generally short and distinguishable
-        macro_rules! raise { ($($arg:tt)*) => {{ self.warnings.push(format!($($arg)*)); }} }
+        macro_rules! raise { ($($arg:tt)*) =>
+            (self.logger.log(LogEvent::IntegrationError{ message: format!($($arg)*) }));
+        }
 
         let Ok(ResponseDeltaW(delta, warnings)) = serde_json::from_str(&event.data)
-            .map_err(|e| raise!("{}: deserialize error: {}", event.data, e)) else { return; };
-        self.warnings.extend(warnings);
+            .map_err(|e| raise!("{}: deserialize error: {}", event.data, e)) else { return };
+        warnings.into_iter().for_each(|w| raise!("{}", w));
 
         let delta_kind = match delta {
             ResponseDelta::Ping => "ping",
@@ -846,10 +848,10 @@ impl ResponseIntegrator {
 
     fn end(&mut self) {
         if !self.started {
-            self.warnings.push("end: not started when stream end?".to_string());
+            self.logger.log(LogEvent::IntegrationError{ message: "end: not started when stream end?".to_string() });
         }
         if !self.stopped {
-            self.warnings.push("end: not stopped when stream end?".to_string());
+            self.logger.log(LogEvent::IntegrationError{ message: "end: not stopped when stream end?".to_string() });
         }
     }
 }
@@ -857,100 +859,103 @@ impl ResponseIntegrator {
 // return Ok(Some) for normal result, Ok(None) for dry run
 pub async fn run(ctx: &AgentContext) -> Result<Option<Message>> {
 
-    // no files changed or request sent at this time, so can directly ?out
-    fs::write("request.json", &serde_json::to_string_pretty(&AgentContextSerializeHelper(ctx))?)?;
+    let client = reqwest::Client::builder().build()?;
 
     let mut url = reqwest::Url::parse(&ctx.base_url)?;
     let path_name = std::path::PathBuf::from(url.path()).join("v1/messages");
     let path_name = path_name.to_str().ok_or_else(|| anyhow::anyhow!("failed to create request url?"))?;
     url.set_path(path_name);
-
-    if ctx.dry { return Ok(None); }
+    let url_display = url.to_string();
 
     let use_files_api = ctx.thread.iter()
         .any(|id| ctx.messages.get(*id).unwrap().content.iter()
         .any(|b| matches!(b, ContentBlock::Attachment(b) if b.file_id.is_some())));
 
-    let client = reqwest::Client::builder().build()?;
     let request = client
         .post(url)
         .header("content-type", "application/json");
     let request = if use_files_api {
         request.header("anthropic-beta", "files-api-2025-04-14")
     } else { request };
-    let request = request
-        .bearer_auth(&ctx.api_key)
-        .json(&AgentContextSerializeHelper(ctx)).build()?;
+
+    let request_body = serde_json::to_value(AgentContextSerializeHelper(ctx))?;
+    // cannot get reqwest decided default request header from request builder object
+    ctx.logger.log(LogEvent::LlmRequest {
+        url: url_display,
+        headers: if use_files_api { &[("anthropic-beta", "files-api-2025-04-14")] } else { &[] },
+        request_body: &request_body,
+    });
+
+    let request = request.bearer_auth(&ctx.api_key).json(&request_body).build()?;
     let start_time = jiff::Timestamp::now().round(jiff::Unit::Second).unwrap_or_default();
+
+    if ctx.dry { return Ok(None); }
+    // ------- actual send request is here -------
     let response = client.execute(request).await?;
+    // ------- actual send request is here -------
 
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await?;
         bail!("response error {}: {}", status, body);
     }
-    let headers = response.headers();
-    // NOTE that content-type may be "text/event-stream; charset=utf8"
-    // https://www.rfc-editor.org/info/rfc9110/#name-content-type, https://www.rfc-editor.org/info/rfc2046/
-    // ignore no such header, will that happen?
-    if let Some(content_type) = headers.get("content-type") {
-        // ignore to str error, how does that happen?
-        if let Ok(content_type) = content_type.to_str() {
-            // unwrap: split result must have at least 1 element
-            let content_type_wo_parameters = content_type.split(';').next().unwrap().trim_ascii();
-            if content_type_wo_parameters != "text/event-stream" {
-                println!("content-type is not text/event-stream?, {:?}", content_type);
-            }
-        }
-    }
-
-    let mut noticeable_headers = Vec::new();
+    let mut headers = Vec::new();
     for (name, value) in response.headers() {
-        // to include unexpected headers, filter by exclude known boring headers
-        if matches!(name.as_str(),
-            | "server"
-            | "vary"
-            | "access-control-allow-credentials"
-            | "strict-transport-security"
-            | "x-content-type-options"
-            | "cache-control"
-        ) {
-            continue;
-        }
+        let name = name.as_str();
         match value.to_str() {
-            Ok(value) => noticeable_headers.push((name.to_string(), value.to_string())),
-            Err(error) => noticeable_headers.push((name.to_string(), format!("{:?}: {}", value.as_bytes(), error))),
+            Ok(value) => {
+                headers.push((name, value));
+                if name == "content-type" {
+                    // don't forget content-type may be "text/event-stream; charset=utf8"
+                    // see https://www.rfc-editor.org/info/rfc2046/
+                    // see https://www.rfc-editor.org/info/rfc9110/#name-content-type
+                    // unwrap: split result must have at least 1 element
+                    let without_parameters = value.split(';').next().unwrap().trim_ascii();
+                    if without_parameters != "text/event-stream" {
+                        ctx.logger.log(LogEvent::Custom(format!("content-type is not text/event-stream? {}", value)));
+                    }
+                }
+            },
+            Err(_) => ctx.logger.log(LogEvent::Custom(
+                format!("how do you make a header value tostrerror? {:?}", value.as_bytes())
+            )),
         }
     }
+    ctx.logger.log(LogEvent::LlmResponseHeader { status: status.as_u16(), headers });
 
     let mut stream = response.bytes_stream();
-    let mut parser = EventStreamParser::new();
-    let mut integrator = ResponseIntegrator::new();
+    let mut parser = EventStreamParser::new(ctx.logger.clone());
+    let mut integrator = ResponseIntegrator::new(ctx.logger.clone());
 
-    let mut raw_chunks = Vec::new();
+    let mut chunk_log_cache = Vec::new();
+    let mut chunk_last_log_time = Instant::now();
     while let Some(chunk) = stream.next().await {
-        let Ok(chunk) = chunk else { println!("failed to ? a chunk?"); continue };
-        raw_chunks.push(String::from_utf8_lossy(chunk.as_ref()).into_owned());
-        parser.push(chunk);
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => { ctx.logger.log(LogEvent::Custom(format!("byte stream error {:?}", error))); continue },
+        };
+        parser.push(&chunk);
+
+        chunk_log_cache.push(chunk);
+        let loop_now = Instant::now();
+        if chunk_log_cache.len() > 64 || (loop_now - chunk_last_log_time).as_secs_f32() > 1.0 {
+            ctx.logger.log(LogEvent::LlmResponseChunk { chunks: &chunk_log_cache });
+            chunk_log_cache.clear();
+            chunk_last_log_time = loop_now;
+        }
+
         while let Some(event) = parser.pull()? {
             integrator.push(event);
         }
     }
     integrator.end();
 
+    ctx.logger.log(LogEvent::LlmResponseEnd);
     let complete_time = jiff::Timestamp::now().round(jiff::Unit::Second).unwrap_or_default();
-    if !integrator.warnings.is_empty() {
-        integrator.warnings.iter().for_each(|e| eprintln!("{}", e));
-    }
-    let response_log = raw_chunks.into_iter().chain(integrator.warnings).collect::<Vec<_>>().join("\n");
-    if let Err(error) = fs::write("response.log", &response_log) {
-        eprintln!("failed to write response.log: {}", error);
-        eprintln!("{}", response_log);
-    }
 
     let response_data = integrator.data;
     // if you can always maintain session.messages max index == max message id, use this is enough for new id
-    let result_message_id = MessageId::new(ctx.messages.len()).unwrap();
+    let result_message_id = MessageId::new(ctx.messages.sparse_length()).unwrap();
 
     let complete_usage = serde_json::to_string(&response_data.usage.1)?;
     let mut additional = Vec::new();
@@ -969,7 +974,7 @@ pub async fn run(ctx: &AgentContext) -> Result<Option<Message>> {
         response_metadata: Some(ResponseMetadata {
             start_time,
             status_code: status.as_u16() as usize,
-            headers: noticeable_headers,
+            headers: Vec::new(),
             complete_time,
             model: response_data.model,
             provider_message_id: response_data.message_id,

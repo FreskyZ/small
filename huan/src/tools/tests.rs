@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, Duration};
 use rand::RngExt;
 
+use crate::logger::Logger;
 use crate::session::ToolResultContentBlock;
 use super::*;
 use super::fs::*;
@@ -39,10 +40,10 @@ impl TestWorkspace {
     }
 
     fn ctx(&self) -> ToolRunContext<'_> {
-        ToolRunContext { workspace: &self.path, api_key: None, dry: false }
+        ToolRunContext { logger: Logger::empty(), workspace: &self.path, api_key: None, dry: false }
     }
     fn dry_ctx(&self) -> ToolRunContext<'_> {
-        ToolRunContext { workspace: &self.path, api_key: None, dry: true }
+        ToolRunContext { logger: Logger::empty(), workspace: &self.path, api_key: None, dry: true }
     }
 
     fn write(&self, relative: &str, content: &str) {

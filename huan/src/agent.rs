@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use serde::ser::SerializeMap;
+use crate::logger::Logger;
 use crate::session::{ContentBlock, Message, MessageId, Messages, Thinking, ToolResultContentBlock};
 use crate::cortex::FileContent;
 use crate::tools::{ALL_DEFINITIONS, ToolDefinition};
@@ -59,6 +60,7 @@ pub struct RequestConfig {
     pub tools: Vec<ToolAndState>,
 }
 pub struct AgentContext {
+    pub logger: Logger,
     pub base_url: String,
     pub api_key: String,
     pub dry: bool,
