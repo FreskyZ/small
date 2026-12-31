@@ -644,17 +644,21 @@ impl<'de> Deserialize<'de> for RequestConfig {
     }
 }
 
+impl Serialize for Thinking {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
+        match self {
+            Thinking::Switch(enable) => { serializer.serialize_bool(*enable) },
+            Thinking::Effort(effort) => { serializer.serialize_str(effort) },
+        }
+    }
+}
+
 // this is not used currently if you notice
 impl Serialize for RequestConfig {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
         let mut map = serializer.serialize_map(None)?;
         if let Some(model) = &self.model { map.serialize_entry("model", model)?; }
-        match self.thinking {
-            None => {},
-            Some(Thinking::Switch(false)) => { map.serialize_entry("thinking", &false)?; },
-            Some(Thinking::Switch(true)) => { map.serialize_entry("thinking", &true)?; },
-            Some(Thinking::Effort(effort)) => { map.serialize_entry("thinking", effort)?; },
-        }
+        if let Some(thinking) = self.thinking { map.serialize_entry("thinking", &thinking)?; }
         if self.title_suggestion { map.serialize_entry("title-suggestion", &true)?; }
         if let Some(tool_names) = &self.tool_names { map.serialize_entry("tools", tool_names)?; }
         if let Some(lazy_tool_names) = &self.lazy_tool_names { map.serialize_entry("lazy-tools", lazy_tool_names)?; }
@@ -815,6 +819,12 @@ impl<'de> DeserializeSeed<'de> for MessageDeserializeSeed {
     type Value = Message;
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error> where D: Deserializer<'de> {
         deserializer.deserialize_map(MessageDeserializeVisitor(self))
+    }
+}
+
+impl Serialize for MessageId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
+        serializer.serialize_u64(self.get() as u64)
     }
 }
 
