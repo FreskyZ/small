@@ -1,5 +1,6 @@
 use anyhow::Result;
 use crate::agent::AgentContext;
+use crate::logger::LogEvent;
 use crate::session::{ContentBlock, Message, MessageId, Role, ToolResult, ToolResultContentBlock, ToolUse};
 
 // tool definitions and handlers
@@ -8,7 +9,6 @@ mod schema;
 mod fs;
 mod shell;
 mod web_access;
-mod more_fs;
 
 #[cfg(test)]
 mod tests;
@@ -99,10 +99,10 @@ declare_tools!{
     shell::RunShellTool,
     web_access::WebSearchTool,
     web_access::WebFetchTool,
-    more_fs::DeepseekFileUploadTool,
-    more_fs::DeepseekFilesListTool,
-    more_fs::DeepseekFileInfoTool,
-    more_fs::DeepseekFileDeleteTool,
+    web_access::DeepseekFileUploadTool,
+    web_access::DeepseekFilesListTool,
+    web_access::DeepseekFileInfoTool,
+    web_access::DeepseekFileDeleteTool,
     SearchToolsTool,
 }
 
@@ -115,14 +115,17 @@ async fn run_once(ctx: &AgentContext, block: &ToolUse) -> ToolResult {
         tools: &ctx.request_config.tools,
         tool_use_id: &block.id,
     };
-    match dispatch(runcx, &block.name, &block.input).await {
+    ctx.logger.log(LogEvent::ToolRunStart(block));
+    let result = match dispatch(runcx, &block.name, &block.input).await {
         Ok(result) => result,
         Err(error) => ToolResult {
             id: block.id.clone(),
             content: vec![ToolResultContentBlock::Text { value: error }],
             metadata: Vec::new(),
         },
-    }
+    };
+    ctx.logger.log(LogEvent::ToolRunEnd(&result));
+    result
 }
 
 pub async fn run(ctx: &AgentContext, blocks: &[&ToolUse]) -> Result<Option<Message>> {
@@ -141,12 +144,8 @@ pub async fn run(ctx: &AgentContext, blocks: &[&ToolUse]) -> Result<Option<Messa
     // recover order, not sure whether llm api require this, but this also improves readability
     results.sort_unstable_by_key(|r| blocks.iter().position(|b| b.id == r.id));
 
-    if ctx.dry {
-        for result in results {
-            println!("dry result: {}: {:?}", result.id, result.content);
-        }
-        return Ok(None);
-    }
+    // do not create new message with dry run
+    if ctx.dry { return Ok(None) }
 
     let current_message = ctx.messages.get(*ctx.thread.last().unwrap()).unwrap();
     let result_message_id = if current_message.role.is_user() {

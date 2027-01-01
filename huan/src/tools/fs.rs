@@ -114,8 +114,7 @@ impl Tool for ReadFileTool {
         }
         front_matter.push_str(if skipped_lines + read_lines == 0 { "---" } else { "---\n" });
 
-        // read file don't dry, but should display something
-        if ctx.dry { return Ok(ctx.make_text_result(front_matter)); }
+        // read file don't dry if you have scanned for the keyword until here
         Ok(ctx.make_text_result(format!("{}{}", front_matter, read_result.trim_ascii())))
     }
 }

@@ -11,7 +11,7 @@ mod cortex;
 mod tools;
 mod agent;
 
-use logger::{Logger, Event};
+use logger::{Logger, LogEvent};
 use agent::ToolState;
 use session::{ContentBlock, Session};
 
@@ -165,15 +165,15 @@ async fn run(session_file_path: PathBuf, command: RunCommand) -> Result<()> {
     let logger = Logger::new(log_path)?;
 
     try_run(logger.clone(), session_file_path, command).await
-        .inspect_err(|e| logger.log(Event::CriticalError(e.to_string())))
+        .inspect_err(|e| logger.log(LogEvent::CriticalError(e.to_string())))
 }
 
 async fn try_run(logger: Logger, session_file_path: PathBuf, command: RunCommand) -> Result<()> {
-    logger.log(Event::RunStart { session_file_path: &session_file_path, command: &command });
+    logger.log(LogEvent::RunStart { session_file_path: &session_file_path, command: &command });
 
     let session_text = fs::read_to_string(&session_file_path)?;
     let session: Session = session_text.parse()?;
-    logger.log(Event::SessionLoaded {
+    logger.log(LogEvent::SessionLoaded {
         name: &session.name,
         workspace: session.workspace.as_deref(),
         message_count: session.messages.iter().count(),
@@ -191,18 +191,18 @@ async fn try_run(logger: Logger, session_file_path: PathBuf, command: RunCommand
     // or explicit relative path (session file is part of project directory while project directory may move)
     if let Some(explicit_workspace) = &session.workspace { workspace.push(explicit_workspace); }
     let workspace = fs::canonicalize(&workspace).with_context(|| format!("failed to resolve {}", workspace.display()))?;
-    logger.log(Event::WorkspaceResolved(&workspace));
+    logger.log(LogEvent::WorkspaceResolved(&workspace));
     println!("workspace {}", workspace.display());
 
     let messages = session.messages;
     // determine a message linked list to run
     let thread = agent::get_thread(&messages, command.message_id, command.fork_message_id)?;
-    logger.log(Event::ThreadResolved(&thread));
+    logger.log(LogEvent::ThreadResolved(&thread));
     // this is currently immutable
     let request_config = agent::get_request_config(&messages, &thread)?;
-    logger.log(Event::RequestConfigResolved(&request_config));
+    logger.log(LogEvent::RequestConfigResolved(&request_config));
     // this is currently immutable, will not add new file content block in the middle of a turn
-    let inline_files = agent::prepare_attachment_blocks(&messages, &workspace, &thread)?;
+    let inline_files = agent::prepare_attachment_blocks(&logger, &messages, &workspace, &thread)?;
 
     let mut ctx = agent::AgentContext {
         logger,
@@ -238,7 +238,7 @@ async fn try_run(logger: Logger, session_file_path: PathBuf, command: RunCommand
 
         let Some(result_message) = result_message else {
             println!("this is dry run, use --not-dry to actually run");
-            ctx.logger.log(Event::RunEnd{ kind: "dry-run".to_string() });
+            ctx.logger.log(LogEvent::RunEnd{ kind: "dry-run".to_string() });
             break;
         };
         println!("result message {}", result_message.id);
@@ -264,7 +264,7 @@ async fn try_run(logger: Logger, session_file_path: PathBuf, command: RunCommand
             }
         }
         let result_message_text = result_message.to_string()?;
-        ctx.logger.log(Event::NewMessage(&result_message_text));
+        ctx.logger.log(LogEvent::NewMessage(&result_message_text));
 
         ctx.session_text.push('\n');
         ctx.session_text.push_str(&result_message_text);
@@ -273,11 +273,11 @@ async fn try_run(logger: Logger, session_file_path: PathBuf, command: RunCommand
             // write failure should abort
             Err(e) => { println!("result message\n{}", result_message_text); bail!("failed to write file? {}", e); }
         }
-        ctx.logger.log(Event::SessionCommitted { session_file_path: &session_file_path, message_id: result_message.id });
+        ctx.logger.log(LogEvent::SessionCommitted { session_file_path: &session_file_path, message_id: result_message.id });
 
         if ctx.current_message().role.is_user() && result_message.role.is_user() {
             println!("this step completes incompleted tool-result message, for now you have to manually merge them");
-            ctx.logger.log(Event::RunEnd{ kind: "incomplete-tool-result-message-completion".to_string() });
+            ctx.logger.log(LogEvent::RunEnd{ kind: "incomplete-tool-result-message-completion".to_string() });
             break;
         } else {
             ctx.thread.push(result_message.id);
@@ -287,7 +287,7 @@ async fn try_run(logger: Logger, session_file_path: PathBuf, command: RunCommand
 
         if end_turn {
             println!("end turn");
-            ctx.logger.log(Event::RunEnd{ kind: "end-turn".to_string() });
+            ctx.logger.log(LogEvent::RunEnd{ kind: "end-turn".to_string() });
             break;
         }
         print!("Continue? ");
@@ -296,7 +296,7 @@ async fn try_run(logger: Logger, session_file_path: PathBuf, command: RunCommand
         std::io::stdin().read_line(&mut cli_input)?;
         if !matches!(cli_input.trim(), "Y" | "y") {
             println!("user cancel");
-            ctx.logger.log(Event::RunEnd{ kind: "user-cancel".to_string() });
+            ctx.logger.log(LogEvent::RunEnd{ kind: "user-cancel".to_string() });
             break;
         }
     }

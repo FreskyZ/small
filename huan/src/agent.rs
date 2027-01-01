@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
-use crate::logger::Logger;
+use crate::logger::{LogEvent, Logger};
 use crate::session::{ContentBlock, Message, MessageId, Messages, Thinking, ToolResultContentBlock};
 use crate::cortex::FileContent;
 use crate::tools::{ALL_DEFINITIONS, ToolDefinition};
@@ -220,7 +220,12 @@ pub fn get_request_config(messages: &Messages, thread: &[MessageId]) -> Result<R
     })
 }
 
-pub fn prepare_attachment_blocks(messages: &Messages, workspace: &Path, thread: &[MessageId]) -> Result<Vec<FileContent>> {
+pub fn prepare_attachment_blocks(
+    logger: &Logger,
+    messages: &Messages,
+    workspace: &Path,
+    thread: &[MessageId],
+) -> Result<Vec<FileContent>> {
     let mut results = Vec::<FileContent>::new();
     for &message_id in thread {
         let Some(message) = messages.get(message_id) else { continue };
@@ -276,8 +281,10 @@ pub fn prepare_attachment_blocks(messages: &Messages, workspace: &Path, thread: 
                 let inferred_extension = inferred_type.extension();
                 let actual_extension = file_path.extension().and_then(|v| v.to_str()).unwrap_or("");
                 if inferred_extension != actual_extension {
-                    // this is a warning
-                    println!("{}: inferred ext is not same as actual ext? {} != {}", source_location, inferred_extension, actual_extension);
+                    logger.log(LogEvent::Other(format!(
+                        "{}: inferred ext is not same as actual ext? {} != {}",
+                        source_location, inferred_extension, actual_extension,
+                    )));
                 }
                 results.push(FileContent { path: input_path.clone(), media_type: inferred_media_type, content });
             } else {

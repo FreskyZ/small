@@ -7,7 +7,7 @@ fn test_event_stream() {
     // https://github.com/chromium/chromium/blob/5774ba7f90c367cf32a17dc65f530d63cd09d01a/third_party/blink/renderer/modules/eventsource/event_source_parser_test.cc
 
     // single line
-    let mut parser = EventStreamParser::new();
+    let mut parser = EventStreamParser::new(Logger::empty());
     parser.push(b"data: value1\n\n");
     assert_matches!(parser.pull(), Ok(Some(m)) if m.data == "value1");
     // no additional trim
@@ -15,16 +15,16 @@ fn test_event_stream() {
     assert_matches!(parser.pull(), Ok(Some(m)) if m.data == "  value2   ");
 
     // discard no data
-    let mut parser = EventStreamParser::new();
+    let mut parser = EventStreamParser::new(Logger::empty());
     parser.push(b"data:\n\n");
     assert_matches!(parser.pull(), Ok(None));
-    let mut parser = EventStreamParser::new();
+    let mut parser = EventStreamParser::new(Logger::empty());
     // oh, multiple line data will make data buffer full of \ns, is this spec's empty string?
     parser.push(b"data: \ndata:\nid:\nevent:\ndata:\ndata: \n\n");
     assert_matches!(parser.pull(), Ok(Some(m)) if m.data == "\n\n\n");
 
     // cut inside event
-    let mut parser = EventStreamParser::new();
+    let mut parser = EventStreamParser::new(Logger::empty());
     parser.push(b"");
     assert_matches!(parser.pull(), Ok(None));
     parser.push(b"data:1");
@@ -35,37 +35,37 @@ fn test_event_stream() {
     assert_matches!(parser.pull(), Ok(Some(m)) if m.data == "1");
 
     // multiple line
-    let mut parser = EventStreamParser::new();
+    let mut parser = EventStreamParser::new(Logger::empty());
     parser.push(b"data:1\ndata: 234\ndata: 456   \n\n");
     assert_matches!(parser.pull(), Ok(Some(m)) if m.data == "1\n234\n456   ");
 
     // multiple events, different kinds of eol by the way
-    let mut parser = EventStreamParser::new();
+    let mut parser = EventStreamParser::new(Logger::empty());
     parser.push(b"data: message1\n\rdata: message2\r\ndata:message2line2\r\n\r\ndata:  message3\rdata:message3line2\n\n");
     assert_matches!(parser.pull(), Ok(Some(m)) if m.data == "message1");
     assert_matches!(parser.pull(), Ok(Some(m)) if m.data == "message2\nmessage2line2");
     assert_matches!(parser.pull(), Ok(Some(m)) if m.data == " message3\nmessage3line2");
 
     // comment and other fields
-    let mut parser = EventStreamParser::new();
+    let mut parser = EventStreamParser::new(Logger::empty());
     parser.push(b": comment content\n\0:a field called NUL\n :a field called empty\n  : a field called multiple whitespace\r\r\n");
     assert_matches!(parser.pull(), Ok(None));
-    let mut parser = EventStreamParser::new();
+    let mut parser = EventStreamParser::new(Logger::empty());
     parser.push(b": comment content\n\0:a field called NUL\n  : a field called multiple whitespace\rdata:hello\n\r\n");
     assert_matches!(parser.pull(), Ok(Some(m)) if m.data == "hello");
 
     // cjk
-    let mut parser = EventStreamParser::new();
+    let mut parser = EventStreamParser::new(Logger::empty());
     parser.push("data: 你好\n\n".as_bytes());
     assert_matches!(parser.pull(), Ok(Some(m)) if m.data == "你好");
-    let mut parser = EventStreamParser::new();
+    let mut parser = EventStreamParser::new(Logger::empty());
     parser.push("data: 你好\ndata: せかい\n\n".as_bytes());
     assert_matches!(parser.pull(), Ok(Some(m)) if m.data == "你好\nせかい");
 
     // cut in cjk
     //              0123456   7   8   9   10  11  1213    19  20  21  22  23  24  25  26  27  2829
     let encoded = b"data: \xe4\xbd\xa0\xe5\xa5\xbd\ndata: \xe3\x81\x9b\xe3\x81\x8b\xe3\x81\x84\n\n";
-    let mut parser = EventStreamParser::new();
+    let mut parser = EventStreamParser::new(Logger::empty());
     parser.push(&encoded[..10]);
     assert_matches!(parser.pull(), Ok(None));
     parser.push(&encoded[10..23]);
@@ -73,7 +73,7 @@ fn test_event_stream() {
     parser.push(&encoded[23..]);
     assert_matches!(parser.pull(), Ok(Some(m)) if m.data == "你好\nせかい");
     // push one byte by one byte
-    let mut parser = EventStreamParser::new();
+    let mut parser = EventStreamParser::new(Logger::empty());
     for b in encoded.iter().take(encoded.len() - 1) {
         parser.push(&[*b]);
         assert_matches!(parser.pull(), Ok(None));
@@ -82,7 +82,7 @@ fn test_event_stream() {
     assert_matches!(parser.pull(), Ok(Some(m)) if m.data == "你好\nせかい");
 
     // now need to support event
-    let mut parser = EventStreamParser::new();
+    let mut parser = EventStreamParser::new(Logger::empty());
     parser.push(b"event: delta1\ndata: value1\n\n");
     assert_matches!(parser.pull(), Ok(Some(m)) if m.name.as_deref() == Some("delta1") && m.data == "value1");
     parser.push(b"data: value1.5\n\n");
@@ -91,7 +91,7 @@ fn test_event_stream() {
     assert_matches!(parser.pull(), Ok(Some(m)) if m.name.as_deref() == Some("event2") && m.data == "value2");
 
     // overwrite event name
-    let mut parser = EventStreamParser::new();
+    let mut parser = EventStreamParser::new(Logger::empty());
     parser.push(b"event: delta1\ndata: value1\revent:overwritten\n\n");
     assert_matches!(parser.pull(), Ok(Some(m)) if m.name.as_deref() == Some("overwritten") && m.data == "value1");
 }
@@ -101,7 +101,7 @@ fn test_event_stream_chat_completion() {
     use std::assert_matches;
 
     // nearly a real data
-    let mut parser = EventStreamParser::new();
+    let mut parser = EventStreamParser::new(Logger::empty());
     parser.push(concat!(
         r#"data: {"id":"completion-id-1","object":"chat.completion.chunk","created":1792918070,"model":"deepseek-flash","system_fingerprint":""#,
         r#"system-fingerprint-1",choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}]}"#,
@@ -335,7 +335,7 @@ data: {"type":"message_stop"}
 
 "#;
 
-    let mut parser = EventStreamParser::new();
+    let mut parser = EventStreamParser::new(Logger::empty());
     parser.push(full.as_bytes());
     let event = parser.pull().expect("failed to pull?").expect("none?");
     assert_eq!(event.name.as_deref(), Some("message_start"));

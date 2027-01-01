@@ -145,7 +145,6 @@ pub struct ToolDefinition {
     pub readonly: bool,
 }
 
-
 pub struct ToolRunContext<'a> {
     #[allow(dead_code)] // TODO remove
     pub logger: Logger,
@@ -167,11 +166,10 @@ impl<'a> ToolRunContext<'a> {
         }
     }
     pub fn make_text_result(&self, value: String) -> ToolResult {
-        ToolResult {
-            id: self.tool_use_id.to_string(),
-            content: vec![ToolResultContentBlock::Text{ value }],
-            metadata: Vec::new(),
-        }
+        self.make_result(vec![ToolResultContentBlock::Text{ value }])
+    }
+    pub fn make_empty_result(&self) -> ToolResult {
+        self.make_result(Vec::new())
     }
 }
 
