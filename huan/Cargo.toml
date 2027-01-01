@@ -28,3 +28,6 @@ libc = "0.2"
 
 [dev-dependencies]
 rand = "0.10.5"
+
+[build-dependencies]
+jiff = { version = "1", default-features = false, features = ["std"] }

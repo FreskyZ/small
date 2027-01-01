@@ -16,7 +16,11 @@ use agent::ToolState;
 use session::{ContentBlock, Session};
 
 #[derive(clap::Parser)]
-#[command(name = "huan", about = "huan agent cli")]
+#[command(
+    name = "huan",
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("BUILD_TIMESTAMP"), ")"),
+    about = "huan agent cli",
+)]
 struct CommandParser {
     #[command(subcommand)]
     command: Command,
