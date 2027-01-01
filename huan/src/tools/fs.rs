@@ -6,7 +6,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::MAX_CONTENT_BYTES;
 use super::schema::{ToolDefinition, JsonSchema};
-use super::schema::{ToolRunContext, ToolRunResult, Tool};
+use super::schema::{ToolRunContext, ToolResult, Tool};
 
 #[derive(Deserialize)]
 pub struct ReadFileInput {
@@ -26,9 +26,10 @@ impl Tool for ReadFileTool {
             ("limit", JsonSchema::number("Lines to read from the file.")),
             ("offset", JsonSchema::number("Beinning lines to skip.")),
         ], &["path"]),
+        readonly: true,
     };
     type Input = ReadFileInput;
-    async fn run(ctx: ToolRunContext<'_>, input: ReadFileInput) -> Result<Option<ToolRunResult>> {
+    async fn run(ctx: ToolRunContext<'_>, input: ReadFileInput) -> Result<ToolResult> {
 
         if input.path.is_empty() {
             bail!("path cannot be empty");
@@ -65,9 +66,9 @@ impl Tool for ReadFileTool {
             skipped_buffer.clear();
             match reader.read_line(&mut skipped_buffer).await {
                 // offset out of range
-                Ok(0) => return Ok(Some(ToolRunResult::text(format!(
+                Ok(0) => return Ok(ctx.make_text_result(format!(
                     "---\nRead {} out of range, file contains {} lines of content.\n---",
-                    file_path.display(), skipped_lines)))),
+                    file_path.display(), skipped_lines))),
                 Ok(_) => skipped_lines += 1,
                 // this may happen when e.g. invalid utf8
                 Err(e) => bail!("failed to read file {}: {}", file_path.display(), e),
@@ -114,10 +115,8 @@ impl Tool for ReadFileTool {
         front_matter.push_str(if skipped_lines + read_lines == 0 { "---" } else { "---\n" });
 
         // read file don't dry, but should display something
-        if ctx.dry {
-            println!("read {} skipped {} read {}", file_path.display(), skipped_lines, read_lines);
-        }
-        Ok(Some(ToolRunResult::text(format!("{}{}", front_matter, read_result.trim_ascii()))))
+        if ctx.dry { return Ok(ctx.make_text_result(front_matter)); }
+        Ok(ctx.make_text_result(format!("{}{}", front_matter, read_result.trim_ascii())))
     }
 }
 
@@ -138,9 +137,10 @@ impl Tool for WriteFileTool {
             ("path", JsonSchema::string("The path of the file to write.")),
             ("content", JsonSchema::string("The content to write.")),
         ], &["path", "content"]),
+        readonly: false,
     };
     type Input = WriteFileInput;
-    async fn run(ctx: ToolRunContext<'_>, input: WriteFileInput) -> Result<Option<ToolRunResult>> {
+    async fn run(ctx: ToolRunContext<'_>, input: WriteFileInput) -> Result<ToolResult> {
 
         if input.path.is_empty() {
             bail!("path cannot be empty");
@@ -165,8 +165,9 @@ impl Tool for WriteFileTool {
         }
 
         if ctx.dry {
-            println!("will write file {}\n{}", file_path.display(), input.content);
-            return Ok(None);
+            return Ok(ctx.make_text_result(format!(
+                "dry write file {}\n{}", file_path.display(), input.content,
+            )));
         }
         let mut file = tokio::fs::File::create(&file_path).await?;
         file.write_all(input.content.as_bytes()).await
@@ -178,8 +179,8 @@ impl Tool for WriteFileTool {
             bail!("how do you achieve this?"); // by TOCTOU, create symlink after validation before write
         }
 
-        Ok(Some(ToolRunResult::text(format!(
-            "Write to {} with {} bytes of content.", result_file_path.display(), input.content.len()))))
+        Ok(ctx.make_text_result(format!(
+            "Write to {} with {} bytes of content.", result_file_path.display(), input.content.len())))
     }
 }
 
@@ -340,9 +341,10 @@ impl Tool for EditFileTool {
                     ("new", JsonSchema::string("The content to write.")),
                 ], &["old", "new"]))),
         ], &["path", "edits"]),
+        readonly: false,
     };
     type Input = EditFileInput;
-    async fn run(ctx: ToolRunContext<'_>, input: EditFileInput) -> Result<Option<ToolRunResult>> {
+    async fn run(ctx: ToolRunContext<'_>, input: EditFileInput) -> Result<ToolResult> {
 
         if input.path.is_empty() {
             bail!("path cannot be empty");
@@ -417,17 +419,12 @@ impl Tool for EditFileTool {
         let display_path = file_path.strip_prefix(ctx.workspace).unwrap_or(&file_path);
         let diff = format_git_diff(&display_path.display().to_string(), &original_content, &new_content);
 
-        // validation complete, end dry run here
-        if ctx.dry {
-            println!("will edit file {}", file_path.display());
-            print!("{}", diff);
-            return Ok(None);
+        if !ctx.dry {
+            tokio::fs::write(&file_path, &new_content).await
+                .with_context(|| format!("failed to write file {}", file_path.display()))?;
         }
-
-        tokio::fs::write(&file_path, &new_content).await
-            .with_context(|| format!("failed to write file {}", file_path.display()))?;
         print!("{}", diff);
-        Ok(Some(ToolRunResult::text(format!("Edit {} replace {} batches of content.", file_path.display(), input.edits.len()))))
+        Ok(ctx.make_text_result(format!("Edit {} replace {} batches of content.", file_path.display(), input.edits.len())))
     }
 }
 
@@ -521,9 +518,10 @@ impl Tool for GlobFileTool {
                 "A pattern with no \"/\" matches the basename at any depth (find -name); include a separator to anchor the depth (find -path). ",
                 "Use \"{pattern1,pattern2}\" for alternatives, e.g. \"{*.js,*.ts,*.jsx,*.tsx}\"."))),
         ], &["pattern"]),
+        readonly: true,
     };
     type Input = GlobFileInput;
-    async fn run(ctx: ToolRunContext<'_>, input: GlobFileInput) -> Result<Option<ToolRunResult>> {
+    async fn run(ctx: ToolRunContext<'_>, input: GlobFileInput) -> Result<ToolResult> {
         // also see man glob: https://man7.org/linux/man-pages/man1/find.1.html
         // also see gnu findutils: https://www.gnu.org/software/findutils/manual/find.html
 
@@ -551,10 +549,6 @@ impl Tool for GlobFileTool {
         let mut matches = read_dir_recursively(&search_root, match_kind, Some(matcher)).await;
 
         matches.truncate(100);
-        // glob file don't dry, but should display something
-        if ctx.dry {
-            println!("glob pattern {} in {} get {} results", input.pattern, search_root.display(), matches.len());
-        }
         let mut result = String::new();
         result.push_str("---\n");
         writeln!(&mut result, "Glob pattern {} in {} get {} results.", input.pattern, search_root.display(), matches.len())?;
@@ -564,7 +558,7 @@ impl Tool for GlobFileTool {
                 r#match.mtime.strftime("%Y-%m-%d %H:%M:%S"), r#match.metadata.len() as f64 / 1024.0)?;
         }
         result.truncate(result.trim_ascii_end().len());
-        Ok(Some(ToolRunResult::text(result)))
+        Ok(ctx.make_text_result(result))
     }
 }
 
@@ -592,9 +586,10 @@ impl Tool for GrepFileTool {
                 "A pattern with no \"/\" matches the basename at any depth (find -name); include a separator to anchor the depth (find -path). ",
                 "Use \"{pattern1,pattern2}\" for alternatives, e.g. \"{package.json,src/**.ts,docs}\". "))),
         ], &["pattern"]),
+        readonly: true,
     };
     type Input = GrepFileInput;
-    async fn run(ctx: ToolRunContext<'_>, input: GrepFileInput) -> Result<Option<ToolRunResult>> {
+    async fn run(ctx: ToolRunContext<'_>, input: GrepFileInput) -> Result<ToolResult> {
         // also see https://www.man7.org/linux/man-pages/man1/grep.1.html
         // if you was reading glob and expecting some specifications for the pattern here, don't forget the "re" in "grep" is regular expression
 
@@ -662,12 +657,6 @@ impl Tool for GrepFileTool {
         match_paths.sort_unstable();
         match_paths.dedup();
 
-        // grep is read-only, but should display something in dry run
-        if ctx.dry {
-            println!("grep pattern {} in {} get {} matches in {} files",
-                input.pattern, base_path.display(), matches.len(), match_paths.len());
-        }
-
         let mut result = String::new();
         result.push_str("---\n");
         writeln!(&mut result, "Grep pattern {} in {} get {} matches in {} files.",
@@ -684,6 +673,6 @@ impl Tool for GrepFileTool {
             for file_path in &files { writeln!(&mut result, "{}", file_path.display())?; }
         } */
         result.truncate(result.trim_ascii_end().len());
-        Ok(Some(ToolRunResult::text(result)))
+        Ok(ctx.make_text_result(result))
     }
 }

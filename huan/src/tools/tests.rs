@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, Duration};
 use rand::RngExt;
 
+use crate::logger::Logger;
 use crate::session::ToolResultContentBlock;
 use super::*;
 use super::fs::*;
@@ -39,10 +40,10 @@ impl TestWorkspace {
     }
 
     fn ctx(&self) -> ToolRunContext<'_> {
-        ToolRunContext { workspace: &self.path, api_key: None, dry: false }
+        ToolRunContext { logger: Logger::empty(), workspace: &self.path, api_key: None, dry: false, tools: &[], tool_use_id: "id" }
     }
     fn dry_ctx(&self) -> ToolRunContext<'_> {
-        ToolRunContext { workspace: &self.path, api_key: None, dry: true }
+        ToolRunContext { logger: Logger::empty(), workspace: &self.path, api_key: None, dry: true, tools: &[], tool_use_id: "id" }
     }
 
     fn write(&self, relative: &str, content: &str) {
@@ -87,7 +88,7 @@ async fn read_file() {
             let result = ReadFileTool::run(
                 $workspace.ctx(),
                 ReadFileInput{ path: $path.to_string(), limit: None, offset: None },
-            ).await.expect("unexpected error").expect("not dry");
+            ).await.expect("unexpected error");
             assert_eq!(result.content.len(), 1);
             let ToolResultContentBlock::Text{ value } = &result.content[0] else { panic!("unexpected non text result") };
             assert_eq!(*value, $expect);
@@ -96,7 +97,7 @@ async fn read_file() {
             let result = ReadFileTool::run(
                 $workspace.ctx(),
                 ReadFileInput{ path: $path.to_string(), limit: $limit, offset: $offset },
-            ).await.expect("unexpected error").expect("not dry");
+            ).await.expect("unexpected error");
             assert_eq!(result.content.len(), 1);
             let ToolResultContentBlock::Text{ value } = &result.content[0] else { panic!("unexpected non text result") };
             assert_eq!(*value, $expect);
@@ -166,7 +167,7 @@ async fn write_file() {
             let result = WriteFileTool::run(
                 $workspace.ctx(),
                 WriteFileInput{ path: $path.to_string(), content: $content.to_string() },
-            ).await.expect("unexpected error").expect("not dry");
+            ).await.expect("unexpected error");
             assert_eq!(result.content.len(), 1);
             let ToolResultContentBlock::Text{ value } = &result.content[0] else { panic!("unexpected non text result") };
             assert_eq!(*value, $expect);
@@ -179,11 +180,10 @@ async fn write_file() {
             assert_eq!(result, $expect);
         }};
         ($workspace:expr, expect dry write($path:expr, $content:expr) to be noop) => {{
-            let result = WriteFileTool::run(
+            WriteFileTool::run(
                 $workspace.dry_ctx(),
                 WriteFileInput{ path: $path.to_string(), content: $content.to_string() },
             ).await.expect("unexpected error");
-            assert!(result.is_none());
         }};
     }
 
@@ -238,7 +238,7 @@ async fn edit_file() {
                 $workspace.ctx(),
                 EditFileInput{ path: $path.to_string(), edits: $edits.iter()
                     .map(|(old, new)| Replacement { old: old.to_string(), new: new.to_string() }).collect() },
-            ).await.expect("unexpected error").expect("not dry");
+            ).await.expect("unexpected error");
             assert_eq!(result.content.len(), 1);
             let ToolResultContentBlock::Text{ value } = &result.content[0] else { panic!("unexpected non text result") };
             assert_eq!(*value, $expect);
@@ -252,12 +252,11 @@ async fn edit_file() {
             assert_eq!(result, $expect);
         }};
         ($workspace:expr, expect dry edit($path:expr, $edits:expr) to be noop) => {{
-            let result = EditFileTool::run(
+            EditFileTool::run(
                 $workspace.dry_ctx(),
                 EditFileInput{ path: $path.to_string(), edits: $edits.iter()
                     .map(|(old, new)| Replacement { old: old.to_string(), new: new.to_string() }).collect() },
             ).await.expect("unexpected error");
-            assert!(result.is_none());
         }};
     }
 
@@ -331,7 +330,7 @@ async fn run_shell() {
             let result = RunShellTool::run(
                 $workspace.ctx(),
                 RunShellInput{ command: $command.to_string(), description: "test".to_string(), timeout: None },
-            ).await.expect("unexpected error").expect("not dry");
+            ).await.expect("unexpected error");
             assert_eq!(result.content.len(), 1);
             let ToolResultContentBlock::Text{ value } = &result.content[0] else { panic!("unexpected non text result") };
             assert_eq!(*value, $expect);
@@ -340,7 +339,7 @@ async fn run_shell() {
             let result = RunShellTool::run(
                 $workspace.ctx(),
                 RunShellInput{ command: $command.to_string(), description: "test".to_string(), timeout: Some($timeout) },
-            ).await.expect("unexpected error").expect("not dry");
+            ).await.expect("unexpected error");
             assert_eq!(result.content.len(), 1);
             let ToolResultContentBlock::Text{ value } = &result.content[0] else { panic!("unexpected non text result") };
             assert_eq!(*value, $expect);
@@ -354,11 +353,10 @@ async fn run_shell() {
         //     assert_eq!(result, $expect);
         // }};
         ($workspace:expr, expect dry shell($command:expr) to be noop) => {{
-            let result = RunShellTool::run(
+            RunShellTool::run(
                 $workspace.dry_ctx(),
                 RunShellInput{ command: $command.to_string(), description: "test".to_string(), timeout: None },
             ).await.expect("unexpected error");
-            assert!(result.is_none());
         }};
     }
 
@@ -491,7 +489,7 @@ async fn glob_files() {
         let result = GlobFileTool::run(
             workspace.ctx(),
             GlobFileInput{ path: path.map(|p| p.to_string()), pattern: pattern.to_string() }
-        ).await.expect("unexpected error").expect("not dry");
+        ).await.expect("unexpected error");
         assert_eq!(result.content.len(), 1);
         let ToolResultContentBlock::Text{ value: actual } = &result.content[0] else { panic!("unexpected non text result") };
         let actual_lines = actual.lines().collect::<Vec<_>>();
@@ -561,7 +559,7 @@ async fn glob_files() {
         let result = GlobFileTool::run(
             workspace.ctx(),
             GlobFileInput{ path: None, pattern: "a.ts".to_string() },
-        ).await.expect("unexpected error").expect("not dry");
+        ).await.expect("unexpected error");
         assert_eq!(result.content.len(), 1);
         let ToolResultContentBlock::Text{ value } = &result.content[0] else { panic!("unexpected non text result") };
         assert_eq!(*value, format!(
@@ -658,7 +656,7 @@ async fn glob_files() {
     let result = GlobFileTool::run(
         workspace.ctx(),
         GlobFileInput{ path: None, pattern: "*.txt".to_string() },
-    ).await.expect("unexpected error").expect("not dry");
+    ).await.expect("unexpected error");
     let ToolResultContentBlock::Text{ value } = &result.content[0] else { panic!("unexpected non text result") };
     let lines = value.lines().collect::<Vec<_>>();
     assert_eq!(lines.len(), 103);
@@ -688,7 +686,7 @@ async fn grep_files() {
                 path: path.map(|p| p.to_string()),
                 include: include.map(|p| p.to_string()),
             },
-        ).await.expect("unexpected error").expect("not dry");
+        ).await.expect("unexpected error");
         assert_eq!(result.content.len(), 1);
         let ToolResultContentBlock::Text{ value: actual } = &result.content[0] else { panic!("unexpected non text result") };
         let actual_lines = actual.lines().collect::<Vec<_>>();
@@ -844,7 +842,7 @@ async fn grep_files() {
     let result = GrepFileTool::run(
         workspace.ctx(),
         GrepFileInput{ pattern: "match".to_string(), path: None, include: None },
-    ).await.expect("unexpected error").expect("unexpected dry");
+    ).await.expect("unexpected error");
     let ToolResultContentBlock::Text{ value } = &result.content[0] else { panic!("unexpected non text result") };
     let actual_lines = value.lines().collect::<Vec<_>>();
     assert_eq!(actual_lines.len(), 204);

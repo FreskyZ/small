@@ -6,7 +6,7 @@ use serde::ser::SerializeMap as _;
 
 use super::MAX_CONTENT_BYTES;
 use super::schema::{ToolDefinition, JsonSchema};
-use super::schema::{ToolRunContext, ToolRunResult, Tool};
+use super::schema::{ToolRunContext, ToolResult, Tool};
 
 // access web by search and fetch
 
@@ -84,9 +84,10 @@ impl Tool for WebSearchTool {
             ("original-question", JsonSchema::string("The user's original question that triggered the search, to improve query understanding.")),
             ("need-content", JsonSchema::bool("Whether to return page content in content.")),
         ], &["query"]),
+        readonly: true,
     };
     type Input = WebSearchInput;
-    async fn run(ctx: ToolRunContext<'_>, input: WebSearchInput) -> Result<Option<ToolRunResult>> {
+    async fn run(ctx: ToolRunContext<'_>, input: WebSearchInput) -> Result<ToolResult> {
 
         if input.query.trim().is_empty() {
             bail!("query cannot be empty");
@@ -108,10 +109,11 @@ impl Tool for WebSearchTool {
             }
         }
         let Some(api_key) = ctx.api_key.as_ref() else {
-            println!("web search {}", input.query);
             bail!("missing api key for web search service");
         };
-        if ctx.dry { return Ok(None); }
+        if ctx.dry {
+            return Ok(ctx.make_text_result(format!("dry web search {}", input.query)));
+        }
 
         let url = reqwest::Url::parse("https://api.deepseek.com/v1/tools/search")?;
         // unwrap: the new() include builder().build().unwrap()
@@ -140,8 +142,8 @@ impl Tool for WebSearchTool {
         }
         // no need to be strict on result shape, return raw text if failed to parse
         let Ok(search_results) = serde_json::from_str::<WebSearchResults>(&response_body) else {
-            return Ok(Some(ToolRunResult::text(format!(
-                "---\nWeb search returned results with unexpected format.\n---\n{}", response_body.trim()))));
+            return Ok(ctx.make_text_result(format!(
+                "---\nWeb search returned results with unexpected format.\n---\n{}", response_body.trim())));
         };
 
         let mut text_result = String::new();
@@ -175,7 +177,7 @@ impl Tool for WebSearchTool {
             text_result.push_str("---\n");
         }
         text_result.truncate(text_result.trim_ascii_end().len());
-        Ok(Some(ToolRunResult::text(text_result)))
+        Ok(ctx.make_text_result(text_result))
     }
 }
 
@@ -197,9 +199,10 @@ impl Tool for WebFetchTool {
         input_schema: JsonSchema::object(&[
             ("url", JsonSchema::string("The page URL to fetch.")),
         ], &["url"]),
+        readonly: true,
     };
     type Input = WebFetchInput;
-    async fn run(ctx: ToolRunContext<'_>, input: WebFetchInput) -> Result<Option<ToolRunResult>> {
+    async fn run(ctx: ToolRunContext<'_>, input: WebFetchInput) -> Result<ToolResult> {
 
         if input.url.is_empty() {
             bail!("url cannot be empty");
@@ -212,8 +215,7 @@ impl Tool for WebFetchTool {
             bail!("missing api key for web fetch service");
         };
         if ctx.dry {
-            println!("web fetch {}", input.url);
-            return Ok(None);
+            return Ok(ctx.make_text_result(format!("dry web fetch {}", input.url)));
         }
 
         let url = reqwest::Url::parse("https://api.deepseek.com/v1/tools/fetch")?;
@@ -244,8 +246,8 @@ impl Tool for WebFetchTool {
         }
         // no need to be strict on result shape, return raw text if failed to parse
         let Ok(fetch_result) = serde_json::from_str::<WebFetchResult>(&response_body) else {
-            return Ok(Some(ToolRunResult::text(format!(
-                "---\nWeb fetch returned results with unexpected format.\n---\n{}", response_body.trim()))));
+            return Ok(ctx.make_text_result(format!(
+                "---\nWeb fetch returned results with unexpected format.\n---\n{}", response_body.trim())));
         };
         let mut text_result = String::new();
         text_result.push_str("---\n");
@@ -261,6 +263,6 @@ impl Tool for WebFetchTool {
         writeln!(&mut text_result, "content: {}", normalize_text!(fetch_content))?;
 
         text_result.truncate(text_result.trim_ascii_end().len());
-        Ok(Some(ToolRunResult::text(text_result)))
+        Ok(ctx.make_text_result(text_result))
     }
 }

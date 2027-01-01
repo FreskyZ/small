@@ -5,7 +5,7 @@ use anyhow::{bail, Result, Context as _};
 use serde::Deserialize;
 
 use super::schema::{ToolDefinition, JsonSchema, JsonSchemaBase};
-use super::schema::{ToolRunContext, ToolRunResult, Tool};
+use super::schema::{ToolRunContext, ToolResult, Tool};
 
 // files-api is a confusing name, so to make it distinguishable with tools::fs, call this...
 // ...more fs!
@@ -83,9 +83,10 @@ impl Tool for DeepseekFileUploadTool {
                 std::range::RangeInclusive{ start: 3600, last: 2_592_000 },
             )),
         ], &["path"]),
+        readonly: false,
     };
     type Input = DeepseekFileUploadInput;
-    async fn run(ctx: ToolRunContext<'_>, input: DeepseekFileUploadInput) -> Result<Option<ToolRunResult>> {
+    async fn run(ctx: ToolRunContext<'_>, input: DeepseekFileUploadInput) -> Result<ToolResult> {
 
         if input.path.is_empty() {
             bail!("path cannot be empty");
@@ -118,9 +119,10 @@ impl Tool for DeepseekFileUploadTool {
             .with_context(|| format!("failed to read file {}", file_path.display()))?;
 
         if ctx.dry {
-            println!("will upload file {}, purpose {:?}, max-age {:?}",
-                file_path.display(), input.purpose, input.max_age);
-            return Ok(None);
+            return Ok(ctx.make_text_result(format!(
+                "will upload file {}, purpose {:?}, max-age {:?}",
+                file_path.display(), input.purpose, input.max_age,
+            )));
         }
 
         let mut form = reqwest::multipart::Form::new();
@@ -143,8 +145,9 @@ impl Tool for DeepseekFileUploadTool {
         let response_body = send_files_request(request, "upload file").await?;
 
         let Ok(file) = serde_json::from_str::<DeepseekFileEntry>(&response_body) else {
-            return Ok(Some(ToolRunResult::text(format!(
-                "---\nDeepseek Files API returned unexpected format.\n---\n{}", response_body.trim()))));
+            return Ok(ctx.make_text_result(format!(
+                "---\nDeepseek Files API returned unexpected format.\n---\n{}", response_body.trim(),
+            )));
         };
         let mut text_result = String::new();
         text_result.push_str("---\nFile uploaded\n---\n");
@@ -152,7 +155,7 @@ impl Tool for DeepseekFileUploadTool {
 
         // trim end inplace
         text_result.truncate(text_result.trim_ascii_end().len());
-        Ok(Some(ToolRunResult::text(text_result)))
+        Ok(ctx.make_text_result(text_result))
     }
 }
 
@@ -190,9 +193,10 @@ impl Tool for DeepseekFilesListTool {
                 r#enum: DEEPSEEK_FILES_PURPOSES,
             })),
         ], &[]),
+        readonly: true,
     };
     type Input = DeepseekFilesListInput;
-    async fn run(ctx: ToolRunContext<'_>, input: DeepseekFilesListInput) -> Result<Option<ToolRunResult>> {
+    async fn run(ctx: ToolRunContext<'_>, input: DeepseekFilesListInput) -> Result<ToolResult> {
 
         // clippy wants !(1..=1000).contains(&count)
         // the dots and parenthese is very annoying to read and write,
@@ -212,8 +216,7 @@ impl Tool for DeepseekFilesListTool {
             bail!("missing api key for files api");
         };
         if ctx.dry {
-            println!("list files {:?}", input);
-            return Ok(None);
+            return Ok(ctx.make_text_result(format!("list files {:?}", input)));
         }
 
         let mut query = Vec::<(&str, String)>::new();
@@ -231,8 +234,8 @@ impl Tool for DeepseekFilesListTool {
         let response_body = send_files_request(request, "list files").await?;
 
         let Ok(file_list) = serde_json::from_str::<DeepseekFilesListResult>(&response_body) else {
-            return Ok(Some(ToolRunResult::text(
-                format!("---\nDeepseek Files API returned unexpected format.\n---\n{}", response_body.trim()))));
+            return Ok(ctx.make_text_result(
+                format!("---\nDeepseek Files API returned unexpected format.\n---\n{}", response_body.trim())));
         };
         let mut text_result = String::new();
         text_result.push_str("---\n");
@@ -245,7 +248,7 @@ impl Tool for DeepseekFilesListTool {
             text_result.push_str("---\n");
         }
         text_result.truncate(text_result.trim_ascii_end().len());
-        Ok(Some(ToolRunResult::text(text_result)))
+        Ok(ctx.make_text_result(text_result))
     }
 }
 
@@ -263,9 +266,10 @@ impl Tool for DeepseekFileInfoTool {
         input_schema: JsonSchema::object(&[
             ("file-id", JsonSchema::string("The id of the file, e.g. file-api-xxxxxxxxxxxxxxxx.")),
         ], &["file-id"]),
+        readonly: true,
     };
     type Input = DeepseekFileIdInput;
-    async fn run(ctx: ToolRunContext<'_>, input: DeepseekFileIdInput) -> Result<Option<ToolRunResult>> {
+    async fn run(ctx: ToolRunContext<'_>, input: DeepseekFileIdInput) -> Result<ToolResult> {
 
         if input.file_id.is_empty() {
             bail!("file-id cannot be empty");
@@ -274,8 +278,7 @@ impl Tool for DeepseekFileInfoTool {
             bail!("missing api key for files api");
         };
         if ctx.dry {
-            println!("retrieve file info {}", input.file_id);
-            return Ok(None);
+            return Ok(ctx.make_text_result(format!("retrieve file info {}", input.file_id)));
         }
 
         let client = reqwest::Client::new();
@@ -287,15 +290,15 @@ impl Tool for DeepseekFileInfoTool {
         let response_body = send_files_request(request, "retrieve file info").await?;
 
         let Ok(file) = serde_json::from_str::<DeepseekFileEntry>(&response_body) else {
-            return Ok(Some(ToolRunResult::text(format!(
-                "---\nDeepseek Files API returned unexpected format.\n---\n{}", response_body.trim()))));
+            return Ok(ctx.make_text_result(format!(
+                "---\nDeepseek Files API returned unexpected format.\n---\n{}", response_body.trim())));
         };
         let mut text_result = String::new();
         text_result.push_str("---\nFile info\n---\n");
         write_deepseek_files_entry(&mut text_result, &file)?;
 
         text_result.truncate(text_result.trim_ascii_end().len());
-        Ok(Some(ToolRunResult::text(text_result)))
+        Ok(ctx.make_text_result(text_result))
     }
 }
 
@@ -314,9 +317,10 @@ impl Tool for DeepseekFileDeleteTool {
         input_schema: JsonSchema::object(&[
             ("file-id", JsonSchema::string("The id of the file to delete, e.g. file-api-xxxxxxxxxxxxxxxx.")),
         ], &["file-id"]),
+        readonly: false,
     };
     type Input = DeepseekFileIdInput;
-    async fn run(ctx: ToolRunContext<'_>, input: DeepseekFileIdInput) -> Result<Option<ToolRunResult>> {
+    async fn run(ctx: ToolRunContext<'_>, input: DeepseekFileIdInput) -> Result<ToolResult> {
 
         if input.file_id.is_empty() {
             bail!("file-id cannot be empty");
@@ -325,8 +329,7 @@ impl Tool for DeepseekFileDeleteTool {
             bail!("missing api key for files api");
         };
         if ctx.dry {
-            println!("delete file {}", input.file_id);
-            return Ok(None);
+            return Ok(ctx.make_text_result(format!("delete file {}", input.file_id)));
         }
 
         let client = reqwest::Client::new();
@@ -338,13 +341,13 @@ impl Tool for DeepseekFileDeleteTool {
         let response_body = send_files_request(request, "delete file").await?;
 
         let Ok(result) = serde_json::from_str::<DeepseekFileDeleteResult>(&response_body) else {
-            return Ok(Some(ToolRunResult::text(
-                format!("---\nDeepseek Files API returned unexpected format.\n---\n{}", response_body.trim()))));
+            return Ok(ctx.make_text_result(
+                format!("---\nDeepseek Files API returned unexpected format.\n---\n{}", response_body.trim())));
         };
         if result.deleted {
-            Ok(Some(ToolRunResult::text(format!("Deleted file {}.", result.id))))
+            Ok(ctx.make_text_result(format!("Deleted file {}.", result.id)))
         } else {
-            Ok(Some(ToolRunResult::text(format!("File {} was not deleted: {}", result.id, response_body.trim()))))
+            Ok(ctx.make_text_result(format!("File {} was not deleted: {}", result.id, response_body.trim())))
         }
     }
 }

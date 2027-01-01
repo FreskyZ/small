@@ -7,7 +7,7 @@ use tokio::io::AsyncReadExt as _;
 
 use super::MAX_CONTENT_BYTES;
 use super::schema::{ToolDefinition, JsonSchema};
-use super::schema::{ToolRunContext, ToolRunResult, Tool};
+use super::schema::{ToolRunContext, ToolResult, Tool};
 
 // the shell tool
 // // why do many agents call this terminal tool? an cli application is not a pseudo terminal
@@ -111,13 +111,13 @@ impl Tool for RunShellTool {
                 std::range::RangeInclusive { start: 1, last: 86400 })),
             ("description", JsonSchema::string("Provide a description to use when the agent prompt user for approval or later to diagnostic unexpected errors.")),
         ], &["command", "description"]),
+        readonly: false,
     };
     type Input = RunShellInput;
-    async fn run(ctx: ToolRunContext<'_>, input: RunShellInput) -> Result<Option<ToolRunResult>> {
+    async fn run(ctx: ToolRunContext<'_>, input: RunShellInput) -> Result<ToolResult> {
 
         if ctx.dry {
-            println!("run command {} cwd {}", input.command, ctx.workspace.display());
-            return Ok(None);
+            return Ok(ctx.make_text_result(format!("dry run command {} cwd {}", input.command, ctx.workspace.display())));
         }
         let timeout = input.timeout.unwrap_or(DEFAULT_TIMEOUT);
         if timeout == 0 {
@@ -208,6 +208,6 @@ impl Tool for RunShellTool {
         }
         // trim inplace
         result.truncate(result.trim_ascii_end().len());
-        Ok(Some(ToolRunResult::text(result)))
+        Ok(ctx.make_text_result(result))
     }
 }

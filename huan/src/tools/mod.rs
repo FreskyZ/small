@@ -1,8 +1,6 @@
 use anyhow::Result;
 use crate::agent::AgentContext;
 use crate::session::{ContentBlock, Message, MessageId, Role, ToolResult, ToolResultContentBlock, ToolUse};
-use schema::{Tool, ToolRunContext, ToolRunResult, JsonSchema};
-pub use schema::ToolDefinition; // why can you use ToolDefinition variables when it is not reexported and schema is not pub?
 
 // tool definitions and handlers
 
@@ -14,6 +12,10 @@ mod more_fs;
 
 #[cfg(test)]
 mod tests;
+
+use schema::{Tool, ToolRunContext, JsonSchema};
+// why can you use ToolDefinition variables when it was not reexported and schema was not pub?
+pub use schema::ToolDefinition;
 
 // arbitrary 100k length limit that arbitrarily used in many places
 const MAX_CONTENT_BYTES: usize = 100_000;
@@ -28,31 +30,36 @@ const MAX_CONTENT_BYTES: usize = 100_000;
 // // so the good-old look-like-sync-code explicit match based dynamic dispatch is really easy to write and understand
 
 // no category for this meta tool, so put it here
-const SEARCH_TOOLS_DEFINITION: &ToolDefinition = &ToolDefinition {
-    name: "search_tools",
-    description: "Search the tool catalog for tools that can help with the user's request.",
-    input_schema: JsonSchema::object(&[
-        ("query", JsonSchema::string("search query")),
-    ], &["query"]),
-};
 #[derive(serde::Deserialize)]
 struct SearchToolsInput {
     query: String,
 }
-fn search_tools(ctx: &AgentContext, tool_use_id: String, input: SearchToolsInput) -> ToolResult {
-    // try simply search each keywords by name or description str.contains
-    // it seems work for now, good, read keyword matches write tool,
-    // change to tooldefinition.keywords instead of match .description if this is really useful in future
-    let keywords = input.query.split_ascii_whitespace().collect::<Vec<_>>();
-    let candidates = ctx.request_config.tools.iter().filter(|t| !t.state.is_loaded()).collect::<Vec<_>>();
-    if candidates.is_empty() {
-        return ToolResult::text(tool_use_id, "All tools loaded, no tool to search.".to_string());
+struct SearchToolsTool;
+impl Tool for SearchToolsTool {
+    const DEFINITION: &ToolDefinition = &ToolDefinition {
+        name: "search_tools",
+        description: "Search the tool catalog for tools that can help with the user's request.",
+        input_schema: JsonSchema::object(&[
+            ("query", JsonSchema::string("search query")),
+        ], &["query"]),
+        readonly: true,
+    };
+    type Input = SearchToolsInput;
+    async fn run(ctx: ToolRunContext<'_>, input: Self::Input) -> Result<ToolResult> {
+        // try simply search each keywords by name or description str.contains
+        // it seems work for now, good, read keyword matches write tool,
+        // change to tooldefinition.keywords instead of match .description if this is really useful in future
+        let keywords = input.query.split_ascii_whitespace().collect::<Vec<_>>();
+        let candidates = ctx.tools.iter().filter(|t| !t.state.is_loaded()).collect::<Vec<_>>();
+        if candidates.is_empty() {
+            anyhow::bail!("All tools loaded, no tool to search.");
+        }
+        let matches = candidates.into_iter()
+            .filter(|t| keywords.iter().any(|k| t.definition.name.contains(k))
+                || keywords.iter().any(|k| t.definition.description.contains(k)))
+            .map(|t| ToolResultContentBlock::ToolReference { name: t.definition.name.to_string() }).collect();
+        Ok(ctx.make_result(matches))
     }
-    let matches = candidates.into_iter()
-        .filter(|t| keywords.iter().any(|k| t.definition.name.contains(k))
-            || keywords.iter().any(|k| t.definition.description.contains(k)))
-        .map(|t| ToolResultContentBlock::ToolReference { name: t.definition.name.to_string() }).collect();
-    ToolResult { id: tool_use_id, content: matches, metadata: Vec::new() }
 }
 
 macro_rules! declare_tools {
@@ -61,20 +68,21 @@ macro_rules! declare_tools {
             $(
                 <$tool>::DEFINITION,
             )+
-            SEARCH_TOOLS_DEFINITION,
         ];
-        async fn dispatch(ctx: ToolRunContext<'_>, name: &str, input: &serde_json::Value) -> Option<ToolRunResult> {
+        async fn dispatch(ctx: ToolRunContext<'_>, name: &str, input: &serde_json::Value) -> Result<ToolResult, String> {
             match name {
                 $(
                     name if name == <$tool>::DEFINITION.name => match serde_json::from_value(input.clone()) {
                         Ok(input) => match <$tool>::run(ctx, input).await {
                             // normal result is here
-                            Ok(result) => result,
+                            Ok(result) => Ok(result),
                             // let-else don't have e if you think that looks better
-                            Err(e) => Some(ToolRunResult::text(format!("Error: {}", e))),
+                            Err(e) => Err(format!("Error: {}", e)),
                         },
                         // let-else don't have e if you think that looks better
-                        Err(e) => Some(ToolRunResult::text(format!("Error: failed to parse input: {}", e))),
+                        // this is for schema error, json syntax error is rejected by assistant message receiving
+                        // or session file parsing
+                        Err(e) => Err(format!("Error: failed to parse input: {}", e)),
                     },
                 )+
                 _ => unreachable!("nowadays you need error in request builder to make unknown tool go to here"),
@@ -95,53 +103,47 @@ declare_tools!{
     more_fs::DeepseekFilesListTool,
     more_fs::DeepseekFileInfoTool,
     more_fs::DeepseekFileDeleteTool,
+    SearchToolsTool,
+}
+
+async fn run_once(ctx: &AgentContext, block: &ToolUse) -> ToolResult {
+    let runcx = ToolRunContext{
+        logger: ctx.logger.clone(),
+        workspace: &ctx.workspace,
+        api_key: Some(&ctx.api_key),
+        dry: ctx.dry,
+        tools: &ctx.request_config.tools,
+        tool_use_id: &block.id,
+    };
+    match dispatch(runcx, &block.name, &block.input).await {
+        Ok(result) => result,
+        Err(error) => ToolResult {
+            id: block.id.clone(),
+            content: vec![ToolResultContentBlock::Text { value: error }],
+            metadata: Vec::new(),
+        },
+    }
 }
 
 pub async fn run(ctx: &AgentContext, blocks: &[&ToolUse]) -> Result<Option<Message>> {
 
-    let search_tools_results = blocks.iter()
-        .filter(|b| b.name == SEARCH_TOOLS_DEFINITION.name)
-        .map(|block| match serde_json::from_value(block.input.clone()) {
-            Ok(input) => search_tools(ctx, block.id.clone(), input),
-            Err(e) => ToolResult::text(block.id.clone(), format!("Error: failed to parse input: {}", e)),
-        }).collect::<Vec<_>>();
-
-    let mut sequence_results = Vec::new();
-    for block in blocks.iter().filter(|b|
-        // these are very long, if you change name to const associate they can matches!
-        b.name == fs::WriteFileTool::DEFINITION.name
-        || b.name == fs::EditFileTool::DEFINITION.name
-        || b.name == shell::RunShellTool::DEFINITION.name)
-    {
-        let runcx = ToolRunContext{ workspace: &ctx.workspace, api_key: Some(&ctx.api_key), dry: ctx.dry };
-        let result = dispatch(runcx, &block.name, &block.input).await;
-        sequence_results.push(result.map(|r| ToolResult{ id: block.id.clone(), content: r.content, metadata: r.metadata }));
+    let mut results = Vec::new();
+    // unwrap: can you send an invalid tool name here?
+    if blocks.iter().any(|b| !ALL_DEFINITIONS.iter().find(|d| d.name == b.name).unwrap().readonly) {
+        // if any non readonly, run all in sequence
+        for block in blocks {
+            results.push(run_once(ctx, *block).await);
+        }
+    } else {
+        // else run all in parallel
+        results = futures::future::join_all(blocks.iter().map(|block| run_once(ctx, *block))).await;
     }
-
-    // oh, function without Result need join_all not try_join_all
-    let parallel_results = futures::future::join_all(blocks.iter()
-        .filter(|b| b.name != SEARCH_TOOLS_DEFINITION.name
-            && b.name != fs::WriteFileTool::DEFINITION.name
-            && b.name != fs::EditFileTool::DEFINITION.name
-            && b.name != shell::RunShellTool::DEFINITION.name)
-        .map(async |block| {
-            let runcx = ToolRunContext{ workspace: &ctx.workspace, api_key: Some(&ctx.api_key), dry: ctx.dry };
-            let result = dispatch(runcx, &block.name, &block.input).await;
-            result.map(|r| ToolResult{ id: block.id.clone(), content: r.content, metadata: r.metadata })
-        })).await;
-
-    let mut results = search_tools_results.into_iter()
-        // flatten: Option is an Iterator, flat iterated item (inner value) into result iterator
-        // I think this reduces readability when you stare at this and wonder where is the nested iterator
-        .chain(sequence_results.into_iter().flatten())
-        .chain(parallel_results.into_iter().flatten()).collect::<Vec<_>>();
     // recover order, not sure whether llm api require this, but this also improves readability
     results.sort_unstable_by_key(|r| blocks.iter().position(|b| b.id == r.id));
 
     if ctx.dry {
-        // result is not none mean handler return before dry run return, maybe error
         for result in results {
-            println!("tool return before dry: {}: {:?}", result.id, result.content);
+            println!("dry result: {}: {:?}", result.id, result.content);
         }
         return Ok(None);
     }

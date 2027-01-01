@@ -3,18 +3,12 @@ use anyhow::Result;
 use serde::{Serialize, Serializer};
 use serde::ser::SerializeMap as _;
 
+use crate::agent::ToolAndState;
+use crate::logger::Logger;
+pub use crate::session::ToolResult;
 use crate::session::ToolResultContentBlock;
 
 // tool schema include json schema and trait that include name, json schema, types and handle functions
-
-#[derive(Debug, Serialize, PartialEq)]
-pub struct ToolDefinition {
-    pub name: &'static str,
-    // this is optional, but I guess you should not do that or else the model will imagine a description
-    pub description: &'static str,
-    // but for now this is plain json value
-    pub input_schema: JsonSchema,
-}
 
 // json schema specification https://json-schema.org/specification
 // specification repository https://github.com/json-schema-org/json-schema-spec
@@ -140,21 +134,44 @@ impl JsonSchema {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub struct ToolDefinition {
+    pub name: &'static str,
+    // this is optional, but I guess you should not do that or else the model will imagine a description
+    pub description: &'static str,
+    // but for now this is plain json value
+    pub input_schema: JsonSchema,
+    // many tools are read only tools and may be default approved
+    pub readonly: bool,
+}
+
+
 pub struct ToolRunContext<'a> {
+    #[allow(dead_code)] // TODO remove
+    pub logger: Logger,
     pub workspace: &'a Path,
     // currently all these web services use api key
     pub api_key: Option<&'a str>,
     pub dry: bool,
+    // search tools tool need this
+    pub tools: &'a [ToolAndState],
+    pub tool_use_id: &'a str,
 }
+impl<'a> ToolRunContext<'a> {
 
-#[derive(Debug)]
-pub struct ToolRunResult {
-    pub content: Vec<ToolResultContentBlock>,
-    pub metadata: Vec<(String, serde_json::Value)>,
-}
-impl ToolRunResult {
-    pub fn text(value: String) -> Self {
-        Self { content: vec![ToolResultContentBlock::Text { value }], metadata: Vec::new() }
+    pub fn make_result(&self, content: Vec<ToolResultContentBlock>) -> ToolResult {
+        ToolResult {
+            id: self.tool_use_id.to_string(),
+            content,
+            metadata: Vec::new(),
+        }
+    }
+    pub fn make_text_result(&self, value: String) -> ToolResult {
+        ToolResult {
+            id: self.tool_use_id.to_string(),
+            content: vec![ToolResultContentBlock::Text{ value }],
+            metadata: Vec::new(),
+        }
     }
 }
 
@@ -162,7 +179,5 @@ impl ToolRunResult {
 pub trait Tool {
     const DEFINITION: &ToolDefinition;
     type Input;
-    // return None for dry run
-    // if you have collected metadata before dry run check, just print them inside if dry
-    async fn run(ctx: ToolRunContext<'_>, input: Self::Input) -> Result<Option<ToolRunResult>>;
+    async fn run(ctx: ToolRunContext<'_>, input: Self::Input) -> Result<ToolResult>;
 }
