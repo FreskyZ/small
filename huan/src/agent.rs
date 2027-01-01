@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
-use serde::ser::SerializeMap;
+use crate::logger::Logger;
 use crate::session::{ContentBlock, Message, MessageId, Messages, Thinking, ToolResultContentBlock};
 use crate::cortex::FileContent;
 use crate::tools::{ALL_DEFINITIONS, ToolDefinition};
@@ -36,22 +36,9 @@ pub struct ToolAndState {
     pub definition: &'static ToolDefinition,
     pub state: ToolState,
 }
-// no need for description and input schema in this serialization
-impl serde::Serialize for ToolAndState {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: serde::Serializer {
-        let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("name", self.definition.name)?;
-        map.serialize_entry("state", match self.state {
-            ToolState::NotLazy => "not-lazy",
-            ToolState::LazyLoaded => "lazy-not-loaded",
-            ToolState::LazyNotLoaded => "lazy-loaded",
-        })?;
-        map.end()
-    }
-}
 
 // filled version of crate::session::RequestConfig
-#[derive(Debug, PartialEq, Clone, serde::Serialize)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct RequestConfig {
     pub model: String,
     pub thinking: Thinking,
@@ -59,6 +46,7 @@ pub struct RequestConfig {
     pub tools: Vec<ToolAndState>,
 }
 pub struct AgentContext {
+    pub logger: Logger,
     pub base_url: String,
     pub api_key: String,
     pub dry: bool,

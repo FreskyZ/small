@@ -669,13 +669,9 @@ impl Serialize for RequestConfig {
 // flatten header+extra, note that serde flatten don't support ordered map types like vec<(string, string)>
 impl Serialize for ResponseMetadata {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
-        let mut map = serializer.serialize_map(
-            Some(6 + self.headers.len() + self.additional.len()))?;
+        let mut map = serializer.serialize_map(Some(6 + self.additional.len()))?;
         map.serialize_entry("start-time", &self.start_time)?;
         map.serialize_entry("status-code", &self.status_code)?;
-        for (key, value) in &self.headers {
-            map.serialize_entry(&format!("header-{}", key), value)?;
-        }
         map.serialize_entry("complete-time", &self.complete_time)?;
         map.serialize_entry("model", &self.model)?;
         map.serialize_entry("provider-message-id", &self.provider_message_id)?;
@@ -819,12 +815,6 @@ impl<'de> DeserializeSeed<'de> for MessageDeserializeSeed {
     type Value = Message;
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error> where D: Deserializer<'de> {
         deserializer.deserialize_map(MessageDeserializeVisitor(self))
-    }
-}
-
-impl Serialize for MessageId {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
-        serializer.serialize_u64(self.get() as u64)
     }
 }
 

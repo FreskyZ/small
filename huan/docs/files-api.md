@@ -55,7 +55,7 @@ assistant 2>1:
   - kind: tool-use
     id: upload-1
     name: deepseek-files-upload
-    input: '{"path": "assets/report.pdf", "purpose": "text_recognition"}'
+    input: { path: assets/report.pdf, purpose: text_recognition }
 ```
 
 Run it with `--not-dry` (the default is a dry run, which prints what would be uploaded but does not call
@@ -81,7 +81,7 @@ user 3>2:
       id: file-api-xxxxxxxxxxxxxxxx
       filename: report.pdf
       bytes: 1048576
-      created-at: 1762790000 (Some(2025-11-10T15:53:20Z))
+      created-at: 1762790000 (2025-11-10T15:53:20Z)
       purpose: text_recognition
 ```
 
@@ -99,13 +99,13 @@ assistant 2>1:
   - kind: tool-use
     id: upload-1
     name: deepseek-files-upload
-    input: '{"path": "assets/screenshot.png"}'
+    input: { path: assets/screenshot.png }
 ```
 
 To give the uploaded file a limited lifetime, pass `max-age` in seconds:
 
 ```yaml
-    input: '{"path": "assets/temp.png", "max-age": 3600}'
+    input: { path: assets/temp.png, max-age: 3600 }
 ```
 
 If the API response does not match the expected file object shape, the tool returns the raw response body
@@ -162,7 +162,7 @@ assistant 2>1:
   - kind: tool-use
     id: list-1
     name: deepseek-files-list
-    input: '{"purpose": "text_recognition", "limit": 5, "order": "desc"}'
+    input: { purpose: text_recognition, limit: 5, order: desc }
 ```
 
 Example tool result:
@@ -176,7 +176,7 @@ last-id: file-api-xxxxxxxxxxxxxxxx
 id: file-api-xxxxxxxxxxxxxxxx
 filename: report.pdf
 bytes: 1048576
-created-at: 1762790000 (Some(2025-11-10T15:53:20Z))
+created-at: 1762790000 (2025-11-10T15:53:20Z)
 purpose: text_recognition
 ---
 ```
@@ -187,7 +187,7 @@ Retrieve info for a file:
   - kind: tool-use
     id: info-1
     name: deepseek-files-info
-    input: '{"file-id": "file-api-xxxxxxxxxxxxxxxx"}'
+    input: { file-id: file-api-xxxxxxxxxxxxxxxx }
 ```
 
 Delete a file:
@@ -196,7 +196,7 @@ Delete a file:
   - kind: tool-use
     id: delete-1
     name: deepseek-files-delete
-    input: '{"file-id": "file-api-xxxxxxxxxxxxxxxx"}'
+    input: { file-id: file-api-xxxxxxxxxxxxxxxx }
 ```
 
 The delete tool result is `Deleted file file-api-xxxxxxxxxxxxxxxx.` on success.

@@ -149,8 +149,6 @@ pub struct RequestConfig {
 pub struct ResponseMetadata {
     pub start_time: jiff::Timestamp,
     pub status_code: usize,
-    // include some not constant header values in case they are useful
-    pub headers: Vec<(String, String)>,
     // response stream complete time
     pub complete_time: jiff::Timestamp,
     pub model: String,
@@ -237,7 +235,8 @@ impl Messages {
     pub fn get(&self, message_id: MessageId) -> Option<&Message> {
         self.0.get(message_id.get()).and_then(|m| m.as_ref())
     }
-    pub fn len(&self) -> usize {
+    // not actual message count
+    pub fn sparse_length(&self) -> usize {
         self.0.len()
     }
     pub fn iter(&self) -> impl Iterator<Item = &Message> {

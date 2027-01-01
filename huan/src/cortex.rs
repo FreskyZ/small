@@ -904,25 +904,6 @@ pub async fn run(ctx: &AgentContext) -> Result<Option<Message>> {
         }
     }
 
-    let mut noticeable_headers = Vec::new();
-    for (name, value) in response.headers() {
-        // to include unexpected headers, filter by exclude known boring headers
-        if matches!(name.as_str(),
-            | "server"
-            | "vary"
-            | "access-control-allow-credentials"
-            | "strict-transport-security"
-            | "x-content-type-options"
-            | "cache-control"
-        ) {
-            continue;
-        }
-        match value.to_str() {
-            Ok(value) => noticeable_headers.push((name.to_string(), value.to_string())),
-            Err(error) => noticeable_headers.push((name.to_string(), format!("{:?}: {}", value.as_bytes(), error))),
-        }
-    }
-
     let mut stream = response.bytes_stream();
     let mut parser = EventStreamParser::new();
     let mut integrator = ResponseIntegrator::new();
@@ -931,7 +912,7 @@ pub async fn run(ctx: &AgentContext) -> Result<Option<Message>> {
     while let Some(chunk) = stream.next().await {
         let Ok(chunk) = chunk else { println!("failed to ? a chunk?"); continue };
         raw_chunks.push(String::from_utf8_lossy(chunk.as_ref()).into_owned());
-        parser.push(chunk);
+        parser.push(chunk.as_ref());
         while let Some(event) = parser.pull()? {
             integrator.push(event);
         }
@@ -950,7 +931,7 @@ pub async fn run(ctx: &AgentContext) -> Result<Option<Message>> {
 
     let response_data = integrator.data;
     // if you can always maintain session.messages max index == max message id, use this is enough for new id
-    let result_message_id = MessageId::new(ctx.messages.len()).unwrap();
+    let result_message_id = MessageId::new(ctx.messages.sparse_length()).unwrap();
 
     let complete_usage = serde_json::to_string(&response_data.usage.1)?;
     let mut additional = Vec::new();
@@ -969,7 +950,6 @@ pub async fn run(ctx: &AgentContext) -> Result<Option<Message>> {
         response_metadata: Some(ResponseMetadata {
             start_time,
             status_code: status.as_u16() as usize,
-            headers: noticeable_headers,
             complete_time,
             model: response_data.model,
             provider_message_id: response_data.message_id,

@@ -1431,7 +1431,7 @@ fn test_read_error_request_config() {
 fn run_validation_case(messages: Vec<Message>, expect_sparse_message_ids: Vec<usize>, expect_errors: Vec<&str>) {
     let (actual_session, actual_errors) = super::parse::validate("original_value",
         super::parse::SessionDeserializeResult { name: String::new(), workspace: None, messages });
-    assert_eq!(actual_session.messages.len(), expect_sparse_message_ids.len(),
+    assert_eq!(actual_session.messages.sparse_length(), expect_sparse_message_ids.len(),
         "sparse message length not same, {:?}", actual_session.messages);
     for (actual_message, expect_message_id) in actual_session.messages.0.iter().zip(expect_sparse_message_ids) {
         let actual_message_id = actual_message.as_ref().map(|m| m.id.get()).unwrap_or(0);
@@ -1740,7 +1740,6 @@ fn test_write() {
     assistant_message.response_metadata = Some(ResponseMetadata {
         start_time: jiff::Timestamp::new(1798542447, 0).unwrap(),
         status_code: 200,
-        headers: Vec::new(),
         complete_time: jiff::Timestamp::new(1798542475, 0).unwrap(),
         model: "deepseek-v4.1-pro".to_string(),
         provider_message_id: "message-id".to_string(),

@@ -1,5 +1,4 @@
 use super::*;
-use bytes::Bytes;
 
 #[test]
 fn test_build_response() {
@@ -29,7 +28,7 @@ fn test_build_response() {
         b"event: message_stop\n",
         br#"data: {"type":"message_stop"}"#,
         b"\n\n",
-    ].map(Bytes::from_static) {
+    ] {
         parser.push(chunk);
         while let Some(event) = parser.pull().expect("parser pull failed") {
             builder.push(event);
@@ -357,7 +356,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":
 event: message_stop
 data: {"type":"message_stop"}
 
-"###].map(Bytes::from_static) {
+"###] {
         parser.push(chunk);
         while let Some(event) = parser.pull().expect("parser pull failed") {
             builder.push(event);

@@ -1,12 +1,13 @@
 #![allow(dead_code)] // TODO remove
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
+use bytes::Bytes;
 use serde::Serialize;
-use serde_json::Value;
+use serde::ser::SerializeMap;
 use crate::agent::RequestConfig;
-use crate::session::MessageId;
+use crate::session::{MessageId, ToolResult, ToolUse};
 
 // Append-only JSONL logger for a single `huan run` invocation.
 //
@@ -17,106 +18,125 @@ use crate::session::MessageId;
 // - event-specific fields
 
 // a closed event kind is currently enough for this program
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(tag = "event", rename_all = "kebab-case")]
-pub enum Event {
+#[derive(Debug, Clone)]
+pub enum Event<'a> {
     // you need this rename all to rename fields in variant?
-    #[serde(rename_all = "kebab-case")]
     RunStart {
-        session_file_path: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        message_id: Option<usize>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        fork_message_id: Option<usize>,
-        dry: bool,
+        session_file_path: &'a Path,
+        command: &'a super::RunCommand,
     },
-    #[serde(rename_all = "kebab-case")]
     SessionLoaded {
-        name: String,
-        // workspace setting in session, not resolved workspace
-        #[serde(skip_serializing_if = "Option::is_none")]
-        workspace: Option<String>,
+        name: &'a str,
+        workspace: Option<&'a Path>,
         message_count: usize,
     },
-    WorkspaceResolved { path: PathBuf },
-    ThreadResolved { thread: Vec<MessageId> },
-    // TODO tool definition later appeared as complete request object, so omit here
-    RequestConfigResolved { value: RequestConfig },
+    WorkspaceResolved(&'a Path),
+    ThreadResolved(&'a [MessageId]),
+    RequestConfigResolved(&'a RequestConfig),
     LlmRequest {
         url: String,
-        // TODO exclude authorization headers
-        headers: Vec<(String, String)>,
-        body: serde_json::Value,
+        // currently this only use static str
+        headers: &'a [(&'static str, &'static str)],
+        request_body: &'a serde_json::Value,
     },
     LlmResponseHeader {
         status: u16,
-        headers: Vec<(String, String)>,
+        headers: Vec<(&'a str, &'a str)>,
     },
     // throttled response chunks
-    LlmResponseChunk { chunks: Vec<String> },
-    // byte stream error or is not utf8, ignore and continue
-    ByteStreamError { message: String },
-    // event stream parse error, ignore and continue
-    EventStreamError { message: String },
+    // TODO how is this look like
+    LlmResponseChunk(&'a [Bytes]),
     // response message integration error, ignore and continue
-    ResponseIntegrationError { message: String },
+    IntegrationError(String),
     // response metadata mostly come from response header, so no information here
     LlmResponseEnd,
-    #[serde(rename_all = "kebab-case")]
-    ToolRunStart {
-        message_id: MessageId,
-        tool_use_id: String,
-        name: String,
-        // serialized json
-        input: String,
-    },
-    #[serde(rename_all = "kebab-case")]
-    ToolRunEnd {
-        message_id: MessageId,
-        tool_use_id: String,
-        name: String,
-        // string or serialized json for non plain string
-        content: String,
-        metadata: Vec<(String, Value)>,
-    },
-    #[serde(rename_all = "kebab-case")]
+    ToolRunStart(&'a ToolUse),
+    ToolRunEnd(&'a ToolResult),
     ToolHttpRequest {
-        message_id: MessageId,
         tool_use_id: String,
         name: String,
         url: String,
         headers: Vec<(String, String)>,
         body: serde_json::Value,
     },
-    #[serde(rename_all = "kebab-case")]
     ToolHttpResponse {
-        message_id: MessageId,
         tool_use_id: String,
         name: String,
         status: u16,
         headers: Vec<(String, String)>,
         body: String,
     },
-    MessageProduced {
-        // Same YAML text form that is appended to the session file.
-        message: String,
-    },
-    #[serde(rename_all = "kebab-case")]
+    // Same YAML text form that is appended to the session file.
+    MessageProduced(&'a str),
     SessionCommitted {
-        session_file_path: PathBuf,
+        session_file_path: &'a Path,
         message_id: MessageId,
     },
     // currently may be end-turn, canceled, incomplete-tool-result-completion, error?
-    RunEnd { result: String },
+    RunEnd { kind: String },
+    // there will always be some time you need this
+    Other(String),
+    // citical error that ends the program
+    CriticalError(String),
 }
 
-#[derive(Serialize)]
-struct Record {
+struct Record<'a> {
     seq: u64,
     ts: jiff::Timestamp,
-    #[serde(flatten)]
-    event: Event,
+    event: Event<'a>,
 }
+
+// considering session text repr and llm api use long custom impl to avoid detail conflict,
+// should not append a derive(serialize) for logger which is not as important as text repr and api,
+// this also makes the already very long type definition simpler
+
+impl<'a> Serialize for Record<'a> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: serde::Serializer {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("seq", &self.seq)?;
+        map.serialize_entry("ts", &self.ts)?;
+        match self.event {
+            Event::RunStart { session_file_path, command } => {
+                map.serialize_entry("session-file-path", session_file_path)?;
+                // TODO what's this look like without serde skip serializing if
+                map.serialize_entry("message-id", &command.message_id)?;
+                map.serialize_entry("fork-message-id", &command.fork_message_id)?;
+                map.serialize_entry("dry", &!command.not_dry)?;
+                if let Some(base_url) = &command.base_url {
+                    map.serialize_entry("base-url", base_url)?;
+                }
+            },
+            _ => todo!(),
+        }
+        map.end()
+    }
+}
+
+// // this is not same as serialize into text repr, that serialize json
+// // this is not same as serialize into conversation api, that have a type
+// impl Serialize for ToolUse {
+//     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: serde::Serializer {
+//         let mut map = serializer.serialize_map(Some(3))?;
+//         map.serialize_entry("id", &self.id)?;
+//         map.serialize_entry("name", &self.name)?;
+//         map.serialize_entry("input", &self.input)?;
+//         map.end()
+//     }
+// }
+
+// // no need for description and input schema in this serialization
+// impl serde::Serialize for ToolAndState {
+//     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: serde::Serializer {
+//         let mut map = serializer.serialize_map(None)?;
+//         map.serialize_entry("name", self.definition.name)?;
+//         map.serialize_entry("state", match self.state {
+//             ToolState::NotLazy => "not-lazy",
+//             ToolState::LazyLoaded => "lazy-not-loaded",
+//             ToolState::LazyNotLoaded => "lazy-loaded",
+//         })?;
+//         map.end()
+//     }
+// }
 
 struct State {
     next_seq: u64,
@@ -147,9 +167,11 @@ impl Logger {
         })
     }
 
+    #[cfg(test)] // currently not used outside test
     pub fn empty() -> Self {
         Self { state: None }
     }
+    #[allow(dead_code)] // currently not used outside test
     pub fn is_enabled(&self) -> bool {
         let Some(state) = &self.state else { return false };
         let guard = match state.lock() {
@@ -200,6 +222,7 @@ impl Logger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct TestDir {
@@ -244,16 +267,18 @@ mod tests {
         assert!(logger.is_enabled());
 
         logger.log(Event::RunStart {
-            session_file_path: "/tmp/session.yml".to_string(),
-            message_id: Some(2),
-            fork_message_id: None,
-            dry: false,
+            session_file_path: &Path::new("/tmp/session.yml"),
+            command: &crate::RunCommand {
+                message_id: Some(2),
+                fork_message_id: None,
+                not_dry: false,
+                base_url: None,
+            },
         });
         logger.log(Event::LlmResponseChunk {
-            chunks: vec!["data: {\"type\":\"ping\"}\n\ndata: line1\ndata: line2\n\n".to_string()],
+            chunks: &["data: {\"type\":\"ping\"}\n\ndata: line1\ndata: line2\n\n".into()],
         });
         logger.log(Event::ToolHttpResponse {
-            message_id: MessageId::new(2).unwrap(),
             tool_use_id: "toolu_1".to_string(),
             name: "web-fetch".to_string(),
             status: 200,
@@ -293,22 +318,22 @@ mod tests {
         // but don't really validate all fields, that's not meaningful
         let events = [
             Event::RunStart {
-                session_file_path: "/tmp/session.yml".to_string(),
+                session_file_path: &Path::new("/tmp/session.yml"),
                 message_id: Some(2),
                 fork_message_id: None,
                 dry: false,
             },
             Event::SessionLoaded {
-                name: "session name".to_string(),
-                workspace: None,
+                name: "session name",
+                workspace: &None,
                 message_count: 2,
             },
-            Event::WorkspaceResolved { path: PathBuf::from("/tmp/w") },
+            Event::WorkspaceResolved { path: &Path::new("/tmp/w") },
             Event::ThreadResolved {
-                thread: vec![MessageId::new(2).unwrap(), MessageId::new(3).unwrap()]
+                thread: &[MessageId::new(2).unwrap(), MessageId::new(3).unwrap()]
             },
             Event::RequestConfigResolved {
-                value: RequestConfig {
+                value: &RequestConfig {
                     model: "deepseek-flash".to_string(),
                     thinking: crate::session::Thinking::Switch(true),
                     title_suggestion: false,
@@ -322,35 +347,30 @@ mod tests {
             },
             Event::LlmRequest {
                 url: "https://example.test/v1/messages".to_string(),
-                headers: vec![("content-type".to_string(), "application/json".to_string())],
-                body: serde_json::json!({"model": "deepseek-flash", "stream": true}),
+                headers: &[("content-type", "application/json")],
+                request_body: &serde_json::json!({"model": "deepseek-flash", "stream": true}),
             },
             Event::LlmResponseHeader {
                 status: 200,
-                headers: vec![("content-type".to_string(), "text/event-stream".to_string())],
+                headers: vec![("content-type", "text/event-stream")],
             },
             Event::LlmResponseChunk {
-                chunks: vec!["data: {}\n\n".to_string()],
+                chunks: &["data: {}\n\n".into()],
             },
-            Event::ByteStreamError { message: "failed to ? a chunk?".to_string() },
-            Event::EventStreamError { message: "event.type is not same as data.type?".to_string() },
-            Event::ResponseIntegrationError { message: "multiple start event?".to_string() },
+            Event::IntegrationError { message: "multiple start event?".to_string() },
             Event::LlmResponseEnd,
             Event::ToolRunStart {
-                message_id: MessageId::new(100).unwrap(),
                 tool_use_id: "toolu_1".to_string(),
                 name: "read".to_string(),
                 input: "{}".to_string(),
             },
             Event::ToolRunEnd {
-                message_id: MessageId::new(100).unwrap(),
                 tool_use_id: "toolu_1".to_string(),
                 name: "read".to_string(),
                 content: "read result: ...".to_string(),
                 metadata: vec![("key".to_string(), serde_json::json!(1))],
             },
             Event::ToolHttpRequest {
-                message_id: MessageId::new(100).unwrap(),
                 tool_use_id: "toolu_2".to_string(),
                 name: "web-fetch".to_string(),
                 url: "https://api.deepseek.com/v1/tools/search".to_string(),
@@ -358,7 +378,6 @@ mod tests {
                 body: serde_json::json!({ "file-name": "file-name.txt" }),
             },
             Event::ToolHttpResponse {
-                message_id: MessageId::new(100).unwrap(),
                 tool_use_id: "toolu_2".to_string(),
                 name: "web-fetch".to_string(),
                 status: 200,
@@ -366,13 +385,13 @@ mod tests {
                 body: "{}".to_string(),
             },
             Event::MessageProduced {
-                message: "id: 3\nrole: assistant\n".to_string(),
+                message: "id: 3\nrole: assistant\n",
             },
             Event::SessionCommitted {
-                session_file_path: PathBuf::from("/tmp/session.yml"),
+                session_file_path: &Path::new("/tmp/session.yml"),
                 message_id: MessageId::new(3).unwrap(),
             },
-            Event::RunEnd{ result: "end-turn".to_string() },
+            Event::RunEnd{ kind: "end-turn".to_string() },
         ];
         let expected = [
             "run-start",
@@ -385,7 +404,7 @@ mod tests {
             "llm-response-chunk",
             "byte-stream-error",
             "event-stream-error",
-            "response-integration-error",
+            "integration-error",
             "llm-response-end",
             "tool-run-start",
             "tool-run-end",
@@ -412,7 +431,7 @@ mod tests {
     fn empty_logger_do_nothing() {
         let logger = Logger::empty();
         assert!(!logger.is_enabled());
-        logger.log(Event::WorkspaceResolved { path: PathBuf::new() });
+        logger.log(Event::WorkspaceResolved { path: &Path::new("") });
         assert!(!logger.is_enabled());
     }
 
@@ -440,10 +459,10 @@ mod tests {
             }))),
         };
         assert!(logger.is_enabled());
-        logger.log(Event::ByteStreamError { message: String::new() });
+        logger.log(Event::Other(String::new()));
         assert!(!logger.is_enabled());
-        logger.log(Event::EventStreamError { message: String::new() });
-        logger.log(Event::ResponseIntegrationError { message: String::new() });
+        logger.log(Event::Other(String::new()));
+        logger.log(Event::IntegrationError { message: String::new() });
         assert_eq!(writes.load(Ordering::SeqCst), 1);
         assert!(!logger.is_enabled());
     }
@@ -459,7 +478,6 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 for index in 0..25 {
                     logger.log(Event::ToolRunStart {
-                        message_id: MessageId::new(1).unwrap(),
                         tool_use_id: format!("tool-{}-{}", worker, index),
                         name: "bash".to_string(),
                         input: format!("{{\"command\": \"{}\" }}", "x".repeat(256)),

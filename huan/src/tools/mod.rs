@@ -154,7 +154,7 @@ pub async fn run(ctx: &AgentContext, blocks: &[&ToolUse]) -> Result<Option<Messa
         current_message.id
     } else {
         // if you can always maintain session.messages max index == max message id, use this is enough for new id
-        MessageId::new(ctx.messages.len()).unwrap()
+        MessageId::new(ctx.messages.sparse_length()).unwrap()
     };
     Ok(Some(Message {
         id: result_message_id,

@@ -1,5 +1,5 @@
 use anyhow::Result;
-use bytes::{BufMut as _, Bytes, BytesMut};
+use bytes::{BufMut as _, BytesMut};
 
 #[cfg(test)]
 mod tests;
@@ -57,8 +57,8 @@ impl EventStreamParser {
         }
     }
 
-    pub fn push(&mut self, bytes: Bytes) {
-        self.buffer.extend_from_slice(&bytes);
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buffer.extend_from_slice(bytes);
     }
     // only return event.data as llm apis do not use id and type properties
     // no expected error yet, still return Result in case needed in future
