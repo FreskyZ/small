@@ -264,7 +264,7 @@ async fn try_run(logger: Logger, session_file_path: PathBuf, command: RunCommand
             }
         }
         let result_message_text = result_message.to_string()?;
-        ctx.logger.log(Event::MessageProduced(&result_message_text));
+        ctx.logger.log(Event::NewMessage(&result_message_text));
 
         ctx.session_text.push('\n');
         ctx.session_text.push_str(&result_message_text);

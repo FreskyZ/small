@@ -315,7 +315,7 @@ impl<'a> Serialize for ToolResultContentBlockSerializeHelper<'a> {
     }
 }
 
-struct ToolResultContentSerializeHelper<'a>(&'a [ToolResultContentBlock]);
+pub struct ToolResultContentSerializeHelper<'a>(pub &'a [ToolResultContentBlock]);
 
 impl<'a> Serialize for ToolResultContentSerializeHelper<'a> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {

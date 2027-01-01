@@ -759,7 +759,7 @@ impl ResponseIntegrator {
             _ if !self.started =>
                 raise!("{}: unexpected event {} before message_start", event.data, delta_kind),
             ResponseDelta::ContentStart { index, block } => {
-                println!("\nblock_start {} {:?}", index, block);
+                // println!("\nblock_start {} {:?}", index, block);
                 // check completed first, should not insert if is in completed list while not in active list
                 if self.completed_blocks.contains_key(&index) {
                     raise!("{}: block {} started after completed", event.data, index);
@@ -778,22 +778,22 @@ impl ResponseIntegrator {
                 match (delta, block) {
                     // std string is not rope, cannot merge 2 owned string together without copy
                     (ContentBlockDelta::Text{ text }, ContentBlock::Text { value, .. }) => {
-                        print!("{}", text); value.push_str(&text);
+                        value.push_str(&text);
                     },
                     (ContentBlockDelta::Thinking{ thinking }, ContentBlock::Thinking{ value, .. }) => {
-                        print!("{}", thinking); value.push_str(&thinking);
+                        value.push_str(&thinking);
                     },
                     (ContentBlockDelta::Signature{ signature: signature_delta }, ContentBlock::Thinking{ signature, .. }) => {
-                        print!("{}", signature_delta); signature.push_str(&signature_delta);
+                        signature.push_str(&signature_delta);
                     },
                     (ContentBlockDelta::ToolUse{ input }, ContentBlock::ToolUse{..}) => {
-                        print!("{}", input); self.json_builders.entry(index).or_default().push_str(&input);
+                        self.json_builders.entry(index).or_default().push_str(&input);
                     },
                     (delta, block) => raise!("{}: block delta type mismatch? {:?}, {:?}", event.data, delta, block),
                 }
             },
             ResponseDelta::ContentStop{ index } => {
-                println!("\nblock_stop {}", index);
+                // println!("\nblock_stop {}", index);
                 let Some(mut block) = self.active_blocks.remove(&index) else {
                     // return: cannot continue if cannot find target block to manipulate
                     raise!("{}: block {} stopped before started?", event.data, index); return;
@@ -865,8 +865,6 @@ pub async fn run(ctx: &AgentContext) -> Result<Option<Message>> {
     let path_name = path_name.to_str().ok_or_else(|| anyhow::anyhow!("failed to create request url?"))?;
     url.set_path(path_name);
 
-    if ctx.dry { return Ok(None); }
-
     let use_files_api = ctx.thread.iter()
         .any(|id| ctx.messages.get(*id).unwrap().content.iter()
         .any(|b| matches!(b, ContentBlock::Attachment(b) if b.file_id.is_some())));
@@ -881,6 +879,8 @@ pub async fn run(ctx: &AgentContext) -> Result<Option<Message>> {
     let request = request
         .bearer_auth(&ctx.api_key)
         .json(&AgentContextSerializeHelper(ctx)).build()?;
+
+    if ctx.dry { return Ok(None); }
     let start_time = jiff::Timestamp::now().round(jiff::Unit::Second).unwrap_or_default();
     let response = client.execute(request).await?;
 

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 // in memory session structure
 
-mod parse;
+pub mod parse;
 
 #[cfg(test)]
 pub mod tests;
