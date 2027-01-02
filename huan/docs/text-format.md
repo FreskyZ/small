@@ -86,7 +86,7 @@ A message object is a map with these keys:
   - `tools`: a list of tool names, e.g. `tools: [read, write, shell]`
   - `lazy-tools`: a list of deferred tool names, which should not overlap with `tools`
   - `title-suggestion`: a minor DeepSeek API extension to suggest a title for the current conversation
-- <!-- `stop`: mark thread as aborted so no need to explicitly filter out -->
+- `stop`: mark leaf message as stopped to exclude the message from thread resolving
 - `metadata`: arbitrary metadata. The program writes response information to generated assistant messages
   (actual model used, creation time, token usage, stop reason), but does not read this key on existing messages
 

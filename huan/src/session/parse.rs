@@ -729,18 +729,20 @@ impl<'de> DeserializeVisitor<'de> for MessageDeserializeVisitor {
         let mut content = None;
         let mut request_config = None;
         let mut system_message_ids = None;
+        let mut stop = None;
         while let Some(key) = map.next_key::<&str>()? {
             match key {
                 "content" => content = Some(map.next_value_seed(MessageContentDeserializeSeed(self.0.role))?),
                 "system" if self.0.role.is_user() =>
                     system_message_ids = Some(map.next_value_seed(SystemMessageIdsDeserializeSeed)?),
                 "request" if self.0.role.is_user() => request_config = Some(map.next_value()?),
+                "stop" if !self.0.role.is_system() => stop = Some(map.next_value()?),
                 // currently no need to read additional information of existing messages
                 "metadata" => { map.next_value::<IgnoredAny>()?; }
                 other => return Err(DeserializeError::unknown_field(other, match self.0.role {
                     Role::System => &["content", "metadata"],
-                    Role::User => &["content", "system", "request", "metadata"],
-                    Role::Assistant => &["content", "metadata"],
+                    Role::User => &["content", "system", "request", "metadata", "stop"],
+                    Role::Assistant => &["content", "metadata", "stop"],
                 })),
             }
         }
@@ -771,9 +773,10 @@ impl<'de> DeserializeVisitor<'de> for MessageDeserializeVisitor {
             nz_ids
         } else { Vec::new() };
 
+        let stop = stop.unwrap_or(false);
         let MessageDeserializeSeed{ role, id, parent_id } = self.0;
         // cannot spread with different type: ..self.0
-        Ok(Message{ role, id, parent_id, system_message_ids, content, request_config, response_metadata: None })
+        Ok(Message{ role, id, parent_id, system_message_ids, content, request_config, response_metadata: None, stop })
     }
 }
 #[derive(Clone)]
@@ -833,7 +836,8 @@ impl<'a> Serialize for MessageSerializeHelper<'a> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
         let size = 1
             + if self.0.request_config.is_some() { 1 } else { 0 }
-            + if self.0.response_metadata.is_some() { 1 } else { 0 };
+            + if self.0.response_metadata.is_some() { 1 } else { 0 }
+            + if self.0.stop { 1 } else { 0 };
         let mut map = serializer.serialize_map(Some(size))?;
         map.serialize_entry("content", &MessageContentSerializeHelper(&self.0.content))?;
         if self.0.system_message_ids.len() == 1 {
@@ -854,6 +858,9 @@ impl<'a> Serialize for MessageSerializeHelper<'a> {
         }
         if let Some(response_metadata) = &self.0.response_metadata {
             map.serialize_entry("metadata", response_metadata)?;
+        }
+        if self.0.stop {
+            map.serialize_entry("stop", &true)?;
         }
         map.end()
     }
@@ -1002,6 +1009,12 @@ pub fn validate(original_value: &str, deserialize_result: SessionDeserializeResu
             let Some(parent_message) = messages.get(current_id) else { break };
             path.push(current_id);
             next_id = parent_message.parent_id;
+        }
+    }
+    // 2.4. stop flag only on leaf message
+    for message in messages.iter() {
+        if message.stop && messages.iter().any(|o| o.parent_id == Some(message.id)) {
+            raise!("message[{}]: cannot set stop flag to non leaf message", message.id);
         }
     }
 

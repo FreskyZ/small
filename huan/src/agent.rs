@@ -72,7 +72,9 @@ pub fn get_thread(messages: &Messages, indicate_message_id: Option<usize>, fork_
         let Some(message) = messages.get(message_id) else { bail!("fork message id {} not found", message_id) };
         // input message id may be a system message
         if message.role.is_system() || message.is_complete_turn() {
-            bail!("fork message id must be user message or incomplete assistant message");
+            bail!("fork message must be user message or incomplete assistant message");
+        } else if message.stop {
+            bail!("fork message cannot have stop flag");
         }
         // and the current known segment of thread is the message id
         vec![message_id]
@@ -101,7 +103,7 @@ pub fn get_thread(messages: &Messages, indicate_message_id: Option<usize>, fork_
                 // unwrap: node is always valid
                 let message = messages.get(node).unwrap();
                 // walk though message tree start from non-system message will not result in system message
-                if !message.is_complete_turn() { candidates.push(path); }
+                if !message.is_complete_turn() && !message.stop { candidates.push(path); }
             }
         }
         let given = if indicate_message_id.is_some() { " given thread indicator message id" } else { "" };

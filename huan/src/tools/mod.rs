@@ -165,5 +165,6 @@ pub async fn run(ctx: &AgentContext, blocks: &[&ToolUse]) -> Result<Option<Messa
         content: results.into_iter().map(ContentBlock::ToolResult).collect(),
         request_config: None,
         response_metadata: None,
+        stop: false,
     }))
 }

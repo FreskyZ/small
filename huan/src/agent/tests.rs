@@ -66,7 +66,7 @@ fn test_get_thread() {
     case!([
         make!(message user 1, content: [make!(text "1")]),
         make!(message assistant 2>1, content: [make!(text "2")]),
-    ] fork 2 to error "fork message id must be user message or incomplete assistant message");
+    ] fork 2 to error "fork message must be user message or incomplete assistant message");
 
     // tool-use thread without tool result is incomplete
     case!([
@@ -174,7 +174,7 @@ fn test_get_thread() {
     case!([
         make!(message system 1, content: [make!(text "sys")]),
         make!(message user 2, content: [make!(text "2")], system: [1]),
-    ] fork 1 to error "fork message id must be user message or incomplete assistant message");
+    ] fork 1 to error "fork message must be user message or incomplete assistant message");
 
     // invalid and missing message ids
     case!([
@@ -189,6 +189,42 @@ fn test_get_thread() {
     case!([
         make!(message user 1, content: [make!(text "1")]),
     ] fork 9 to error "fork message id 9 not found");
+
+    // stopped user leaf is excluded from thread resolving
+    case!([
+        make!(message user 1, content: [make!(text "1")], stop),
+    ] to error "cannot determine which thread to run because all threads are completed");
+
+    // stopped assistant leaf is excluded from thread resolving
+    case!([
+        make!(message user 1, content: [make!(text "1")]),
+        make!(message assistant 2>1, content: [make!(text "2")], stop),
+    ] to error "cannot determine which thread to run because all threads are completed");
+
+    // stopped branch does not conflict with active branch
+    case!([
+        make!(message user 1, content: [make!(text "1")], stop),
+        make!(message user 2, content: [make!(text "2")]),
+    ] to be [2]);
+    case!([
+        make!(message user 1, content: [make!(text "1")]),
+        make!(message assistant 2>1, content: [make!(use "call-1": "read-file")], stop),
+        make!(message assistant 3>1, content: [make!(use "call-2": "read-file")]),
+    ] to be [1, 3]);
+
+    // thread indicator ignores stopped leaf branch
+    case!([
+        make!(message user 1, content: [make!(text "1")], stop),
+    ] message 1 to error "cannot determine which thread to run given thread indicator message id because all threads are completed");
+
+    // stopped message cannot be forked
+    case!([
+        make!(message user 1, content: [make!(text "1")], stop),
+    ] fork 1 to error "fork message cannot have stop flag");
+    case!([
+        make!(message user 1, content: [make!(text "1")]),
+        make!(message assistant 2>1, content: [make!(use "call-1": "read-file")], stop),
+    ] fork 2 to error "fork message cannot have stop flag");
 
     // sparse message ids
     case!([

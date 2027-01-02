@@ -192,18 +192,22 @@ macro_rules! make {
     (role assistant) => (crate::session::Role::Assistant);
     // message
     (message $role:ident $id:literal, content: [$($block:expr),+$(,)?]) =>
-        (make!(@message $role, $id, None, [$($block),+], None, Vec::new()));
+        (make!(@message $role, $id, None, [$($block),+], None, Vec::new(), false));
     (message $role:ident $id:literal>$pid:literal, content: [$($block:expr),+$(,)?]) =>
-        (make!(@message $role, $id, Some(make!(id $pid)), [$($block),+], None, Vec::new()));
+        (make!(@message $role, $id, Some(make!(id $pid)), [$($block),+], None, Vec::new(), false));
     (message $role:ident $id:literal, content: [$($block:expr),+$(,)?], request: $request:expr) =>
-        (make!(@message $role, $id, None, [$($block),+], Some($request), Vec::new()));
+        (make!(@message $role, $id, None, [$($block),+], Some($request), Vec::new(), false));
     (message $role:ident $id:literal>$pid:literal, content: [$($block:expr),+$(,)?], request: $request:expr) =>
-        (make!(@message $role, $id, Some(make!(id $pid)), [$($block),+], Some($request), Vec::new()));
+        (make!(@message $role, $id, Some(make!(id $pid)), [$($block),+], Some($request), Vec::new(), false));
     (message $role:ident $id:literal, content: [$($block:expr),+$(,)?], system: [$($sid:literal),*$(,)?]) =>
-        (make!(@message $role, $id, None, [$($block),+], None, vec![$(make!(id $sid)),*]));
+        (make!(@message $role, $id, None, [$($block),+], None, vec![$(make!(id $sid)),*], false));
     (message $role:ident $id:literal>$pid:literal, content: [$($block:expr),+$(,)?], system: [$($sid:literal),*$(,)?]) =>
-        (make!(@message $role, $id, Some(make!(id $pid)), [$($block),+], None, vec![$(make!(id $sid)),*]));
-    (@message $role:ident, $id:literal, $pid:expr, [$($block:expr),+$(,)?], $request:expr, $system:expr) => (crate::session::Message {
+        (make!(@message $role, $id, Some(make!(id $pid)), [$($block),+], None, vec![$(make!(id $sid)),*], false));
+    (message $role:ident $id:literal, content: [$($block:expr),+$(,)?], stop) =>
+        (make!(@message $role, $id, None, [$($block),+], None, Vec::new(), true));
+    (message $role:ident $id:literal>$pid:literal, content: [$($block:expr),+$(,)?], stop) =>
+        (make!(@message $role, $id, Some(make!(id $pid)), [$($block),+], None, Vec::new(), true));
+    (@message $role:ident, $id:literal, $pid:expr, [$($block:expr),+$(,)?], $request:expr, $system:expr, $stop:expr) => (crate::session::Message {
         id: make!(id $id),
         parent_id: $pid,
         system_message_ids: $system,
@@ -211,6 +215,7 @@ macro_rules! make {
         content: vec![$($block),+],
         request_config: $request,
         response_metadata: None,
+        stop: $stop,
     });
     (session $name:literal: [$($message:expr,)+]) => (crate::session::tests::make_session($name, None, vec![$($message,)+]));
 }
@@ -314,6 +319,38 @@ fn test_read_basic() {
         make!(message system 1, content: [make!(text "system line 1\nsystem line 2")]),
         make!(message user 2, content: [make!(text "streamed text")]),
         make!(message assistant 3>2, content: [make!(text "answer")]),
+    ]));
+
+    // stop flag is parsed and defaults to false
+    read_case!([
+        "name: stop flag",
+        "user 1:",
+        "  content: stopped",
+        "  stop: true",
+    ] to be make!(session "stop flag": [
+        make!(message user 1, content: [make!(text "stopped")], stop),
+    ]));
+    read_case!([
+        "name: explicit false stop flag",
+        "user 1:",
+        "  content: question",
+        "assistant 2>1:",
+        "  content: answer",
+        "  stop: false",
+    ] to be make!(session "explicit false stop flag": [
+        make!(message user 1, content: [make!(text "question")]),
+        make!(message assistant 2>1, content: [make!(text "answer")]),
+    ]));
+    read_case!([
+        "name: stopped assistant",
+        "user 1:",
+        "  content: question",
+        "assistant 2>1:",
+        "  content: partial",
+        "  stop: true",
+    ] to be make!(session "stopped assistant": [
+        make!(message user 1, content: [make!(text "question")]),
+        make!(message assistant 2>1, content: [make!(text "partial")], stop),
     ]));
 
     // messages don't need to be in order
@@ -951,7 +988,7 @@ fn test_read_error_message_level() {
         "user 1:",
         "  foo: bar",
         "  content: hi",
-    ] to error "user 1: unknown field `foo`, expected one of `content`, `system`, `request`, `metadata` at ...");
+    ] to error "user 1: unknown field `foo`, expected one of `content`, `system`, `request`, `metadata`, `stop` at ...");
 
     read_case!([
         "name: invalid system message id",
@@ -974,12 +1011,24 @@ fn test_read_error_message_level() {
     ] to error "system 1: unknown field `request`, expected `content` or `metadata` at ...");
     read_case!([
         "name: message properties based on role",
+        "system 1:",
+        "  content: hi",
+        "  stop: true",
+    ] to error "system 1: unknown field `stop`, expected `content` or `metadata` at ...");
+    read_case!([
+        "name: invalid stop flag type",
+        "user 1:",
+        "  content: hi",
+        "  stop: not-a-bool",
+    ] to error "user 1.stop: invalid type: string \"not-a-bool\", expected a boolean at ...");
+    read_case!([
+        "name: message properties based on role",
         "user 1:",
         "  content: hi",
         "assistant 2>1:",
         "  content: hi",
         "  request: {}",
-    ] to error "assistant 2>1: unknown field `request`, expected `content` or `metadata` at ...");
+    ] to error "assistant 2>1: unknown field `request`, expected one of `content`, `metadata`, `stop` at ...");
     read_case!([
         "name: message properties based on role",
         "user 1:",
@@ -987,7 +1036,7 @@ fn test_read_error_message_level() {
         "assistant 2>1:",
         "  content: hi",
         "  system: [1]",
-    ] to error "assistant 2>1: unknown field `system`, expected `content` or `metadata` at ...");
+    ] to error "assistant 2>1: unknown field `system`, expected one of `content`, `metadata`, `stop` at ...");
 }
 
 #[test]
@@ -1590,6 +1639,36 @@ fn test_validation_parent_relationship() {
 }
 
 #[test]
+fn test_validation_stop_flag() {
+
+    // leaf messages can be stopped
+    validation_case!([
+        make!(message user 1, content: [make!(text "hello")], stop),
+    ] to be [0, 1] and ok);
+    validation_case!([
+        make!(message user 1, content: [make!(text "hello")]),
+        make!(message assistant 2>1, content: [make!(text "answer")], stop),
+    ] to be [0, 1, 2] and ok);
+
+    // root non-leaf user message cannot be stopped
+    validation_case!([
+        make!(message user 1, content: [make!(text "hello")], stop),
+        make!(message assistant 2>1, content: [make!(text "answer")]),
+    ] to be [0, 1, 2] and [
+        "message[1]: cannot set stop flag to non leaf message",
+    ]);
+
+    // non-leaf assistant message cannot be stopped
+    validation_case!([
+        make!(message user 1, content: [make!(text "hello")]),
+        make!(message assistant 2>1, content: [make!(use "call-1": "read-file")], stop),
+        make!(message user 3>2, content: [make!(result "call-1": "ok")]),
+    ] to be [0, 1, 2, 3] and [
+        "message[2]: cannot set stop flag to non leaf message",
+    ]);
+}
+
+#[test]
 fn test_validation_tool_use() {
 
     // tool result id not found when parent has no tool use
@@ -1771,6 +1850,19 @@ fn test_write() {
             "    model: deepseek-v4.1-pro",
             "    stop-reason: end_turn",
             "    usage: '{\"tokens\":1000000000}'",
+            "",
+        ],
+    );
+
+    let mut stopped_message = make!(message user 3>2, content: [make!(text "stopped")]);
+    stopped_message.stop = true;
+    write_case!(
+        stopped_message, [
+            "user 3>2:",
+            "  content:",
+            "  - kind: text",
+            "    value: stopped",
+            "  stop: true",
             "",
         ],
     );

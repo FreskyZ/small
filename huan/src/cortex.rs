@@ -985,5 +985,6 @@ pub async fn run(ctx: &AgentContext) -> Result<Option<Message>> {
             usage: complete_usage,
             additional,
         }),
+        stop: false,
     }))
 }

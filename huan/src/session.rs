@@ -189,6 +189,7 @@ pub struct Message {
     pub request_config: Option<RequestConfig>,
     // only in assistant message, additional properties from the response to create this message
     pub response_metadata: Option<ResponseMetadata>,
+    pub stop: bool,
 }
 impl Message {
     pub fn is_complete_turn(&self) -> bool {

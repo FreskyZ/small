@@ -97,6 +97,7 @@ fn new(file_path: Option<String>) -> Result<()> {
         content,
         request_config: None,
         response_metadata: None,
+        stop: false,
     };
 
     let tool_names = ["read", "write", "edit", "glob", "grep", "bash"];
@@ -116,6 +117,7 @@ fn new(file_path: Option<String>) -> Result<()> {
             title_suggestion: false,
         }),
         response_metadata: None,
+        stop: false,
     };
     // fix tool names style, poor libyaml don't support explicitly specify scalar style,
     // while incorrect style occupies too many very short lines and is very bad for reading
