@@ -135,11 +135,11 @@ pub async fn run(ctx: &AgentContext, blocks: &[&ToolUse]) -> Result<Option<Messa
     if blocks.iter().any(|b| !ALL_DEFINITIONS.iter().find(|d| d.name == b.name).unwrap().readonly) {
         // if any non readonly, run all in sequence
         for block in blocks {
-            results.push(run_once(ctx, *block).await);
+            results.push(run_once(ctx, block).await);
         }
     } else {
         // else run all in parallel
-        results = futures::future::join_all(blocks.iter().map(|block| run_once(ctx, *block))).await;
+        results = futures::future::join_all(blocks.iter().map(|block| run_once(ctx, block))).await;
     }
     // recover order, not sure whether llm api require this, but this also improves readability
     results.sort_unstable_by_key(|r| blocks.iter().position(|b| b.id == r.id));

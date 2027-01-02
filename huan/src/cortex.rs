@@ -761,7 +761,6 @@ impl ResponseIntegrator {
             _ if !self.started =>
                 raise!("{}: unexpected event {} before message_start", event.data, delta_kind),
             ResponseDelta::ContentStart { index, block } => {
-                println!("\nblock_start {} {:?}", index, block);
                 // check completed first, should not insert if is in completed list while not in active list
                 if self.completed_blocks.contains_key(&index) {
                     raise!("{}: block {} started after completed", event.data, index);
@@ -795,7 +794,6 @@ impl ResponseIntegrator {
                 }
             },
             ResponseDelta::ContentStop{ index } => {
-                println!("\nblock_stop {}", index);
                 let Some(mut block) = self.active_blocks.remove(&index) else {
                     // return: cannot continue if cannot find target block to manipulate
                     raise!("{}: block {} stopped before started?", event.data, index); return;
@@ -887,18 +885,15 @@ pub async fn run(ctx: &AgentContext) -> Result<Option<Message>> {
     });
 
     let request = request.bearer_auth(&ctx.api_key).json(&request_body).build()?;
-    let start_time = jiff::Timestamp::now().round(jiff::Unit::Second).unwrap_or_default();
+    let start_time = jiff::Timestamp::now();
 
     if ctx.dry { return Ok(None); }
     // ------- actual send request is here -------
     let response = client.execute(request).await?;
     // ------- actual send request is here -------
 
+    let header_time = jiff::Timestamp::now();
     let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await?;
-        bail!("response error {}: {}", status, body);
-    }
     let mut headers = Vec::new();
     for (name, value) in response.headers() {
         let name = name.as_str();
@@ -922,6 +917,11 @@ pub async fn run(ctx: &AgentContext) -> Result<Option<Message>> {
         }
     }
     ctx.logger.log(LogEvent::LlmResponseHeader { status: status.as_u16(), headers });
+    // bail after log status and headers
+    if !status.is_success() {
+        let body = response.text().await?;
+        bail!("response error {}: {}", status, body);
+    }
 
     let mut stream = response.bytes_stream();
     let mut parser = EventStreamParser::new(ctx.logger.clone());
@@ -938,7 +938,9 @@ pub async fn run(ctx: &AgentContext) -> Result<Option<Message>> {
 
         chunk_log_cache.push(chunk);
         let loop_now = Instant::now();
-        if chunk_log_cache.len() > 64 || (loop_now - chunk_last_log_time).as_secs_f32() > 1.0 {
+        let duration = (loop_now - chunk_last_log_time).as_secs_f64();
+        if chunk_log_cache.len() > 64 || duration > 1.0 {
+            println!("{} chunks in {}s", chunk_log_cache.len(), duration);
             ctx.logger.log(LogEvent::LlmResponseChunk(&chunk_log_cache));
             chunk_log_cache.clear();
             chunk_last_log_time = loop_now;
@@ -949,8 +951,12 @@ pub async fn run(ctx: &AgentContext) -> Result<Option<Message>> {
         }
     }
     integrator.end();
-    let complete_time = jiff::Timestamp::now().round(jiff::Unit::Second).unwrap_or_default();
+    // don't forget last batch
+    if !chunk_log_cache.is_empty() {
+        ctx.logger.log(LogEvent::LlmResponseChunk(&chunk_log_cache));
+    }
     ctx.logger.log(LogEvent::LlmResponseEnd);
+    let complete_time = jiff::Timestamp::now();
 
     let response_data = integrator.data;
     // if you can always maintain session.messages max index == max message id, use this is enough for new id
@@ -971,10 +977,10 @@ pub async fn run(ctx: &AgentContext) -> Result<Option<Message>> {
         request_config: None,
         response_metadata: Some(ResponseMetadata {
             start_time,
-            status_code: status.as_u16() as usize,
+            header_time,
             complete_time,
+            status_code: status.as_u16(),
             model: response_data.model,
-            provider_message_id: response_data.message_id,
             stop_reason: response_data.stop_reason,
             usage: complete_usage,
             additional,

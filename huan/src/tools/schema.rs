@@ -146,7 +146,6 @@ pub struct ToolDefinition {
 }
 
 pub struct ToolRunContext<'a> {
-    #[allow(dead_code)] // TODO remove
     pub logger: Logger,
     pub workspace: &'a Path,
     // currently all these web services use api key

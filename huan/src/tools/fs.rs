@@ -276,11 +276,9 @@ fn format_git_diff(path: &str, original: &str, new: &str) -> String {
         .collect::<Vec<_>>();
     let mut clusters: Vec<(usize, usize)> = Vec::new();
     for change_index in changed_indices {
-        if let Some(last_cluster) = clusters.last_mut() {
-            if change_index - last_cluster.1 <= 2 * context {
-                last_cluster.1 = change_index;
-                continue;
-            }
+        if let Some(last_cluster) = clusters.last_mut() && change_index - last_cluster.1 <= 2 * context {
+            last_cluster.1 = change_index;
+            continue;
         }
         clusters.push((change_index, change_index));
     }

@@ -65,6 +65,7 @@ pub enum LogEvent<'a> {
         headers: &'a [(String, String)],
         response_body: &'a str,
     },
+    ToolStateUpdated(&'a [ToolAndState]),
     // Same YAML text form that is appended to the session file.
     NewMessage(&'a str),
     SessionCommitted {
@@ -97,8 +98,8 @@ impl<'a> serde::Serialize for ToolAndStateSerializeHelper<'a> {
         map.serialize_entry("name", self.0.definition.name)?;
         map.serialize_entry("state", match self.0.state {
             ToolState::NotLazy => "not-lazy",
-            ToolState::LazyLoaded => "lazy-not-loaded",
-            ToolState::LazyNotLoaded => "lazy-loaded",
+            ToolState::LazyLoaded => "lazy-loaded",
+            ToolState::LazyNotLoaded => "lazy-not-loaded",
         })?;
         map.end()
     }
@@ -202,6 +203,11 @@ impl<'a> Serialize for Record<'a> {
                 map.serialize_entry("headers", headers)?;
                 map.serialize_entry("body", response_body)?;
             },
+            LogEvent::ToolStateUpdated(tools) => {
+                map.serialize_entry("kind", "tool-state-update")?;
+                map.serialize_entry("tool-state", &tools
+                    .iter().map(ToolAndStateSerializeHelper).collect::<Vec<_>>())?;
+            },
             LogEvent::NewMessage(message) => {
                 map.serialize_entry("kind", "new-message")?;
                 map.serialize_entry("message", message)?;
@@ -247,7 +253,7 @@ impl Logger {
         if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
-        let file = fs::OpenOptions::new().create(true).append(true).open(path)?;
+        let file = fs::OpenOptions::new().create_new(true).append(true).open(path)?;
         Ok(Self {
             state: Some(Arc::new(Mutex::new(State {
                 next_seq: 0,
@@ -257,7 +263,7 @@ impl Logger {
         })
     }
 
-    #[cfg(test)] // currently not used outside test
+    #[allow(dead_code)] // currently not used outside test
     pub fn empty() -> Self {
         Self { state: None }
     }
@@ -358,7 +364,7 @@ mod tests {
         assert!(logger.is_enabled());
 
         logger.log(LogEvent::RunStart {
-            session_file_path: &Path::new("/tmp/session.yml"),
+            session_file_path: Path::new("/tmp/session.yml"),
             command: &crate::RunCommand {
                 message_id: Some(2),
                 fork_message_id: None,
@@ -406,10 +412,20 @@ mod tests {
     }
 
     #[test]
-    fn empty_logger_do_nothing() {
+    fn existing_path() {
+        let temp = TestDir::new("existing-path");
+        let path = temp.path.join("existing.jsonl");
+        fs::write(&path, "existing-content").expect("failed to write test file");
+        let Err(error) = Logger::new(&path) else { panic!("unexpected not error"); };
+        // TODO this is not my error message
+        assert!(error.to_string().contains("File exists"));
+    }
+
+    #[test]
+    fn empty_logger() {
         let logger = Logger::empty();
         assert!(!logger.is_enabled());
-        logger.log(LogEvent::WorkspaceResolved(&Path::new("")));
+        logger.log(LogEvent::WorkspaceResolved(Path::new("")));
         assert!(!logger.is_enabled());
     }
 

@@ -34,11 +34,6 @@ async fn send_request(
     let status = response.status();
     let response_body = response.text().await
         .with_context(|| format!("failed to read response body with status {}?", status))?;
-    if !status.is_success() {
-        bail!("response not success: {}: {}", status, response_body);
-    } else if response_body.is_empty() {
-        bail!("response is empty?");
-    }
     ctx.logger.log(LogEvent::ToolHttpResponse {
         tool_use_id: ctx.tool_use_id,
         name: tool_name,
@@ -46,6 +41,11 @@ async fn send_request(
         headers: &headers,
         response_body: &response_body,
     });
+    if !status.is_success() {
+        bail!("response not success: {}: {}", status, response_body);
+    } else if response_body.is_empty() {
+        bail!("response is empty?");
+    }
     Ok(response_body)
 }
 
@@ -500,7 +500,7 @@ impl Tool for DeepseekFilesListTool {
             tool_use_id: ctx.tool_use_id,
             name: Self::DEFINITION.name,
             url: url.as_str(),
-            headers: &[("content-type", "application/json")],
+            headers: &[],
             request_body: &log_request_body,
         });
         if ctx.dry { return Ok(ctx.make_empty_result()) }

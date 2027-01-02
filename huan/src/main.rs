@@ -150,9 +150,6 @@ fn get_log_path(session_file_path: &Path) -> Result<PathBuf> {
     let mut log_path = state_directory;
     log_path.push("huan");
     log_path.push(log_file_name);
-    if fs::exists(&log_path)? {
-        bail!("you are running the same session at exactly same second?");
-    }
     Ok(log_path)
 }
 
@@ -251,11 +248,15 @@ async fn try_run(logger: Logger, session_file_path: PathBuf, command: RunCommand
                     for block in &result.content {
                         if let crate::session::ToolResultContentBlock::ToolReference { name } = block {
                             let Some(tool_state) = ctx.request_config.tools.iter_mut().find(|t| t.definition.name == name) else {
-                                println!("you return a tool-ref block with not exist tool name? {}", name); continue;
+                                ctx.logger.log(LogEvent::Other(
+                                    format!("you return a tool-ref block with not exist tool name? {}", name)));
+                                continue;
                             };
                             match tool_state.state {
-                                ToolState::NotLazy => println!("you return a tool-ref block with not lazy tool name? {}", name),
-                                ToolState::LazyLoaded => println!("you return a tool-ref block with loaded tool name? {}", name),
+                                ToolState::NotLazy => ctx.logger.log(
+                                    LogEvent::Other(format!("you return a tool-ref block with not lazy tool name? {}", name))),
+                                ToolState::LazyLoaded => ctx.logger.log(
+                                    LogEvent::Other(format!("you return a tool-ref block with loaded tool name? {}", name))),
                                 ToolState::LazyNotLoaded => tool_state.state = ToolState::LazyLoaded,
                             }
                         }
@@ -263,6 +264,7 @@ async fn try_run(logger: Logger, session_file_path: PathBuf, command: RunCommand
                 }
             }
         }
+        ctx.logger.log(LogEvent::ToolStateUpdated(&ctx.request_config.tools));
         let result_message_text = result_message.to_string()?;
         ctx.logger.log(LogEvent::NewMessage(&result_message_text));
 

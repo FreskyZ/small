@@ -670,11 +670,19 @@ impl Serialize for RequestConfig {
 impl Serialize for ResponseMetadata {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
         let mut map = serializer.serialize_map(Some(6 + self.additional.len()))?;
-        map.serialize_entry("start-time", &self.start_time)?;
+        // map.serialize_entry("times", &[
+        //     self.start_time.to_string(),
+        //     format!("{}s", (self.header_time - self.start_time).as_secs_f64()),
+        //     format!("{}s", (self.complete_time - self.header_time).as_secs_f64()),
+        // ])?;
+        // no, currently you have to this
+        map.serialize_entry("times", &format!("{}, {}s, {}s",
+            self.start_time,
+            (self.header_time - self.start_time).as_secs_f64(),
+            (self.complete_time - self.header_time).as_secs_f64(),
+        ))?;
         map.serialize_entry("status-code", &self.status_code)?;
-        map.serialize_entry("complete-time", &self.complete_time)?;
         map.serialize_entry("model", &self.model)?;
-        map.serialize_entry("provider-message-id", &self.provider_message_id)?;
         map.serialize_entry("stop-reason", &self.stop_reason)?;
         map.serialize_entry("usage", &self.usage)?;
         for (key, value) in &self.additional {

@@ -143,12 +143,11 @@ pub struct RequestConfig {
 #[derive(Debug, PartialEq)]
 pub struct ResponseMetadata {
     pub start_time: jiff::Timestamp,
-    pub status_code: usize,
-    // response stream complete time
+    pub header_time: jiff::Timestamp,
     pub complete_time: jiff::Timestamp,
+    pub status_code: u16,
+    // response stream complete time
     pub model: String,
-    // returned message object have a guid id
-    pub provider_message_id: String,
     pub stop_reason: String,
     // save json text here, currently no need to parse them precisely, actually
     // you can use postgresql's rich json functionality to query values in future if need
