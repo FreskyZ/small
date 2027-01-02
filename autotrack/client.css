@@ -62,14 +62,14 @@ div#summary-container {
     flex-wrap: wrap;
 }
 div.summary {
-    width: 180px;
+    width: 176px;
     padding: 1px 6px;
 }
 div.summary:not(.visible) {
     display: none;
 }
 div.summary>img {
-    width: 180px;
+    width: 176px;
 }
 div.summary>div.title {
     color: #ccc;
