@@ -46,9 +46,9 @@ impl Tool for SearchToolsTool {
     };
     type Input = SearchToolsInput;
     async fn run(ctx: ToolRunContext<'_>, input: Self::Input) -> Result<ToolResult> {
-        // try simply search each keywords by name or description str.contains
-        // it seems work for now, good, read keyword matches write tool,
-        // change to tooldefinition.keywords instead of match .description if this is really useful in future
+        // it seems work by str.contains each keyword in tool name and description,
+        // // except it can match write tool when searching for read,
+        // if this become useful in future, change to something like tooldefinition.keywords
         let keywords = input.query.split_ascii_whitespace().collect::<Vec<_>>();
         let candidates = ctx.tools.iter().filter(|t| !t.state.is_loaded()).collect::<Vec<_>>();
         if candidates.is_empty() {

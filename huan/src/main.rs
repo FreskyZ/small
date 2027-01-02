@@ -29,8 +29,8 @@ struct CommandParser {
 enum Command {
     #[command(about = "create new session")]
     New {
-        #[arg(help = "new session file path", value_name = "PATH")]
-        file_path: Option<String>,
+        #[command(flatten)]
+        command: NewCommand,
     },
     #[command(about = "run one turn")]
     Run {
@@ -43,6 +43,17 @@ enum Command {
     Man,
     #[command(about = "migrate something")]
     Migrate,
+}
+
+#[derive(Debug, clap::Args)]
+struct NewCommand {
+    #[arg(short, long, help = "directory to put new session file", value_name = "DIR")]
+    directory: Option<String>,
+    // this is positional argument
+    #[arg(help = "new session file name, default to YMD-HMS if omitted", value_name = "NAME")]
+    file_name: Option<String>,
+    #[arg(long, help = "start a natural language chat, default to false which start an agentic workflow")]
+    chat: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -64,7 +75,7 @@ static DOC_TEXT_FORMAT: &str = include_str!("../docs/text-format.md");
 async fn main() -> Result<()> {
     let command = CommandParser::parse();
     match command.command {
-        Command::New{ file_path } => new(file_path)?,
+        Command::New{ command } => new(command)?,
         Command::Run{ file_path, command } => run(file_path, command).await?,
         Command::Man => println!("{}", DOC_TEXT_FORMAT),
         Command::Migrate => migrate()?,
@@ -77,12 +88,36 @@ fn migrate() -> Result<()> {
     Ok(())
 }
 
-fn new(file_path: Option<String>) -> Result<()> {
-    let file_path = file_path.unwrap_or_else(||
-        format!("{}.yml", jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S")));
-    println!("create {}", file_path);
+fn new(command: NewCommand) -> Result<()> {
 
-    // pretending deepseek harness should be very useful for deepseek models
+    let directory = match command.directory {
+        Some(input) => match fs::metadata(&input) {
+            Ok(metadata) if !metadata.is_dir() => {
+                bail!("directory path {} is not a directory", input);
+            },
+            Ok(_) => match fs::canonicalize(&input) {
+                Ok(path) => path,
+                Err(e) => bail!("failed to resolve path {}: {}", input, e),
+            },
+            Err(e) => bail!("failed to stat path: {}, this command don't create directory if want that", e),
+        },
+        None => match fs::canonicalize(".") {
+            Ok(path) => path,
+            Err(e) => bail!("what does it mean by cannot resolve '.'? {}", e),
+        },
+    };
+    let file_name = command.file_name.unwrap_or_else(
+        || format!("{}.yml", jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S")),
+    );
+    let file_path = directory.join(file_name);
+
+    if command.chat {
+        fs::write(&file_path, "name: undefined\n\nuser 2:\n  content: |-\n")?;
+        println!("create {}", file_path.display());
+        return Ok(());
+    }
+
+    // will pretending deepseek harness be useful for deepseek models?
     let identity = "You are an AI agent powered by DeepSeek Harness.";
     let mut content = vec![ContentBlock::Text{ name: None, value: identity.to_string() }];
     if fs::exists("AGENTS.md")? {
@@ -95,37 +130,23 @@ fn new(file_path: Option<String>) -> Result<()> {
         system_message_ids: Vec::new(),
         role: session::Role::System,
         content,
+        stop: false,
         request_config: None,
         response_metadata: None,
-        stop: false,
-    };
+    }.to_string()?;
 
-    let tool_names = ["read", "write", "edit", "glob", "grep", "bash"];
-    let incorrect_style_tool_names = format!("\n    - {}", tool_names.join("\n    - "));
-    let correct_style_tool_names = format!(" [{}]", tool_names.join(", "));
-    let user_message = session::Message {
-        id: session::MessageId::new(2).unwrap(),
-        parent_id: None,
-        system_message_ids: vec![system_message.id],
-        role: session::Role::User,
-        content: vec![ContentBlock::Text{ name: None, value: String::new() }],
-        request_config: Some(session::RequestConfig {
-            model: None,
-            thinking: Some(session::Thinking::Switch(true)),
-            tool_names: Some(tool_names.iter().map(|v| v.to_string()).collect()),
-            lazy_tool_names: None,
-            title_suggestion: false,
-        }),
-        response_metadata: None,
-        stop: false,
-    };
-    // fix tool names style, poor libyaml don't support explicitly specify scalar style,
-    // while incorrect style occupies too many very short lines and is very bad for reading
-    let user_message = user_message.to_string()?
-        .replace(&incorrect_style_tool_names, &correct_style_tool_names);
+    let user_message = [
+        "user 2:",
+        "  content: |-",
+        "  system: 1",
+        "  request:",
+        "    thinking: true",
+        "    tools: [read, glob, grep, bash]",
+        "    lazy-tools: [write, edit]",
+    ].join("\n");
 
-    let header = "name: session name\nworkspace: I guess you need to set this\n";
-    let content = format!("{}\n{}\n{}", header, system_message.to_string()?, user_message);
+    let header = "name: undefined\nworkspace: I guess you need to set this\n";
+    let content = format!("{}\n{}\n{}\n", header, system_message, user_message);
     fs::write(file_path, content)?;
     Ok(())
 }
